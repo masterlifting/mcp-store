@@ -161,22 +161,30 @@ A task can bind review to the files it changes. Operator procedure:
   and `independent` apply to the recording producer.
 - `task_apply` `track-changes` (`baseRef?`, `includes?`) captures the baseline
   once.
-- `task_apply` `record-coverage` (`mandate`, `receipts`, optional `assignmentRef`,
-  `producerRole`, `producerId`) records receipts
+- `task_apply` `record-coverage` (`mandate`, `bindingId`, `snapshotId`, `receipts`,
+  optional `producerRole`, `producerId`) records receipts
   `{item, contentId, disposition: reviewed|notApplicable, reason?, findings?}`.
+  `bindingId` and `snapshotId` are copied from `task_coverage`; a mismatch with
+  the live values fails with `COVERAGE_STALE` before any receipt is validated.
   `notApplicable` requires a `reason`; `reviewed` forbids one. `findings` must be
-  valid Evidence IDs. A call takes at most 200 receipts and is all-or-nothing; an
-  empty batch re-certifies. Each `contentId` must equal the item's current
-  `contentId`.
+  valid Evidence IDs. A call takes at most 200 receipts and is all-or-nothing. An
+  empty batch fails with `COVERAGE_EMPTY_BATCH` unless the live inventory is
+  empty. Each `contentId` must equal the item's current `contentId`, and an item
+  that already has a current receipt fails with `COVERAGE_DUPLICATE_RECEIPT`.
 - Read-only `task_coverage` takes `projectRoot`, `taskId`, optional `mandate`
-  (omit only when exactly one coverage mandate exists), `view` (`remaining`
-  default, or `all`), `offset` (default 0) and `limit` (1–100, default 25). It
-  returns `taskId`, `stateRevision`, `mandate`, `tracking` (`base`, `baseRef`,
+  (omit only when exactly one coverage mandate exists; it must name an applicable
+  coverage guard), `view` (`remaining` default, or `all`), `offset` (default 0)
+  and `limit` (1–100, default 25). It loads the task strictly like `task_ready`,
+  so contract or profile drift and validation findings are errors. It returns
+  `taskId`, `stateRevision`, `mandate`, `tracking` (`base`, `baseRef`,
   `dirtyCount`, `includes`), `baselineId`, `snapshotId`, `bindingId`, `counts`
   (`reviewed`, `notApplicable`, `remaining`, `stale`, `preexisting`,
-  `preexistingUnchanged`), `complete`, paged `items` (`path`, `contentId`,
-  `preexisting`, `state`, `findings`), `total`, `offset`, `limit` and
-  `nextOffset`. It observes live and persists nothing.
+  `preexistingUnchanged`), `complete` (no remaining item and a current eligible
+  complete record), `clean` (complete and no blocker), `blockers` (`incomplete`,
+  `findingsOpen`, `divergent`), `divergent` paths, `findingsOpen` Evidence IDs,
+  paged `items` (`path`, `contentId`, `preexisting`, `state`, `findings`),
+  `total`, `offset`, `limit` and `nextOffset`. It observes live and persists
+  nothing. It is advisory: the gates below re-check at apply.
 
 **Baseline.** `track-changes` runs against the project root, which must be the
 Git top level; Workflow never runs `git init`. Without `baseRef`, Base is `HEAD`
@@ -186,33 +194,67 @@ or whitespace is rejected. A task whose work already started needs `baseRef`.
 Paths with uncommitted changes at capture are stored as `Dirty` identities, at
 most 200. Base and `Dirty` are write-once; later calls may only append `includes`
 (at most 32 literal repository-relative paths or directories, with no `:`,
-absolute, `..` or `.git` segment, and no other task's `.tasks/<ID>`). Appending
-includes changes the baseline ID and so rebinds coverage.
+absolute, `..` or `.git` segment). A `.tasks` include must lie under this task's
+`.tasks/<ID>/docs` or `.tasks/<ID>/scripts`; `runtime.json`, `temp`, any other
+location under `.tasks` and any other task's directory fail with
+`TRACKING_INVALID_INCLUDE` (the `.tasks` segment is compared case-insensitively).
+Appending includes changes the baseline ID and so rebinds coverage. Includes
+outside `.tasks` given with the first `track-changes` are also checked for
+ignored files, which are recorded in `Dirty`. Files under the allowed
+`.tasks/<ID>/docs` and `.tasks/<ID>/scripts` includes are never recorded in
+`Dirty`, so they are always items that need review.
 
 **Inventory.** Each observation compares the working tree with Base: committed,
 staged, unstaged and untracked files, with `--no-renames` (a rename is a deletion
 plus an addition). A file's identity is `<mode>:<object id>` or `absent`, hashed
 without filters; symbolic links hash their target text and are never followed.
-`.tasks/**` is excluded unless listed in `includes`; ignored files appear only
-when an include names them. A `Dirty` path whose current identity equals its
-captured identity is `preexistingUnchanged` and needs no receipt; a `Dirty` path
-that changed later and differs from Base is an item with `preexisting: true`. Items are sorted
-ordinally. Git calls use a scrubbed `GIT_*` environment, no optional locks, no
-fsmonitor, a 30 s timeout and bounded output (32 MiB).
+`.tasks/**` is excluded unless an include names a durable `docs` or `scripts`
+path of this task; ignored files appear only when an include names them. Every
+diff requests full object IDs (40 or 64 hexadecimal characters, never mixed in
+one output). A `Dirty` path whose current identity equals its captured identity
+is `preexistingUnchanged` and needs no receipt; a `Dirty` path whose current
+identity differs from the captured one is always an item with `preexisting: true`,
+including a restore to Base or a deletion. Items are sorted ordinally. Git calls
+use a scrubbed `GIT_*` environment, no optional locks, no fsmonitor, a 30 s
+timeout and bounded output (32 MiB).
 
-**Freshness.** A receipt is current only when its record's binding (contract
-fingerprint, mandate, baseline ID) equals the current binding and its path and
-`contentId` match a live item. A commit that leaves content identical keeps
-coverage; a changed contract, mandate, baseline or file content invalidates the
-affected receipts without any stored state change. Per item, the latest receipt
-under the current binding wins and must match the live content. `record-coverage`
-marks its record complete when every live item then has a current receipt.
+**Divergence.** A path is divergent when its staged or committed delivery differs
+from the working tree: it appears in both `diff --cached <Base>` and `diff`
+(index against working tree), or in both `diff <Base> HEAD` and `diff HEAD`
+(skipped for an unborn `HEAD`). Only path membership is compared, so line-ending
+conversion never produces divergence. Unchanged pre-existing paths are exempt.
+Divergence is not part of `snapshotId`; it only blocks the clean gate.
+
+**Freshness.** A receipt counts only when its record carries the live binding and
+`snapshotId` and its producer is eligible under every current guard of the
+mandate. The binding hashes the live contract content, the profile fingerprint,
+the mandate, the baseline ID and the producer constraints of the mandate's
+coverage guards. `snapshotId` hashes the baseline ID and the inventory, so any
+inventory change (content or membership) invalidates all receipts, while a
+commit that leaves content identical keeps them. Receipts are write-once per
+item within one binding and snapshot. `record-coverage` marks its record complete
+when every live item then has a current receipt.
+
+**Open findings.** The finding Evidence IDs referenced by any receipt of a
+mandate stay open while their Evidence is valid; `supersede-evidence` is the
+disposition.
 
 **Gates.** `start` and `task_ready` block a pending WorkItem (`trackingRequired`
 blocker) while an applicable coverage guard exists and no baseline was captured.
-`complete-task` observes live and re-derives coverage for every applicable
-mandate; it fails with `COVERAGE_STALE` or `COVERAGE_INCOMPLETE` and persists
-nothing. Freshness-dependent commands observe before and after the decision and
+A mandate is governed when an applicable coverage guard names it; by convention
+the mandate equals the review evidence kind. Two gate levels apply, and each runs
+for every `task_apply` path against a live observation, persists nothing on
+failure, and fails with `TRACKING_REQUIRED` when no baseline exists:
+- Discovery: every live item has a current receipt from an eligible producer
+  (`COVERAGE_INCOMPLETE`, or `COVERAGE_STALE` when older receipts exist).
+- Clean: Discovery, no open finding (`COVERAGE_FINDINGS_OPEN`) and no divergent
+  path (`COVERAGE_DIVERGENT`).
+
+Clean applies to `add-evidence` of a governed kind, `verify` with a governed-kind
+reference, `complete-work` with an attached governed-kind reference, and
+`complete-task` for every governed mandate. `complete-work` that attaches only a
+finding referenced by a receipt of a governed mandate needs Discovery for that
+mandate. Freshness-dependent commands observe before and after the decision and
 reject a changed snapshot with `COVERAGE_STALE`. A waived or not-applicable guard
 imposes no coverage requirement.
 
@@ -224,9 +266,9 @@ imposes no coverage requirement.
 `TRACKING_GIT_UNAVAILABLE`, `TRACKING_GIT_FAILED`, `TRACKING_GIT_TIMEOUT`,
 `COVERAGE_OBSERVER_UNAVAILABLE`, `COVERAGE_STALE`, `COVERAGE_INCOMPLETE`,
 `COVERAGE_NO_GUARD`, `COVERAGE_MANDATE_REQUIRED`, `COVERAGE_PRODUCER_MISMATCH`,
-`COVERAGE_UNKNOWN_ITEM`, `COVERAGE_DUPLICATE_RECEIPT`,
-`COVERAGE_REASON_REQUIRED`, `COVERAGE_INVALID_FINDING` and
-`COVERAGE_TOO_MANY_RECEIPTS` (200). `TRACKING_AMBIGUOUS` covers
+`COVERAGE_UNKNOWN_ITEM`, `COVERAGE_DUPLICATE_RECEIPT`, `COVERAGE_EMPTY_BATCH`,
+`COVERAGE_REASON_REQUIRED`, `COVERAGE_INVALID_FINDING`, `COVERAGE_FINDINGS_OPEN`,
+`COVERAGE_DIVERGENT` and `COVERAGE_TOO_MANY_RECEIPTS` (200). `TRACKING_AMBIGUOUS` covers
 assume-unchanged, skip-worktree and unmerged index entries,
 submodule changes, unsafe or link-crossing paths, and directories where a file is
 expected; it fails closed instead of guessing.
@@ -236,7 +278,8 @@ expected; it fails closed instead of guessing.
   tree; this residual is accepted under the same-account threat model above.
 - Base is write-once; there is no rebaseline.
 - A drifted or changed item is not superseded eagerly: stale receipts are only
-  reported and ignored, and `reopen` remains the lifecycle path.
+  reported and ignored, and `reopen` remains the lifecycle path. There is no
+  refresh command and no supersede cascade.
 - Only a single repository whose top level is the project root is supported;
   there is no WorkItem-target coverage, rename pairing or non-Git mode.
 - A coverage record proves that a producer submitted receipts for the observed
