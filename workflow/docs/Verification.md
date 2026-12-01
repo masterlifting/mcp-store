@@ -4,10 +4,11 @@ These are operator instructions, not producer execution evidence. Use only a
 disposable project root and candidate build. Do not use an active consumer
 runtime, production task root, release output, or live credentials.
 
-The schema-v3 authentication and protected native-confirmation qualification
-below is a separate operator gate. It does not authorize installation, cutover,
-or activation. Existing schema-v2 records and installed runtimes remain
-untouched; there is no migration, recovery, rebinding, or compatibility alias.
+The integrity-receipt authentication and protected native-confirmation
+qualification below is a separate operator gate. It does not authorize
+installation, cutover, or activation. Existing task records and installed
+runtimes remain untouched; there is no migration, recovery, rebinding, or
+compatibility alias.
 See [the current threat model](../README.md#current-threat-model). This narrower
 workflow check does not require OS-level key isolation; producer and
 installed-runtime qualification remain unverified, and removing that gate does
@@ -187,7 +188,7 @@ is rejected structurally before authorization; targeted remediation followed
 by re-verification is the supported composition. Do not perform a live cutover
 or treat these instructions as executed verification evidence.
 
-## Schema-v3 integrity and native User confirmation (disposable only)
+## Integrity and native User confirmation (disposable only)
 
 This section qualifies the candidate only. Do not use a real project, task,
 account data, or installed runtime. Use separate disposable workspace,
@@ -205,17 +206,17 @@ permission activation and tests remain pending; do not treat application
 behavior as proof of tool exclusion or this procedure as evidence that those
 permissions are active.
 
-Using a newly created disposable schema-v3 task, verify routine Coordinator
+Using a newly created disposable task, verify routine Coordinator
 operations remain prompt-free and every persisted task operation
 (create/read/status/ready/validate/apply/clean/archive) authenticates before
 trusting or changing state. The native tool response omits the persistence
 receipt, so inspect the disposable `runtime.json` only to verify task state and
 receipt behavior; do not inspect any key material. Confirm the receipt is
-exactly `hmac-sha256-v1:` followed by 64 lowercase hex characters. Its
+exactly `hmac-sha256:` followed by 64 lowercase hex characters. Its
 authenticated frame is UTF-8
-`Mcp.Workflow.TaskIntegrity\0v1\0` followed by four unsigned-32-bit
+`Mcp.Workflow.TaskIntegrity\0` followed by four unsigned-32-bit
 big-endian-length-prefixed fields: platform (`windows` or `unix`), canonical
-project root, requested task ID, and canonical receipt-excluded schema-v3 task
+project root, requested task ID, and canonical receipt-excluded task
 payload. Verify on restart that the receipt is accepted and state is unchanged.
 
 For the protected path, use the client's actual native `task_apply` confirmation
@@ -235,9 +236,10 @@ stronger same-account claim and is not established here. Do not report OS-key
 isolation as passed or infer an automatic qualification waiver from this
 narrower procedure.
 
-On a disposable copy of a known schema-v2 fixture, invoke a read and verify the
-unsupported-schema diagnostic and byte-for-byte no-write rejection. Do not
-migrate, rewrite, or adopt it. Copy a valid schema-v3 task/runtime to a different
+On a disposable copy of a task file that does not match the strict format,
+invoke a read and verify the `task schema is invalid` error and byte-for-byte
+no-write rejection.
+Do not migrate, rewrite, or adopt it. Copy a valid task/runtime to a different
 task ID and to a different project root in disposable locations; verify each
 destination mismatch fails closed without changing either copy. Do not attempt
 short-name, case, volume, or other identity rebinding.
@@ -251,3 +253,20 @@ unqualified. No lost-key recovery, key rotation/repair, migration, archive
 rebinding, release, install, live switch, or activation is part of this
 procedure. Any later installation/cutover requires separate exact operator
 authorization; these instructions are not that authorization.
+
+## Review coverage (disposable only)
+
+Use a disposable Git repository as the project root (its top level must be the
+root) with a pinned catalog whose profile defines the mandate kind (for example
+`review`). These steps are candidate instructions, not execution evidence; the
+feature has no automated tests.
+
+1. Create a task, then add a guard `{"type":"add-guard","id":"G1","target":"task","checkpoint":"beforeComplete","kind":"review","requirement":"coverageRequired"}`. Verify `start` and `task_ready` report a `trackingRequired` blocker, and that a `workItem` target or `beforeStart` coverage guard is rejected.
+2. With uncommitted edits present, call `{"type":"track-changes"}`. Verify `task_coverage` shows `dirtyCount`, and that a second call with `baseRef` is rejected (`TRACKING_BASE_IMMUTABLE`). Repeat on a started task without `baseRef` (`TRACKING_BASE_REQUIRED`), on a non-repository root, and with a subdirectory root (`TRACKING_NOT_REPOSITORY`).
+3. Change files: one committed, one staged, one unstaged, one untracked, one renamed with `git mv`. Verify `task_coverage` with `view: all` lists each (the rename as a deletion plus an addition), excludes `.tasks/**`, and lists an ignored file only after `includes` names it. Verify an unchanged pre-existing edit is counted as `preexistingUnchanged`, and a later edit to it is an item with `preexisting: true`.
+4. Mark one file `git update-index --assume-unchanged` and verify observation fails with `TRACKING_AMBIGUOUS`; restore it.
+5. Call `complete-task` after all work and acceptance are done: expect `COVERAGE_INCOMPLETE`. Submit `record-coverage` with receipts copied from `task_coverage` (`contentId` as read). Verify rejection and no persistence for unknown item, wrong `contentId`, duplicate item, `notApplicable` without `reason`, a finding that is not valid Evidence, and a producer that violates `producerRole` or independence.
+6. Record a complete batch, then `complete-task`: expect success. On a second fixture, edit a reviewed file before `complete-task` and expect `COVERAGE_STALE`; commit identical content and verify coverage is kept; change the contract or append an `include` and verify receipts no longer count.
+7. Confirm rejected calls leave `runtime.json` bytes and `stateRevision` unchanged, and that `task_coverage` itself persists nothing.
+
+Record each unrun case as unqualified.

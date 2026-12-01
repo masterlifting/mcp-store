@@ -40,14 +40,16 @@ type Operation =
     | ApplyTask of ApplyOperation
     | ValidateTask of ValidateOperation
 
+let private applyObserved (request: ApplyOperation) =
+    applyObservedTask request.Root request.TaskId request.ExpectedStateRevision request.Command (WorkflowGit.observer request.Root)
+
 // Effectful dispatch is asynchronous end-to-end; the transport host is the only
 // place that bridges this to its native Task-based loop.
 let execute operation : Async<Result<TaskModel, RuntimeError>> =
     match operation with
     | CreateTask request -> createTaskWithProfile request.Root request.ProfileId request.Request
     | GetTask request -> getTask request.Root request.TaskId
-    | ApplyTask request ->
-        applyTask request.Root request.TaskId request.ExpectedStateRevision request.Command
+    | ApplyTask request -> applyObserved request
     | ValidateTask request -> validateTask request.Root request.TaskId
 
 // Limiting prompts to canonical denials avoids changing routine Coordinator applies.
@@ -57,7 +59,7 @@ let internal executeApplyWithTrustedConfirmation
     (confirm: TrustedConfirmationCallback)
     : Async<Result<TaskModel, RuntimeError>> =
     async {
-        let! ordinary = applyTask request.Root request.TaskId request.ExpectedStateRevision request.Command
+        let! ordinary = applyObserved request
 
         match ordinary with
         | Error(AuthorityDenied (metadata, _))
@@ -80,6 +82,24 @@ let internal executeApplyWithTrustedConfirmation
                         confirm
         | result -> return result
     }
+
+type CoverageOperation =
+    { Root: string
+      TaskId: string
+      Mandate: string option
+      Listing: CoverageListing
+      Offset: int
+      Limit: int }
+
+let executeCoverage (request: CoverageOperation) =
+    projectCoverage
+        request.Root
+        request.TaskId
+        request.Mandate
+        request.Listing
+        request.Offset
+        request.Limit
+        (WorkflowGit.observer request.Root)
 
 let executeProjection (request: ProjectionOperation) =
     projectTask request.Root request.TaskId request.Ready request.Offset request.Limit

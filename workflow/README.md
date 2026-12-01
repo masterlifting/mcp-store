@@ -11,29 +11,34 @@ changes nor generated artifacts update a consumer's installed producer or pin.
 
 ## Persisted task state
 
-`.tasks/<TASK-ID>/runtime.json` in strict schema v3 is the sole task-state
-authority. The task root permits only four entry names/kinds: a regular
-`runtime.json` file and optional `docs/`, `scripts/`, and `temp/` directories. Their nested
-contents are opaque to ordinary task operations. Cleanup/archive inspect nested
-entries according to their safety rules.
-`scripts/` holds all task-authored script sources, including one-off sources;
-`docs/` holds durable supporting materials and evidence, not authoritative
-contract; and `temp/` is a disposable execution workspace for results. Workflow
-does not run or classify scripts. `task_clean` removes temporary content or
-moves a completed task directory to the archive; see
-[Cleaner.md](docs/Cleaner.md) for its contract and manual qualification.
-Creation rejects an occupied task root, including one containing only permitted
-entries. No persistent lock file is used.
+`.tasks/<TASK-ID>/runtime.json` is the sole task-state authority. It uses a
+strict task format with no format version field and carries an integrity
+receipt. A task file that does not match the format fails with a
+`task schema is invalid` error that suggests recreating the task; a missing or
+invalid receipt fails with an integrity receipt error. Workflow never migrates or
+rewrites the file.
+
+The task root permits only four entries: a regular `runtime.json` file and
+optional `docs/`, `scripts/`, and `temp/` directories. Their nested contents
+are opaque to ordinary task operations.
+
+- `scripts/` holds all task-authored script sources, including one-off sources.
+- `docs/` holds durable supporting material and evidence, not authoritative
+  contract.
+- `temp/` is a disposable execution workspace for results.
+
+Workflow does not run or classify scripts. `task_clean` removes temporary
+content or moves a completed task directory to the archive; see
+[Cleaner.md](docs/Cleaner.md). Creation rejects an occupied task root, including
+one that holds only permitted entries. No persistent lock file is used.
 
 Path resolution rejects reparse-point traversal and validates the root boundary.
 Immediate root entries are checked for supported names and kinds; the runtime
 sidecar must be a regular, non-reparse file. Windows classification uses
 `File.GetAttributes`. Unix classification depends on the .NET 11 internal
-`SystemNative_LStat` export and its normalized `FileStatus` layout; this is not a
-stable application API. Runtime baseline, ABI, architecture, and filesystem
-behavior therefore require qualification before making platform claims. Windows
-is the current qualified target; Unix filesystem behavior is unqualified and is
-not claimed verified.
+`SystemNative_LStat` export and its normalized `FileStatus` layout, which is not
+a stable application API. Windows is the qualified target; Unix filesystem
+behavior is unqualified and not claimed verified.
 
 Workflow coordinates participating processes with a task-specific named OS
 mutex. Mutations validate the expected `stateRevision` before applying; stale or
@@ -42,122 +47,215 @@ temporary file, flush it, then replace or move it into place. These mechanisms
 do not protect against hostile external filesystem writers or authorize edits
 outside Workflow operations.
 
-User-authority requirements fail closed: ordinary `add-decision` cannot
-manufacture User authority. The native MCP host wires the domain's internal
-trusted confirmation/apply seam for `task_apply`: only a canonical User-authority
-denial from the ordinary Coordinator path can initiate the client's native form
-confirmation. Routine Coordinator applies remain prompt-free. Unsupported client
-protocol or form-elicitation capability returns a distinct unsupported-native-
-confirmation diagnostic before waiting for a response; rejection, malformed
-responses, timeout, or transport loss retain the confirmation-rejected
-diagnostic. All paths fail closed without persistence. The confirmation is not a
-tool argument and does not change the public tool schema. Do not forge authority,
-edit task records directly,
-or infer permission to mutate user data.
+### User authority
 
-The producer-owned integrity primitive stores a random 256-bit key under the
-current account's `LocalApplicationData/mcp-store/workflow/integrity.key`,
-outside task files. Existing-key verification never creates directories or
-rotates/repairs a key; only creation of a new task may bootstrap a missing key.
-Every schema-v3 task requires an `integrityReceipt` exactly matching
-`hmac-sha256-v1:` plus 64 lowercase hexadecimal characters. The HMAC-SHA256
-frame binds platform, canonical project root, requested task ID, and the complete
-deterministic receipt-excluded schema-v3 DTO. Missing, malformed, invalid, or
-wrong-destination receipts reject every task operation. Schema v2 is unsupported
-and is neither migrated nor rewritten; existing installed task data is left
-untouched. Creation and authenticated continuation use the signed atomic writer;
+User-authority requirements fail closed: ordinary `add-decision` cannot
+manufacture User authority. For `task_apply`, only a canonical User-authority
+denial from the ordinary Coordinator path can start the client's native form
+confirmation; routine Coordinator applies stay prompt-free. The confirmation is
+not a tool argument and does not change the public tool schema.
+
+- A client without the required protocol or form-elicitation capability gets a
+  distinct unsupported-native-confirmation diagnostic before any wait.
+- Rejection, malformed responses, timeout, or transport loss return the
+  confirmation-rejected diagnostic.
+- Every failure path persists nothing.
+
+User-required mutations run only through the host's exact-context
+prepare/confirm/revalidate/apply seam, which is not model-callable. Do not forge
+authority, edit task records directly, or infer permission to mutate user data.
+
+### Integrity receipt
+
+A random 256-bit key is stored under the current account's
+`LocalApplicationData/mcp-store/workflow/integrity.key`, outside task files.
+Verifying with an existing key never creates directories or rotates or repairs
+the key; only creating a new task may bootstrap a missing key.
+
+Every task requires an `integrityReceipt` of `hmac-sha256:` plus 64 lowercase
+hexadecimal characters. The HMAC-SHA256 frame binds platform, canonical project
+root, requested task ID, and the complete deterministic receipt-excluded task
+DTO. A missing, malformed, invalid, or wrong-destination receipt rejects every
+task operation. Creation and continuation use the signed atomic writer;
 continuation verifies the prior receipt and expected bytes before replacing it.
-Ordinary `add-decision` remains fail-closed; User-required task mutations proceed
-only through the host's exact-context prepare/confirm/revalidate/apply seam. The
-seam is not a model-callable tool argument. Source changes do not install or
-activate the producer, and focused boundary testing remains a separate gate.
 
 ### Current threat model
 
-The native operator confirmation path and destination-bound HMAC receipt provide
-approval guardrails and detection of unauthenticated persisted-byte tampering.
-The HMAC authenticates bytes only while its secret key remains inaccessible; it
+The native operator confirmation path and the destination-bound HMAC receipt
+provide approval guardrails and detection of unauthenticated persisted-byte
+tampering. The HMAC authenticates bytes only while its key stays inaccessible; it
 does not prove protected-UI provenance when a caller can access the key. Direct
 file-tool permissions are a harness guardrail for normal agent behavior, not
-producer enforcement, and their activation and testing remain pending. Shell,
-script, or MCP code execution under the same OS account may bypass those
-permissions and access the key; this design makes no forgery-protection guarantee
-against that actor. Excluding the key from model-callable tools is a prerequisite
-for any stronger same-account security claim, not a prerequisite for the narrower
-guardrail claim above. Source and installed-runtime qualification remain
-unverified.
+producer enforcement. Shell, script, or MCP code running under the same OS
+account may bypass those permissions and read the key, so there is no
+forgery-protection guarantee against that actor. Excluding the key from
+model-callable tools is a prerequisite for any stronger same-account claim.
 
-Before installing a producer update, obtain operator authorization and safely
-inventory the actual task data against the target producer's four-entry root
-contract, including relevant deployment copies. Stop on unsupported, unreadable,
-or ambiguous entries and obtain an explicit disposition. Producer installation
-does not migrate or delete task data. Preserve real data and immutable published
-artifacts; do not assume a source upgrade changes an installed producer or
-consumer pin. No live upgrade or implicit migration is performed by this
-producer.
+Producer installation does not migrate or delete task data, and a source change
+does not update an installed producer or consumer pin. Before installing a
+producer update, obtain operator authorization and inventory the actual task
+data (including deployment copies) against the four-entry root contract. Stop on
+unsupported, unreadable, or ambiguous entries and get an explicit disposition.
+Preserve real data and immutable published artifacts.
 
-## Current operations
+## Operations
 
-`task_get` remains the full task read. `task_status` returns a compact,
-lenient projection (`validation: notChecked`) with task ID, state and contract
-revisions, kind, profile, lifecycle, contract state, and counts by WorkItem
-state. It does not return task prose, history, evidence, decisions, or the tree.
-`task_ready` requires strict registry-backed profile/contract validation; a
-valid Draft task is accepted, while a missing, unknown, or drifted profile is
-rejected regardless of contract state. Contract fingerprint drift is meaningful
-only after the task is baselined. It
-returns `validation: valid`, task ID and revisions, plus tree-order pending
-WorkItems with `startable` and typed blockers. Blocker fields are exact by type:
-`dependency`, `guard`, and `question` have `type` and `id`; `lifecycle` has
-`type` and `state`; `ancestorState` has `type`, `id` (the ancestor WorkItem ID),
-and `state`; `ancestorQuestion` has `type`, `id` (the question ID), and
-`ancestorId`; `denial` has only `type` and is used when a start denial has no
-typed readiness blocker. Ancestor eligibility does not introduce dependency or
-guard checks on ancestors.
-Ready pagination defaults to offset 0/limit 25, accepts limits 1–100, evaluates
-eligibility only for the selected page, and limits each item's visible blockers to 20
-while reporting totals/truncation and the next offset. A projection reads one
-synchronized snapshot and does not persist, evolve, emit events, or reserve
-eligibility; `task_apply` remains authoritative.
+`task_get` returns the full task.
+
+`task_status` returns a compact, lenient projection (`validation: notChecked`):
+task ID, state and contract revisions, kind, profile, lifecycle, contract state,
+and counts by WorkItem state. It returns no task prose, history, evidence,
+decisions, or tree.
+
+`task_ready` requires strict registry-backed profile and contract validation. A
+valid Draft task is accepted; a missing, unknown, or drifted profile is rejected
+regardless of contract state. Contract fingerprint drift matters only after the
+task is baselined. It returns `validation: valid`, task ID and revisions, and the
+pending WorkItems in tree order with `startable` and typed blockers. Blocker
+fields by type:
+
+- `dependency`, `guard`, `question`, `trackingRequired`: `type`, `id`.
+- `lifecycle`: `type`, `state`.
+- `ancestorState`: `type`, `id` (ancestor WorkItem ID), `state`.
+- `ancestorQuestion`: `type`, `id` (question ID), `ancestorId`.
+- `denial`: `type` only; used when a start denial has no typed readiness
+  blocker.
+
+Ancestor eligibility adds no dependency or guard checks on ancestors.
+Pagination defaults to offset 0 and limit 25, accepts limits 1–100, evaluates
+eligibility only for the selected page, and shows at most 20 blockers per item
+while reporting totals, truncation, and the next offset. A projection reads one
+synchronized snapshot and does not persist, emit events, or reserve eligibility;
+`task_apply` remains authoritative.
 
 Evidence-kind identifiers are opaque, 1–64-character ASCII identifiers that
 start with a lowercase letter and contain nonempty hyphen-separated segments of
-lowercase letters and digits. They are compared exactly: Workflow does not trim,
-case-fold, or resolve aliases. Profiles own their evidence-kind vocabulary, such
-as `build`, `test`, and `review`.
+lowercase letters and digits. They are compared exactly, with no trimming,
+case-folding, or aliasing. Profiles own their evidence-kind vocabulary, such as
+`build`, `test`, and `review`.
 
-`task_apply` supports closed work-item patch operations: `addWorkItem`,
+`task_apply` supports the closed work-item patch operations `addWorkItem`,
 `updateWorkItem`, `removeWorkItem`, and `setDependencies`. IDs and references
 are validated, dependency cycles and no-op changes are rejected, and removal is
-restricted to an unreferenced pending leaf. Baselined changes that weaken
-existing obligations require trusted User authority and fail closed without it.
-Reopen accepts only the singleton target `task` for completed tasks, is
+limited to an unreferenced pending leaf. Baselined changes that weaken existing
+obligations need trusted User authority and fail closed without it. Reopen
+accepts only the singleton target `task` for completed tasks, is
 Coordinator-authorized, preserves records, and does not change
-`contractRevision`; aborted and nonterminal tasks cannot be structurally
-reopened. See [manual verification](docs/Verification.md) for operator
-instructions; the instructions are not evidence of execution. Schema-v3 receipt
-authentication and protected native User-confirmation qualification are scoped in
-[the manual procedure](docs/Verification.md#schema-v3-integrity-and-native-user-confirmation-disposable-only);
-cleanup/archive authentication and logical identity are summarized in
-[Cleaner.md](docs/Cleaner.md). Neither document is evidence of execution or
-authorization to install or activate a producer.
+`contractRevision`; aborted and nonterminal tasks cannot be reopened.
+
+Operator procedures are in [Verification.md](docs/Verification.md), including
+[integrity and native User confirmation](docs/Verification.md#integrity-and-native-user-confirmation-disposable-only).
+Cleanup and archive authentication is summarized in [Cleaner.md](docs/Cleaner.md).
+These documents are instructions, not execution evidence or authorization to
+install or activate a producer.
+
+## Review coverage
+
+A task can bind review to the files it changes. Operator procedure:
+[Verification.md](docs/Verification.md#review-coverage-disposable-only).
+
+- `add-guard` and the `addGuard` contract patch accept an optional
+  `requirement`: `evidenceRequired` (default) or `coverageRequired`. A coverage
+  guard carries its mandate (an evidence-kind identifier) in `kind`, must target
+  `task` at `beforeComplete`, and has a fixed `minimumCount` of 1. `producerRole`
+  and `independent` apply to the recording producer.
+- `task_apply` `track-changes` (`baseRef?`, `includes?`) captures the baseline
+  once.
+- `task_apply` `record-coverage` (`mandate`, `receipts`, optional `assignmentRef`,
+  `producerRole`, `producerId`) records receipts
+  `{item, contentId, disposition: reviewed|notApplicable, reason?, findings?}`.
+  `notApplicable` requires a `reason`; `reviewed` forbids one. `findings` must be
+  valid Evidence IDs. A call takes at most 200 receipts and is all-or-nothing; an
+  empty batch re-certifies. Each `contentId` must equal the item's current
+  `contentId`.
+- Read-only `task_coverage` takes `projectRoot`, `taskId`, optional `mandate`
+  (omit only when exactly one coverage mandate exists), `view` (`remaining`
+  default, or `all`), `offset` (default 0) and `limit` (1–100, default 25). It
+  returns `taskId`, `stateRevision`, `mandate`, `tracking` (`base`, `baseRef`,
+  `dirtyCount`, `includes`), `baselineId`, `snapshotId`, `bindingId`, `counts`
+  (`reviewed`, `notApplicable`, `remaining`, `stale`, `preexisting`,
+  `preexistingUnchanged`), `complete`, paged `items` (`path`, `contentId`,
+  `preexisting`, `state`, `findings`), `total`, `offset`, `limit` and
+  `nextOffset`. It observes live and persists nothing.
+
+**Baseline.** `track-changes` runs against the project root, which must be the
+Git top level; Workflow never runs `git init`. Without `baseRef`, Base is `HEAD`
+(or the empty tree for an unborn `HEAD`). With `baseRef`, Base is
+`merge-base <baseRef> HEAD`; the ref must resolve to a commit, and a leading `-`
+or whitespace is rejected. A task whose work already started needs `baseRef`.
+Paths with uncommitted changes at capture are stored as `Dirty` identities, at
+most 200. Base and `Dirty` are write-once; later calls may only append `includes`
+(at most 32 literal repository-relative paths or directories, with no `:`,
+absolute, `..` or `.git` segment, and no other task's `.tasks/<ID>`). Appending
+includes changes the baseline ID and so rebinds coverage.
+
+**Inventory.** Each observation compares the working tree with Base: committed,
+staged, unstaged and untracked files, with `--no-renames` (a rename is a deletion
+plus an addition). A file's identity is `<mode>:<object id>` or `absent`, hashed
+without filters; symbolic links hash their target text and are never followed.
+`.tasks/**` is excluded unless listed in `includes`; ignored files appear only
+when an include names them. A `Dirty` path whose current identity equals its
+captured identity is `preexistingUnchanged` and needs no receipt; a `Dirty` path
+that changed later and differs from Base is an item with `preexisting: true`. Items are sorted
+ordinally. Git calls use a scrubbed `GIT_*` environment, no optional locks, no
+fsmonitor, a 30 s timeout and bounded output (32 MiB).
+
+**Freshness.** A receipt is current only when its record's binding (contract
+fingerprint, mandate, baseline ID) equals the current binding and its path and
+`contentId` match a live item. A commit that leaves content identical keeps
+coverage; a changed contract, mandate, baseline or file content invalidates the
+affected receipts without any stored state change. Per item, the latest receipt
+under the current binding wins and must match the live content. `record-coverage`
+marks its record complete when every live item then has a current receipt.
+
+**Gates.** `start` and `task_ready` block a pending WorkItem (`trackingRequired`
+blocker) while an applicable coverage guard exists and no baseline was captured.
+`complete-task` observes live and re-derives coverage for every applicable
+mandate; it fails with `COVERAGE_STALE` or `COVERAGE_INCOMPLETE` and persists
+nothing. Freshness-dependent commands observe before and after the decision and
+reject a changed snapshot with `COVERAGE_STALE`. A waived or not-applicable guard
+imposes no coverage requirement.
+
+**Errors.** Messages start with a code:
+`TRACKING_REQUIRED`, `TRACKING_NOT_REPOSITORY`, `TRACKING_AMBIGUOUS`,
+`TRACKING_INVALID_INCLUDE`, `TRACKING_INVALID_BASE`, `TRACKING_BASE_REQUIRED`,
+`TRACKING_BASE_IMMUTABLE`, `TRACKING_TOO_MANY_DIRTY` (200),
+`TRACKING_TOO_MANY_ITEMS` (1000 items), `TRACKING_OUTPUT_TOO_LARGE`,
+`TRACKING_GIT_UNAVAILABLE`, `TRACKING_GIT_FAILED`, `TRACKING_GIT_TIMEOUT`,
+`COVERAGE_OBSERVER_UNAVAILABLE`, `COVERAGE_STALE`, `COVERAGE_INCOMPLETE`,
+`COVERAGE_NO_GUARD`, `COVERAGE_MANDATE_REQUIRED`, `COVERAGE_PRODUCER_MISMATCH`,
+`COVERAGE_UNKNOWN_ITEM`, `COVERAGE_DUPLICATE_RECEIPT`,
+`COVERAGE_REASON_REQUIRED`, `COVERAGE_INVALID_FINDING` and
+`COVERAGE_TOO_MANY_RECEIPTS` (200). `TRACKING_AMBIGUOUS` covers
+assume-unchanged, skip-worktree and unmerged index entries,
+submodule changes, unsafe or link-crossing paths, and directories where a file is
+expected; it fails closed instead of guessing.
+
+**Limitations.**
+- Git may run repository-configured clean filters while comparing the working
+  tree; this residual is accepted under the same-account threat model above.
+- Base is write-once; there is no rebaseline.
+- A drifted or changed item is not superseded eagerly: stale receipts are only
+  reported and ignored, and `reopen` remains the lifecycle path.
+- Only a single repository whose top level is the project root is supported;
+  there is no WorkItem-target coverage, rename pairing or non-Git mode.
+- A coverage record proves that a producer submitted receipts for the observed
+  content, not that the review was correct.
 
 ## Build and distribution
 
-The producer targets `net11.0` and runs on the .NET 11 framework. Its Unix
-file-kind path uses the runtime's internal `FileStatus`/`SystemNative_LStat`
-interop; Unix filesystem behavior remains unqualified. Build with:
+The producer targets `net11.0` and runs on the .NET 11 framework. Build with:
 
 ```text
 dotnet build workflow/Workflow.fsproj -c Release
 ```
 
-The producer has no automated behavioral test suite; the package gate
-`dotnet fsi workflow/tests/distribution/Run.fsx` verifies the packaged archive,
-manifest, pin and bytes of the already built and pinned `dist` (it does not build),
-and behavior is confirmed by a manual smoke of the
-extracted distribution (see [Verification.md](docs/Verification.md)). Adding
-automated tests requires explicit, specific approval.
+The producer has no automated behavioral test suite. The package gate
+`dotnet fsi workflow/tests/distribution/Run.fsx` verifies the archive, manifest,
+pin and bytes of the already built and pinned `dist` (it does not build).
+Behavior is confirmed by a manual smoke of the extracted distribution (see
+[Verification.md](docs/Verification.md)). Adding automated tests requires
+explicit, specific approval.
 
 The component-local release scripts build the framework-dependent archive and
 consumer pin. The shared resolver owns installation, verification, and launch
