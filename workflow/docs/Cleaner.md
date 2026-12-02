@@ -3,10 +3,10 @@
 `task_clean` accepts exactly `projectRoot`, `taskId`, and `operation` (`cleanup`
 or `archive`). Before either operation can inspect or mutate task content, it
 must validate the requested project/task identity and authenticate the strict
-schema-v3 runtime receipt with the existing account key. Require the DTO task ID
+runtime receipt with the existing account key. Require the DTO task ID
 to equal the requested task-directory ID. Missing/invalid receipts, destination
-mismatch, and schema v2 fail closed without mutation; schema v2 is not migrated,
-rewritten, or treated as unsigned. Existing-key verification does not create,
+mismatch, and task files with an invalid schema or no valid receipt fail closed without
+mutation; they are not migrated, rewritten, or treated as unsigned. Existing-key verification does not create,
 repair, or rotate the key. Never inspect or expose key bytes.
 
 Cleanup is limited to complete or aborted tasks and removes only
@@ -36,10 +36,10 @@ does not claim protection against unrelated hostile filesystem writers.
 Use an authorized disposable project root, never real task data. Create eligible
 fixtures through supported Workflow operations; do not edit runtime files to
 manufacture lifecycle state. Isolate all account-data and temporary environment
-paths as described in [manual verification](Verification.md#schema-v3-integrity-and-native-user-confirmation-disposable-only),
+paths as described in [manual verification](Verification.md#integrity-and-native-user-confirmation-disposable-only),
 and guard the resolved application-data path before creating/persisting tasks.
 Verify valid receipt authentication and requested identity precede cleanup and
-archive. Verify schema-v2 and wrong-task/wrong-project copies reject without any
+archive. Verify unrecognized-format and wrong-task/wrong-project copies reject without any
 byte changes. Then verify cleanup and repeat cleanup preserve runtime, scripts,
 and docs bytes; verify absent `temp/` succeeds. Verify archive moves the complete
 durable tree without `temp/`, preserves file hashes and the logical
