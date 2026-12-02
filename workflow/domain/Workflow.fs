@@ -76,9 +76,15 @@ type Evidence =
       Reference: string option
       Summary: string }
 
+// The binding and snapshot at which a governed verdict passed its Clean gate. Both travel together.
+type VerdictStamp =
+    { CertifiedBinding: string
+      CertifiedSnapshot: string }
+
 type EvidenceRecord =
     { Evidence: Evidence
-      Validity: EvidenceValidity }
+      Validity: EvidenceValidity
+      Certification: VerdictStamp option }
 
 type AcceptanceState =
     | Pending
@@ -491,6 +497,7 @@ type ReadinessReason =
     | UnmetDependency of string
     | UnmetGuard of string
     | TrackingRequired of string
+    | MandateRequired of string
     | OpenQuestion of string
 
 type Readiness =
@@ -632,6 +639,10 @@ type TaskCommand =
     | TrackingEstablished of TrackingBaseline
     | TrackingIncluded of string list
     | CoverageRecorded of CoverageRecord
+    // Decide-produced forms: a verdict stamped at its Clean gate, and the lapse of certified
+    // verdicts whose binding or snapshot is no longer live.
+    | EvidenceCertified of Evidence * VerdictStamp
+    | VerdictsLapsed of string list
 
 // Binding confirmation to command, revision, and requirement prevents reuse for another operation.
 type internal TrustedDecisionContext =
@@ -705,7 +716,9 @@ type EvidenceDto =
       Reference: string
       Summary: string
       Validity: string
-      SupersededReason: string }
+      SupersededReason: string
+      CertifiedBinding: string
+      CertifiedSnapshot: string }
 
 type AcceptanceDto =
     { Id: string
@@ -1281,6 +1294,7 @@ module internal CoverageCodes =
     let divergent = "COVERAGE_DIVERGENT"
     let findingsOpen = "COVERAGE_FINDINGS_OPEN"
     let emptyBatch = "COVERAGE_EMPTY_BATCH"
+    let reviewRequired = "COVERAGE_REVIEW_REQUIRED"
     let trackingRequired = "TRACKING_REQUIRED"
     let baseImmutable = "TRACKING_BASE_IMMUTABLE"
     let baseRequired = "TRACKING_BASE_REQUIRED"
@@ -1299,6 +1313,8 @@ module internal CoverageRules =
     let docsDirectory = "docs"
     let scriptsDirectory = "scripts"
     let gitDirectory = ".git"
+    // Key of the built-in software/harness review obligation.
+    let reviewObligationKey = "review"
 
 [<RequireQualifiedAccess>]
 module internal CoverageWire =
@@ -1315,6 +1331,8 @@ module internal CoverageWire =
     let Mandate = "mandate"
     let BindingId = "bindingId"
     let SnapshotId = "snapshotId"
+    let CertifiedBinding = "certifiedBindingId"
+    let CertifiedSnapshot = "certifiedSnapshotId"
     let Complete = "complete"
     let Clean = "clean"
     let Blockers = "blockers"
@@ -2646,7 +2664,9 @@ module private Dto =
           Reference = record.Evidence.Reference |> Option.defaultValue ""
           Summary = record.Evidence.Summary
           Validity = validity
-          SupersededReason = supersededReason }
+          SupersededReason = supersededReason
+          CertifiedBinding = record.Certification |> Option.map _.CertifiedBinding |> Option.defaultValue ""
+          CertifiedSnapshot = record.Certification |> Option.map _.CertifiedSnapshot |> Option.defaultValue "" }
 
     let private ownerDto (owner: Owner) =
         { Role = owner.Role
@@ -2853,6 +2873,9 @@ module private Dto =
             writeString writer "summary" record.Summary
             writeString writer "validity" record.Validity
             writeString writer "supersededReason" record.SupersededReason
+            if record.CertifiedBinding <> "" || record.CertifiedSnapshot <> "" then
+                writeString writer CoverageWire.CertifiedBinding record.CertifiedBinding
+                writeString writer CoverageWire.CertifiedSnapshot record.CertifiedSnapshot
             writer.WriteEndObject()
         writer.WriteEndArray()
         writer.WriteStartArray "acceptanceCriteria"
@@ -3159,7 +3182,7 @@ module private Dto =
         result {
             let! props = objectValue "evidence record" element
             do!
-                exactProperties
+                propertiesWithin
                     "evidence record"
                     [ "id"
                       "kind"
@@ -3171,6 +3194,7 @@ module private Dto =
                       "summary"
                       "validity"
                       "supersededReason" ]
+                    [ CoverageWire.CertifiedBinding; CoverageWire.CertifiedSnapshot ]
                     props
             let! id = stringProperty "id" props
             let! kind = stringProperty "kind" props
@@ -3182,6 +3206,8 @@ module private Dto =
             let! summary = stringProperty "summary" props
             let! validity = stringProperty "validity" props
             let! supersededReason = stringProperty "supersededReason" props
+            let! certifiedBinding = optionalStringProperty CoverageWire.CertifiedBinding props
+            let! certifiedSnapshot = optionalStringProperty CoverageWire.CertifiedSnapshot props
             return
                 { Id = id
                   Kind = kind
@@ -3192,7 +3218,9 @@ module private Dto =
                   Reference = reference
                   Summary = summary
                   Validity = validity
-                  SupersededReason = supersededReason }
+                  SupersededReason = supersededReason
+                  CertifiedBinding = certifiedBinding
+                  CertifiedSnapshot = certifiedSnapshot }
         }
 
     let private parseAcceptance element =
@@ -3793,9 +3821,20 @@ module private Domain =
                     Summary = summary }
         }
 
+    let private bindingIdRegex = Regex("^[0-9a-f]{64}$", RegexOptions.CultureInvariant)
+
+    // The stamp is admitted only as a pair of well-formed identifiers.
+    let private stampFromDto (dto: EvidenceDto) : Result<VerdictStamp option, RuntimeError> =
+        match dto.CertifiedBinding, dto.CertifiedSnapshot with
+        | "", "" -> Ok None
+        | binding, snapshot when bindingIdRegex.IsMatch binding && bindingIdRegex.IsMatch snapshot ->
+            Ok(Some { CertifiedBinding = binding; CertifiedSnapshot = snapshot })
+        | _ -> Error(InvalidInput $"evidence '{dto.Id}' has a malformed certification")
+
     let private evidenceFromDto (dto: EvidenceDto) =
         result {
             let! kind = parseEvidenceKind dto.Kind
+            let! certification = stampFromDto dto
             let! validity =
                 match dto.Validity, dto.SupersededReason with
                 | "valid", "" -> Ok Valid
@@ -3812,7 +3851,10 @@ module private Domain =
                       ProducerId = if String.IsNullOrWhiteSpace dto.ProducerId then None else Some dto.ProducerId
                       Reference = if String.IsNullOrWhiteSpace dto.Reference then None else Some dto.Reference
                       Summary = dto.Summary }
-            return { Evidence = evidence; Validity = validity }
+            return
+                { Evidence = evidence
+                  Validity = validity
+                  Certification = certification }
         }
 
     let private acceptanceFromDto (dto: AcceptanceDto) =
@@ -4442,11 +4484,11 @@ module private Domain =
                                      Some dto.ProducerRole)
 
                         if dto.Requirement = CoverageWire.CoverageRequired then
-                            if dto.MinimumCount <> 1 || target <> TaskTarget || checkpoint <> BeforeComplete then
+                            if dto.MinimumCount <> 1 || checkpoint <> BeforeComplete then
                                 return!
                                     Error (
                                         InvalidInput
-                                            $"coverage guard '{dto.Id}' must target the task before completion with minimumCount 1"
+                                            $"coverage guard '{dto.Id}' must apply before completion with minimumCount 1"
                                     )
 
                             return
@@ -4591,8 +4633,6 @@ module private Domain =
 
     let private contentIdRegex =
         Regex("^([0-7]{6}:([0-9a-f]{40}|[0-9a-f]{64})|absent)$", RegexOptions.CultureInvariant)
-
-    let private bindingIdRegex = Regex("^[0-9a-f]{64}$", RegexOptions.CultureInvariant)
 
     let private validContentId (value: string) = contentIdRegex.IsMatch value
 
@@ -4999,16 +5039,28 @@ module private Domain =
                 |> List.choose (fun reference ->
                     task.Evidence |> List.tryFind (fun record -> record.Evidence.Id = reference))
 
-    // Independence is judged against every WorkItem owner identity, because
-    // task-level coverage has no single guarded owner.
+    // Exact WorkItem targets of applicable coverage guards for the mandate; their children stay ordinary.
+    let private reviewTargetIds (task: TaskModel) (mandate: EvidenceKind) =
+        coverageRequirements task
+        |> List.choose (fun (guard, requirement) ->
+            match guard.Target with
+            | WorkItemTarget id when requirement.Mandate = mandate -> Some id
+            | _ -> None)
+
+    // Independence is judged against the owners of the implementation: every WorkItem owner
+    // identity except the review WorkItems themselves, because task-level coverage has no
+    // single guarded owner.
     let private coverageProducerAllowed
         (task: TaskModel)
         (requirement: CoverageRequirement)
         (producerRole: string option)
         (producerId: string option)
         =
+        let reviewTargets = reviewTargetIds task requirement.Mandate |> Set.ofList
+
         let ownerAgentIds =
             flattenItems task.WorkItems
+            |> List.filter (fun item -> not (reviewTargets.Contains item.Id))
             |> List.choose (fun item -> effectiveOwner task item.Id |> Option.bind (fun owner -> owner.AgentId))
 
         (requirement.ProducerRole |> Option.forall (fun role -> producerRole = Some role))
@@ -5029,6 +5081,84 @@ module private Domain =
         |> List.filter (fun requirement -> requirement.Mandate = mandate)
         |> List.forall (fun requirement -> coverageProducerAllowed task requirement producerRole producerId)
 
+    let private validEvidenceIds (task: TaskModel) =
+        task.Evidence
+        |> List.filter (fun record -> record.Validity = Valid)
+        |> List.map (fun record -> record.Evidence.Id)
+
+    let private governedMandates (task: TaskModel) =
+        coverageRequirements task |> List.map (fun (_, requirement) -> requirement.Mandate) |> List.distinct
+
+    let private findingIdsOf (task: TaskModel) (mandate: EvidenceKind) =
+        task.Coverage
+        |> List.filter (fun record -> record.Mandate = mandate)
+        |> List.collect (fun record -> record.Receipts |> List.collect (fun receipt -> receipt.Findings))
+        |> List.distinct
+
+    let private attachedRecords (task: TaskModel) (references: string list) =
+        references
+        |> List.choose (fun reference -> task.Evidence |> List.tryFind (fun record -> record.Evidence.Id = reference))
+
+    let private liveBindingId (task: TaskModel) (mandate: EvidenceKind) =
+        task.Tracking |> Option.map (fun tracking -> coverageBindingId task mandate (baselineIdOf tracking))
+
+    // A verdict counts only while Valid, stamped under the live binding (and, when a live
+    // snapshot is supplied, at that snapshot) and produced by an eligible producer.
+    let private verdictCurrent (task: TaskModel) (snapshot: string option) (record: EvidenceRecord) =
+        let mandate = record.Evidence.Kind
+
+        record.Validity = Valid
+        && producerEligible task mandate record.Evidence.ProducerRole record.Evidence.ProducerId
+        && (match record.Certification, liveBindingId task mandate with
+            | Some stamp, Some binding ->
+                stamp.CertifiedBinding = binding
+                && snapshot |> Option.forall (fun live -> live = stamp.CertifiedSnapshot)
+            | _ -> false)
+
+    // Applicable beforeComplete coverage guards on one WorkItem, as distinct mandates.
+    let private reviewMandatesFor (task: TaskModel) (workItemIdText: string) =
+        coverageRequirements task
+        |> List.choose (fun (guard, requirement) ->
+            match guard.Target, guard.Checkpoint with
+            | WorkItemTarget id, BeforeComplete when id = workItemIdText -> Some requirement.Mandate
+            | _ -> None)
+        |> List.distinct
+
+    let private isWorkItemCoverageGuard (guard: Guard) =
+        match guard.Requirement, guard.Target with
+        | CoverageRequired _, WorkItemTarget _ -> true
+        | _ -> false
+
+    // A review WorkItem is completed either on a certified verdict of the mandate (Clean) or on a
+    // still-valid finding recorded by coverage of the mandate (Discovery).
+    let private reviewAttached (task: TaskModel) (mandate: EvidenceKind) (references: string list) =
+        let findings = findingIdsOf task mandate
+
+        attachedRecords task references
+        |> List.exists (fun record ->
+            (record.Evidence.Kind = mandate && verdictCurrent task None record)
+            || (record.Validity = Valid && List.contains record.Evidence.Id findings))
+
+    // The built-in software/harness review obligation, when it is applicable and profile-materialized.
+    let private reviewObligation (task: TaskModel) =
+        if task.Profile <> SoftwareProfileId && task.Profile <> HarnessProfileId then
+            None
+        else
+            task.Guards
+            |> List.tryPick (fun guard ->
+                match guard.Origin, guard.Disposition, guard.Requirement with
+                | ProfileMaterialized, GuardDisposition.Applicable, EvidenceRequired requirement when
+                    guard.Checkpoint = BeforeComplete
+                    && Map.tryFind guard.Id task.ProfileGuardKeys = Some CoverageRules.reviewObligationKey
+                    ->
+                    Some(guard, requirement.Kind)
+                | _ -> None)
+
+    // An applicable review obligation needs an applicable beforeComplete WorkItem coverage guard for its kind.
+    let private missingReviewMandate (task: TaskModel) =
+        reviewObligation task
+        |> Option.filter (fun (_, kind) -> (reviewTargetIds task kind).IsEmpty)
+
     // independent production needs concrete, distinct producer
     // identities. Independence is proven against the guarded WorkItem's effective
     // owner; a TaskTarget guard has no owner identity and stays unsatisfied.
@@ -5039,13 +5169,17 @@ module private Domain =
         | GuardDisposition.Applicable ->
             match guard.Requirement with
             | EvidenceRequired requirement ->
+                // A governed verdict counts only when certified; unstamped or ineligible evidence is ordinary.
+                let governed = governedMandates task |> List.contains requirement.Kind
+
                 let matching =
                     guardEvidence task guard.Target
                     |> List.filter (fun record ->
                         record.Validity = Valid
                         && record.Evidence.Kind = requirement.Kind
                         && (requirement.ProducerRole
-                            |> Option.forall (fun role -> record.Evidence.ProducerRole = Some role)))
+                            |> Option.forall (fun role -> record.Evidence.ProducerRole = Some role))
+                        && (not governed || verdictCurrent task None record))
                     // a WorkItem may reference the same Evidence more
                     // than once; each distinct Evidence counts once toward
                     // MinimumCount and independent-producer satisfaction.
@@ -5068,16 +5202,21 @@ module private Domain =
                 else
                     matching.Length >= requirement.MinimumCount
             | CoverageRequired requirement ->
-                task.Tracking
-                |> Option.exists (fun tracking ->
-                    let bindingId = coverageBindingId task requirement.Mandate (baselineIdOf tracking)
+                match guard.Target with
+                | WorkItemTarget targetId ->
+                    findWorkItem targetId task.WorkItems
+                    |> Option.exists (fun item -> reviewAttached task requirement.Mandate item.EvidenceRefs)
+                | TaskTarget ->
+                    task.Tracking
+                    |> Option.exists (fun tracking ->
+                        let bindingId = coverageBindingId task requirement.Mandate (baselineIdOf tracking)
 
-                    task.Coverage
-                    |> List.exists (fun record ->
-                        record.Complete
-                        && record.Mandate = requirement.Mandate
-                        && record.BindingId = bindingId
-                        && producerEligible task requirement.Mandate record.ProducerRole record.ProducerId))
+                        task.Coverage
+                        |> List.exists (fun record ->
+                            record.Complete
+                            && record.Mandate = requirement.Mandate
+                            && record.BindingId = bindingId
+                            && producerEligible task requirement.Mandate record.ProducerRole record.ProducerId))
 
     let private beforeStartGuards (task: TaskModel) (workItem: WorkItem) =
         task.Guards
@@ -5121,7 +5260,12 @@ module private Domain =
                 else
                     []
 
-            let reasons = (unmet |> List.map UnmetDependency) @ unmetGuards @ untracked @ openQuestions
+            // A review obligation without a review WorkItem mandate would degrade to ordinary evidence.
+            let unmandated =
+                missingReviewMandate task |> Option.map (fun (guard, _) -> MandateRequired guard.Id) |> Option.toList
+
+            let reasons =
+                (unmet |> List.map UnmetDependency) @ unmetGuards @ unmandated @ untracked @ openQuestions
 
             if reasons.IsEmpty then Ready else NotReady reasons
         | _ -> NotReady [ WorkItemNotPending ]
@@ -5134,6 +5278,8 @@ module private Domain =
             | UnmetDependency id -> $"dependency '{id}' is not satisfied"
             | UnmetGuard id -> $"guard '{id}' is not satisfied"
             | TrackingRequired id -> $"{CoverageCodes.trackingRequired}: coverage guard '{id}' needs track-changes before work starts"
+            | MandateRequired id ->
+                $"{CoverageCodes.noGuard}: review obligation '{id}' needs an applicable beforeComplete coverage guard on a review WorkItem"
             | OpenQuestion id -> $"question '{id}' is open")
         |> String.concat "; "
 
@@ -5191,11 +5337,6 @@ module private Domain =
             | Verified refs -> not refs.IsEmpty
             | Pending -> false)
 
-    let private validEvidenceIds (task: TaskModel) =
-        task.Evidence
-        |> List.filter (fun record -> record.Validity = Valid)
-        |> List.map (fun record -> record.Evidence.Id)
-
     let private normalizeGuardSpec (task: TaskModel) (spec: GuardSpec) : Result<GuardSpec, RuntimeError> =
         result {
             let! id = guardId spec.Id
@@ -5223,11 +5364,11 @@ module private Domain =
                     }
                 | CoverageRequired value ->
                     result {
-                        if target <> TaskTarget || spec.Checkpoint <> BeforeComplete then
+                        if spec.Checkpoint <> BeforeComplete then
                             return!
                                 Error(
                                     InvalidInput
-                                        "a coverage guard must target the task and apply before completion"
+                                        "a coverage guard must apply before completion"
                                 )
 
                         let! producerRole = optionalNonEmpty "guard producerRole" value.ProducerRole
@@ -5268,13 +5409,17 @@ module private Domain =
         }
 
     // The canonical mechanical completion invariant for CompleteTask.
+    // Review WorkItem coverage guards are enforced when that WorkItem completes.
+    let private taskCompletionGuards (task: TaskModel) =
+        task.Guards
+        |> List.filter (fun guard -> guard.Checkpoint = BeforeComplete && not (isWorkItemCoverageGuard guard))
+
     let canCompleteTask (task: TaskModel) =
         allAcceptanceVerified task
         && allWorkTerminal task
         && not (hasOpenTaskWideQuestion task)
-        && (task.Guards
-            |> List.filter (fun guard -> guard.Checkpoint = BeforeComplete)
-            |> List.forall (guardSatisfied task))
+        && (missingReviewMandate task).IsNone
+        && (taskCompletionGuards task |> List.forall (guardSatisfied task))
 
     // reopening invalidates exactly the named targets, clears the
     // current handoff into immutable history, and returns the task to Open. Existing
@@ -5340,6 +5485,8 @@ module private Domain =
                     && (task.Guards
                         |> List.filter (fun guard ->
                             guard.Checkpoint = BeforeComplete
+                            // A review completion is retired only by its lapsed verdict, not by later finding resolution.
+                            && not (isWorkItemCoverageGuard guard)
                             && (match guard.Target with
                                 | WorkItemTarget targetId -> targetId = item.Id
                                 | TaskTarget -> false))
@@ -5817,19 +5964,10 @@ module private Domain =
         | Discovery
         | Clean
 
-    let private governedMandates (task: TaskModel) =
-        coverageRequirements task |> List.map (fun (_, requirement) -> requirement.Mandate) |> List.distinct
-
     let private evidenceKindOf (task: TaskModel) (reference: string) =
         task.Evidence
         |> List.tryFind (fun record -> record.Evidence.Id = reference)
         |> Option.map (fun record -> record.Evidence.Kind)
-
-    let private findingIdsOf (task: TaskModel) (mandate: EvidenceKind) =
-        task.Coverage
-        |> List.filter (fun record -> record.Mandate = mandate)
-        |> List.collect (fun record -> record.Receipts |> List.collect (fun receipt -> receipt.Findings))
-        |> List.distinct
 
     // Findings stay open until their Evidence is superseded through the existing evidence boundary.
     let openFindings (task: TaskModel) (mandate: EvidenceKind) =
@@ -5855,46 +5993,74 @@ module private Domain =
             match command with
             | AddEvidence evidence -> clean [ evidence.Kind ]
             | VerifyAcceptanceCriterion (_, references) -> clean (references |> List.choose (evidenceKindOf task))
-            | CompleteWorkItem (_, completion) ->
-                match clean (completion.EvidenceRefs |> List.choose (evidenceKindOf task)) with
-                | [] -> discovery completion.EvidenceRefs
-                | gates -> gates
+            | CompleteWorkItem (id, completion) ->
+                // Clean is the stronger gate, so it is listed first and wins the per-mandate dedupe.
+                let targeted = reviewMandatesFor task id |> List.map (fun mandate -> mandate, Discovery)
+
+                clean (completion.EvidenceRefs |> List.choose (evidenceKindOf task))
+                @ discovery completion.EvidenceRefs
+                @ targeted
+                |> List.distinctBy fst
             | CompleteTask _ -> governed |> List.map (fun mandate -> mandate, Clean)
             | _ -> []
 
+    // Resuming or completing work is observed once coverage is tracked, because a lapsed
+    // certification must retire the work that relied on it at the same accepted write.
     let coverageObservationNeeded (task: TaskModel) command =
+        let tracked = task.Lifecycle = "open" && task.Tracking.IsSome && not (coverageRequirements task).IsEmpty
+
         match command with
         | RecordCoverage _ -> true
+        | ResumeWorkItem _ -> tracked
+        | CompleteWorkItem _ -> tracked || not (coverageGates task command).IsEmpty
         | _ -> not (coverageGates task command).IsEmpty
 
     type CoverageView =
         { BindingId: string
           Items: (InventoryItem * CoverageReceipt option) list
           Stale: CoverageReceipt list
+          StaleRecords: CoverageRecord list
           Recorded: bool }
 
-    // A receipt counts only when its record carries the live binding and snapshot and its
-    // producer is eligible under every current guard of the mandate.
-    let coverageView (task: TaskModel) (mandate: EvidenceKind) (observation: Observation) : CoverageView =
+    // A record counts only when it carries the live binding and snapshot and its producer is
+    // eligible under every current guard of the mandate.
+    let private partitionRecords (task: TaskModel) (mandate: EvidenceKind) (observation: Observation) =
         let bindingId = coverageBindingId task mandate observation.BaselineId
 
-        let current, other =
-            task.Coverage
-            |> List.filter (fun record -> record.Mandate = mandate)
-            |> List.partition (fun record ->
-                record.BindingId = bindingId
-                && record.SnapshotId = observation.SnapshotId
-                && producerEligible task mandate record.ProducerRole record.ProducerId)
+        task.Coverage
+        |> List.filter (fun record -> record.Mandate = mandate)
+        |> List.partition (fun record ->
+            record.BindingId = bindingId
+            && record.SnapshotId = observation.SnapshotId
+            && producerEligible task mandate record.ProducerRole record.ProducerId)
+
+    let coverageView (task: TaskModel) (mandate: EvidenceKind) (observation: Observation) : CoverageView =
+        let current, other = partitionRecords task mandate observation
 
         let receipts =
             current
             |> List.collect (fun record -> record.Receipts)
             |> List.fold (fun state receipt -> Map.add receipt.Item receipt state) Map.empty
 
-        { BindingId = bindingId
+        { BindingId = coverageBindingId task mandate observation.BaselineId
           Items = observation.Items |> List.map (fun item -> item, Map.tryFind item.Identity.Path receipts)
           Stale = other |> List.collect (fun record -> record.Receipts)
+          StaleRecords = other
           Recorded = current |> List.exists (fun record -> record.Complete) }
+
+    // The one completeness predicate shared by the gates and the advisory projection: every live
+    // item has a current receipt and a current eligible Complete record exists, also for an empty inventory.
+    let coverageComplete (view: CoverageView) =
+        view.Recorded && view.Items |> List.forall (fun (_, receipt) -> receipt.IsSome)
+
+    // Findings referenced by current eligible records that are still Valid.
+    let private currentFindingIds (task: TaskModel) (mandate: EvidenceKind) (observation: Observation) =
+        let current, _ = partitionRecords task mandate observation
+        let valid = validEvidenceIds task |> Set.ofList
+
+        current
+        |> List.collect (fun record -> record.Receipts |> List.collect (fun receipt -> receipt.Findings))
+        |> List.filter valid.Contains
 
     let private firstPaths (paths: string list) =
         paths |> List.truncate CoverageRules.maxNamedPaths |> List.map (fun path -> $"'{path}'") |> String.concat ", "
@@ -5905,10 +6071,14 @@ module private Domain =
         let remaining = view.Items |> List.filter (fun (_, receipt) -> receipt.IsNone) |> List.map (fun (item, _) -> item.Identity.Path)
 
         match remaining, gate with
-        | first :: _, _ when not view.Stale.IsEmpty ->
+        | first :: _, _ when not view.StaleRecords.IsEmpty ->
             Some(codedTransition CoverageCodes.stale $"receipts for mandate '{name}' are no longer current ({remaining.Length} item(s) remaining, first '{first}'); run record-coverage again")
         | first :: _, _ ->
             Some(codedTransition CoverageCodes.incomplete $"{remaining.Length} changed item(s) have no current receipt for mandate '{name}' (first '{first}')")
+        | [], _ when not (coverageComplete view) && not view.StaleRecords.IsEmpty ->
+            Some(codedTransition CoverageCodes.stale $"no current eligible complete record exists for mandate '{name}'; earlier records are no longer current, run record-coverage again")
+        | [], _ when not (coverageComplete view) ->
+            Some(codedTransition CoverageCodes.incomplete $"no current eligible complete record exists for mandate '{name}'; run record-coverage")
         | [], Discovery -> None
         | [], Clean ->
             match openFindings task mandate with
@@ -5921,16 +6091,88 @@ module private Domain =
                 | divergent ->
                     Some(codedTransition CoverageCodes.divergent $"the delivery snapshot differs from the working tree for {firstPaths divergent}; restage or restore these paths")
 
+    // A stamp is live only under the current binding and snapshot.
+    let private stampLapsed (task: TaskModel) (live: Observation) (record: EvidenceRecord) =
+        match record.Certification with
+        | Some stamp ->
+            stamp.CertifiedBinding <> coverageBindingId task record.Evidence.Kind live.BaselineId
+            || stamp.CertifiedSnapshot <> live.SnapshotId
+        | None -> false
+
+    // Valid certified verdicts whose binding or snapshot is no longer live.
+    let private lapsedVerdictIds (task: TaskModel) (live: Observation) =
+        task.Evidence
+        |> List.filter (fun record -> record.Validity = Valid && stampLapsed task live record)
+        |> List.map (fun record -> record.Evidence.Id)
+
+    let private lapsedVerdictError (reference: string) (kind: EvidenceKind) =
+        codedTransition
+            CoverageCodes.stale
+            $"verdict '{reference}' was certified for an earlier snapshot or policy; record fresh {evidenceKindToString kind} coverage and a fresh verdict"
+
+    // Fresh receipts do not certify a semantic verdict: a used verdict must be stamped, current and eligible.
+    let private verdictViolation (task: TaskModel) (live: Observation) (record: EvidenceRecord) : RuntimeError option =
+        let reference = record.Evidence.Id
+        let kind = record.Evidence.Kind
+
+        match record.Certification with
+        | None ->
+            Some(codedTransition CoverageCodes.reviewRequired $"'{reference}' is not a certified {evidenceKindToString kind} verdict; certification happens when it is added after the Clean gate passes")
+        | Some _ when stampLapsed task live record -> Some(lapsedVerdictError reference kind)
+        | Some _ when not (producerEligible task kind record.Evidence.ProducerRole record.Evidence.ProducerId) ->
+            Some(codedTransition CoverageCodes.reviewRequired $"'{reference}' was produced by a producer that is not eligible for mandate '{evidenceKindToString kind}'")
+        | Some _ -> None
+
+    // Attachments and citations are judged against the live observation after the gates pass.
+    let private attachmentViolation (task: TaskModel) (live: Observation) (command: TaskCommand) : RuntimeError option =
+        let governed = governedMandates task
+
+        let governedVerdicts (references: string list) =
+            attachedRecords task references |> List.filter (fun record -> List.contains record.Evidence.Kind governed)
+
+        match command with
+        | VerifyAcceptanceCriterion (_, references) ->
+            governedVerdicts references |> List.tryPick (verdictViolation task live)
+        | CompleteWorkItem (id, completion) ->
+            let verdicts = governedVerdicts completion.EvidenceRefs
+
+            // A review WorkItem needs a verdict of its mandate or a finding of current coverage.
+            let reviewViolation (mandate: EvidenceKind) =
+                if verdicts |> List.exists (fun record -> record.Evidence.Kind = mandate) then
+                    None
+                elif completion.EvidenceRefs |> List.exists (fun reference -> List.contains reference (currentFindingIds task mandate live)) then
+                    None
+                elif completion.EvidenceRefs |> List.exists (fun reference -> List.contains reference (findingIdsOf task mandate)) then
+                    Some(codedTransition CoverageCodes.stale $"the attached finding for mandate '{evidenceKindToString mandate}' is not referenced by current coverage; record fresh coverage")
+                else
+                    Some(codedTransition CoverageCodes.reviewRequired $"WorkItem '{id}' needs a certified {evidenceKindToString mandate} verdict or a finding recorded by current coverage as completion evidence")
+
+            match verdicts |> List.tryPick (verdictViolation task live) with
+            | Some error -> Some error
+            | None -> reviewMandatesFor task id |> List.tryPick reviewViolation
+        | CompleteTask _ ->
+            task.Evidence
+            |> List.tryFind (fun record -> record.Validity = Valid && stampLapsed task live record)
+            |> Option.map (fun record -> lapsedVerdictError record.Evidence.Id record.Evidence.Kind)
+        | _ -> None
+
     // The authoritative gate check against a live observation.
-    let private checkGates (task: TaskModel) (observed: Observed) (gates: (EvidenceKind * CoverageGate) list) : Result<unit, RuntimeError> =
+    let private checkGates
+        (task: TaskModel)
+        (observed: Observed)
+        (command: TaskCommand)
+        (gates: (EvidenceKind * CoverageGate) list)
+        : Result<unit, RuntimeError> =
         match task.Tracking, observed.Live with
         | None, _ -> Error trackingRequired
         | Some _, None -> Error observerRequired
         | Some _, Some live ->
-            gates
-            |> List.tryPick (gateViolation task live)
-            |> Option.map Error
-            |> Option.defaultValue (Ok())
+            match gates |> List.tryPick (gateViolation task live) with
+            | Some error -> Error error
+            | None ->
+                attachmentViolation task live command
+                |> Option.map Error
+                |> Option.defaultValue (Ok())
 
     let private decideRecordCoverage
         (now: DateTimeOffset)
@@ -5978,6 +6220,15 @@ module private Domain =
 
             if submission.Receipts.IsEmpty && not observation.Items.IsEmpty then
                 return! Error(codedInput CoverageCodes.emptyBatch "a receipt batch needs at least one receipt while changed items exist")
+
+            // An empty inventory is certified by one empty submission per binding and snapshot.
+            if submission.Receipts.IsEmpty && current.Recorded then
+                return!
+                    Error(
+                        codedInput
+                            CoverageCodes.duplicateReceipt
+                            $"mandate '{name}' already has a current certifying record for an empty inventory"
+                    )
 
             let items = observation.Items |> List.map (fun item -> item.Identity.Path, item.Identity.ContentId) |> Map.ofList
             let received = current.Items |> List.choose (fun (item, receipt) -> receipt |> Option.map (fun _ -> item.Identity.Path)) |> Set.ofList
@@ -6091,9 +6342,16 @@ module private Domain =
 
                             match unsatisfied with
                             | guard :: _ ->
-                                Error
-                                    [ InvalidTransition
-                                          $"WorkItem '{id}' cannot complete while guard '{guard.Id}' is not satisfied" ]
+                                match guard.Requirement with
+                                | CoverageRequired requirement ->
+                                    Error
+                                        [ codedTransition
+                                              CoverageCodes.reviewRequired
+                                              $"WorkItem '{id}' needs a certified {evidenceKindToString requirement.Mandate} verdict or a finding recorded by current coverage as completion evidence (guard '{guard.Id}')" ]
+                                | EvidenceRequired _ ->
+                                    Error
+                                        [ InvalidTransition
+                                              $"WorkItem '{id}' cannot complete while guard '{guard.Id}' is not satisfied" ]
                             | [] -> Ok [ CompleteWorkItem(id, { Result = result; EvidenceRefs = evidenceRefs }) ]
         | WaitWorkItem (id, condition) ->
             match findWorkItem id task.WorkItems with
@@ -6491,8 +6749,7 @@ module private Domain =
                         Error [ InvalidTransition "task cannot complete while a TaskWide question is open" ]
                     elif not (canCompleteTask task) then
                         let unsatisfied =
-                            task.Guards
-                            |> List.filter (fun guard -> guard.Checkpoint = BeforeComplete)
+                            taskCompletionGuards task
                             |> List.tryFind (fun guard -> not (guardSatisfied task guard))
 
                         match unsatisfied with
@@ -6508,8 +6765,10 @@ module private Domain =
             | Some _, Some live -> decideRecordCoverage now task live submission
         | TrackingEstablished _
         | TrackingIncluded _
-        | CoverageRecorded _ ->
-            Error [ InvalidInput "tracking and coverage events are produced by decide and cannot be applied as commands" ]
+        | CoverageRecorded _
+        | EvidenceCertified _
+        | VerdictsLapsed _ ->
+            Error [ InvalidInput "tracking, coverage and certification events are produced by decide and cannot be applied as commands" ]
 
     // the registry is required for reclassification and profile
     // reconciliation; a task whose profile is no longer registered cannot mutate.
@@ -6608,18 +6867,79 @@ module private Domain =
                 | Ok (NewDecision decision) -> return DecisionAdded decision :: syncEvents
         }
 
+    // A review obligation without its WorkItem mandate would let review evidence degrade to ordinary evidence.
+    let private reviewMandateRefusal (task: TaskModel) (command: TaskCommand) =
+        match missingReviewMandate task with
+        | None -> None
+        | Some (guard, kind) ->
+            let refusal =
+                codedTransition
+                    CoverageCodes.noGuard
+                    $"review obligation '{guard.Id}' needs an applicable beforeComplete coverage guard on a review WorkItem for mandate '{evidenceKindToString kind}'; add that guard first"
+
+            match command with
+            | AddEvidence evidence when evidence.Kind = kind -> Some refusal
+            | VerifyAcceptanceCriterion (_, references) when
+                references |> List.choose (evidenceKindOf task) |> List.contains kind
+                ->
+                Some refusal
+            | CompleteWorkItem _
+            | CompleteTask _ -> Some refusal
+            | _ -> None
+
+    // A governed verdict is stamped only after its Clean gate passed, under the live binding and snapshot.
+    let private certifyVerdicts (task: TaskModel) (live: Observation) (events: TaskCommand list) =
+        events
+        |> List.map (fun event ->
+            match event with
+            | AddEvidence evidence when List.contains evidence.Kind (governedMandates task) ->
+                if producerEligible task evidence.Kind evidence.ProducerRole evidence.ProducerId then
+                    Ok(
+                        EvidenceCertified(
+                            evidence,
+                            { CertifiedBinding = coverageBindingId task evidence.Kind live.BaselineId
+                              CertifiedSnapshot = live.SnapshotId }
+                        )
+                    )
+                else
+                    Error(
+                        codedTransition
+                            CoverageCodes.producerMismatch
+                            $"producerRole/producerId do not satisfy the coverage guard for mandate '{evidenceKindToString evidence.Kind}'"
+                    )
+            | other -> Ok other)
+        |> collectResults
+
     // Every apply path passes through the coverage gates, so direct native calls cannot bypass them.
+    // An accepted observed checkpoint also lapses certified verdicts that are no longer live, in the same write.
     let private decideCommand (now: DateTimeOffset) (trustedContext: TrustedDecisionContext option) (observed: Observed) (task: TaskModel) command =
-        match coverageGates task command with
-        | [] -> decideUngated now trustedContext observed task command
-        | _ when task.Tracking.IsNone -> Error [ trackingRequired ]
-        | gates ->
-            match decideUngated now trustedContext observed task command with
-            | Error errors -> Error errors
-            | Ok events ->
-                match checkGates task observed gates with
-                | Ok() -> Ok events
-                | Error error -> Error [ error ]
+        match reviewMandateRefusal task command with
+        | Some error -> Error [ error ]
+        | None ->
+            let gates = coverageGates task command
+
+            if gates.IsEmpty && not (coverageObservationNeeded task command) then
+                decideUngated now trustedContext observed task command
+            elif not gates.IsEmpty && task.Tracking.IsNone then
+                Error [ trackingRequired ]
+            else
+                match decideUngated now trustedContext observed task command with
+                | Error errors -> Error errors
+                | Ok events ->
+                    match task.Tracking, observed.Live with
+                    | None, _ -> Ok events
+                    | Some _, None -> Error [ observerRequired ]
+                    | Some _, Some live ->
+                        match checkGates task observed command gates with
+                        | Error error -> Error [ error ]
+                        | Ok() ->
+                            match certifyVerdicts task live events with
+                            | Error error -> Error [ error ]
+                            | Ok certified ->
+                                match lapsedVerdictIds task live with
+                                | lapsed when task.Lifecycle = "open" && not lapsed.IsEmpty ->
+                                    Ok(certified @ [ VerdictsLapsed lapsed ])
+                                | _ -> Ok certified
 
     // baselined profile drift reconciles monotonically toward the
     // current registry profile; removed requirements are never deleted.
@@ -6712,7 +7032,11 @@ module private Domain =
                         { task with
                             Guards =
                                 (task.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized))
-                                @ (syncedGuards |> List.map _.Guard) }
+                                @ (syncedGuards |> List.map _.Guard)
+                            ProfileGuardKeys =
+                                syncedGuards
+                                |> List.choose (fun item -> item.Key |> Option.map (fun key -> item.Guard.Id, key))
+                                |> Map.ofList }
 
                     match decideCommand now trustedContext observed prospective command with
                     | Error errors -> Error errors
@@ -6747,6 +7071,90 @@ module private Domain =
 
     let decideTrusted (profiles: Map<string, EffectiveProfile>) (now: DateTimeOffset) context task command =
         decideWithTrustedContext profiles now (Some context) unobserved task command
+
+    let private lapsedVerdictReason =
+        $"{CoverageCodes.stale}: the certified verdict no longer matches the live coverage binding and snapshot"
+
+    // Retires Evidence through the deterministic cascade. A certified verdict also returns every
+    // criterion that cited it to Pending, even when other references remain, and reopens the review
+    // WorkItems completed on it; findings and history are retained.
+    let private supersedeEvidence (taskWide: bool) (current: TaskModel) (ids: string list) (reason: string) =
+        let retiring (record: EvidenceRecord) = record.Validity = Valid && List.contains record.Evidence.Id ids
+
+        let certified =
+            current.Evidence
+            |> List.filter (fun record -> retiring record && record.Certification.IsSome)
+            |> List.map (fun record -> record.Evidence.Id)
+
+        let evidence =
+            current.Evidence
+            |> List.map (fun record ->
+                if retiring record then
+                    { record with Validity = Superseded reason }
+                else
+                    record)
+
+        let validIds =
+            evidence
+            |> List.filter (fun record -> record.Validity = Valid)
+            |> List.map (fun record -> record.Evidence.Id)
+
+        // Cascade step 2: a Verified AC keeps only still-Valid references and returns to
+        // Pending when none remain or when it relied on a certified verdict.
+        let acceptanceCriteria =
+            current.AcceptanceCriteria
+            |> List.map (fun criterion ->
+                match criterion.State with
+                | Verified refs ->
+                    let remaining = refs |> List.filter (fun reference -> List.contains reference validIds)
+                    let reliedOnVerdict = refs |> List.exists (fun reference -> List.contains reference certified)
+
+                    if remaining.IsEmpty || reliedOnVerdict || (taskWide && not certified.IsEmpty) then
+                        { criterion with State = Pending }
+                    else
+                        { criterion with State = Verified remaining }
+                | Pending -> criterion)
+
+        let reviewItemIds =
+            current.Guards
+            |> List.choose (fun guard ->
+                match guard.Target with
+                | WorkItemTarget id when isWorkItemCoverageGuard guard -> Some id
+                | _ -> None)
+            |> Set.ofList
+
+        let rec reopenReviews (items: WorkItem list) =
+            items
+            |> List.map (fun (item: WorkItem) ->
+                let reopened =
+                    item.State = DoneWork
+                    && reviewItemIds.Contains item.Id
+                    && item.EvidenceRefs |> List.exists (fun reference -> List.contains reference certified)
+
+                { item with
+                    State = (if reopened then PendingWork else item.State)
+                    // Non-Task Result field: this is the WorkItem record payload.
+                    Result = (if reopened then None else item.Result)
+                    Children = reopenReviews item.Children })
+
+        // Cascade steps 3-6: the mechanical cascade reopens affected
+        // WorkItems/parents and the Task lifecycle after the Evidence flips.
+        // Superseded Evidence no longer counts as attached to a WorkItem,
+        // so stale refs are pruned before the cascade evaluates Guards.
+        let rec pruneEvidenceRefs (items: WorkItem list) =
+            items
+            |> List.map (fun item ->
+                { item with
+                    EvidenceRefs =
+                        item.EvidenceRefs
+                        |> List.filter (fun reference -> List.contains reference validIds)
+                    Children = pruneEvidenceRefs item.Children })
+
+        invalidationCascade
+            { current with
+                Evidence = evidence
+                AcceptanceCriteria = acceptanceCriteria
+                WorkItems = pruneEvidenceRefs (reopenReviews current.WorkItems) }
 
     let evolve (task: TaskModel) events =
         events
@@ -6797,54 +7205,21 @@ module private Domain =
                             current.WorkItems
                             |> mapWorkItem id (fun item -> { item with Owner = Some owner }) }
                 | AddEvidence evidence ->
-                    { current with Evidence = current.Evidence @ [ { Evidence = evidence; Validity = Valid } ] }
-                | SupersedeEvidence (id, reason) ->
-                    let evidence =
-                        current.Evidence
-                        |> List.map (fun record ->
-                            if record.Evidence.Id = id then
-                                { record with Validity = Superseded reason }
-                            else
-                                record)
-
-                    let validIds =
-                        evidence
-                        |> List.filter (fun record -> record.Validity = Valid)
-                        |> List.map (fun record -> record.Evidence.Id)
-
-                    // Cascade step 2: a Verified AC keeps only still-Valid references
-                    // and returns to Pending when none remain.
-                    let acceptanceCriteria =
-                        current.AcceptanceCriteria
-                        |> List.map (fun criterion ->
-                            match criterion.State with
-                            | Verified refs ->
-                                let remaining = refs |> List.filter (fun reference -> List.contains reference validIds)
-
-                                if remaining.IsEmpty then
-                                    { criterion with State = Pending }
-                                else
-                                    { criterion with State = Verified remaining }
-                            | Pending -> criterion)
-
-                    // Cascade steps 3-6: the mechanical cascade reopens affected
-                    // WorkItems/parents and the Task lifecycle after the Evidence flips.
-                    // Superseded Evidence no longer counts as attached to a WorkItem,
-                    // so stale refs are pruned before the cascade evaluates Guards.
-                    let rec pruneEvidenceRefs (items: WorkItem list) =
-                        items
-                        |> List.map (fun item ->
-                            { item with
-                                EvidenceRefs =
-                                    item.EvidenceRefs
-                                    |> List.filter (fun reference -> List.contains reference validIds)
-                                Children = pruneEvidenceRefs item.Children })
-
-                    invalidationCascade
-                        { current with
-                            Evidence = evidence
-                            AcceptanceCriteria = acceptanceCriteria
-                            WorkItems = pruneEvidenceRefs current.WorkItems }
+                    { current with
+                        Evidence =
+                            current.Evidence
+                            @ [ { Evidence = evidence
+                                  Validity = Valid
+                                  Certification = None } ] }
+                | EvidenceCertified (evidence, stamp) ->
+                    { current with
+                        Evidence =
+                            current.Evidence
+                            @ [ { Evidence = evidence
+                                  Validity = Valid
+                                  Certification = Some stamp } ] }
+                | SupersedeEvidence (id, reason) -> supersedeEvidence false current [ id ] reason
+                | VerdictsLapsed ids -> supersedeEvidence true current ids lapsedVerdictReason
                 | VerifyAcceptanceCriterion (id, refs) ->
                     { current with
                         AcceptanceCriteria =
@@ -8394,6 +8769,7 @@ let private readyProjection (task: TaskModel) (offset: int) (limit: int) =
                         | UnmetDependency id -> add "dependency" (Some id) None None
                         | UnmetGuard id -> add "guard" (Some id) None None
                         | TrackingRequired id -> add "trackingRequired" (Some id) None None
+                        | MandateRequired id -> add "mandateRequired" (Some id) None None
                         | OpenQuestion id -> add "question" (Some id) None None
                         | WorkItemNotPending -> ())
                 | Ready -> ()
@@ -8541,7 +8917,7 @@ let private coverageReport
               CoverageWire.Includes, jsonStrings tracking.Includes ]
 
     let findingsOpen = Domain.openFindings task mandate
-    let complete = count CoverageWire.Remaining = 0 && coverage.Recorded
+    let complete = Domain.coverageComplete coverage
 
     let blockers =
         jsonObject

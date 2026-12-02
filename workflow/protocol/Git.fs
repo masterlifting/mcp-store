@@ -599,6 +599,7 @@ let private divergentPaths
     (baseline: TrackingBaseline)
     (included: string -> bool)
     (exempt: Set<string>)
+    (recreated: Set<string>)
     : Async<Result<string list, RuntimeError>> =
     asyncResult {
         let! staged = diffPaths repository [ Arg.cached; baseline.Base ]
@@ -616,7 +617,7 @@ let private divergentPaths
                 }
 
         return
-            Set.union (Set.intersect staged unstaged) (Set.intersect committed headToWorktree)
+            Set.unionMany [ Set.intersect staged unstaged; Set.intersect committed headToWorktree; recreated ]
             |> Set.filter (fun path -> included path && not (exempt.Contains path))
             |> Set.toList
     }
@@ -661,7 +662,14 @@ let private observe (repository: Repository) (baseline: TrackingBaseline) : Asyn
             if items.Length > Limit.items then
                 return! fail Code.tooManyItems $"more than {Limit.items} changed items; narrow the task or split it"
             else
-                let! divergent = divergentPaths repository baseline included (Set.ofList unchanged)
+                // Deleted from the delivery yet present in the worktree: the untracked recreation is delivered as a deletion.
+                let recreated =
+                    diffEntries
+                    |> List.filter (fun entry -> entry.DestinationMode = Mode.none && current[entry.Path] <> absent)
+                    |> List.map _.Path
+                    |> Set.ofList
+
+                let! divergent = divergentPaths repository baseline included (Set.ofList unchanged) recreated
                 return observationOf baseline items unchanged divergent
     }
 
