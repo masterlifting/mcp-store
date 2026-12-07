@@ -12,9 +12,7 @@
     <!-- Packaging must not embed a checkout-specific source revision. -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
-  <ItemGroup>
-    <PackageReference Include="ModelContextProtocol.Core" Version="2.4.1" />
-  </ItemGroup>
+  <Import Project="../infrastructure/mcp/Adapter.props" />
   <ItemGroup>
     <Compile Include="domain/Domain.fs" />
     <Compile Include="domain/Budgets.fs" />

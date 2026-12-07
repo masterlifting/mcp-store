@@ -11,9 +11,7 @@
     <!-- SDK default re-injects the current commit SHA into AssemblyInformationalVersion and therefore the DLL payload; keep it off so packaging does not embed HEAD. -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
-  <ItemGroup>
-    <PackageReference Include="ModelContextProtocol.Core" Version="2.4.1" />
-  </ItemGroup>
+  <Import Project="../infrastructure/mcp/Adapter.props" />
   <ItemGroup>
     <Compile Include="domain/Computation.fs" />
     <Compile Include="domain/Integrity.fs" />

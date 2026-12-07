@@ -740,6 +740,8 @@ let private confirm (server: McpServer) (cancellationToken: CancellationToken) (
             schema.Properties["confirm"] <- ElicitRequestParams.BooleanSchema()
             schema.Required <- [| "confirm" |]
             let! response = server.ElicitAsync(ElicitRequestParams(Message = message, RequestedSchema = schema), cancellationToken)
+            // The answer can arrive after the call was cancelled or stdin closed; that also denies.
+            cancellationToken.ThrowIfCancellationRequested()
             return if isConfirmed response then Some("workflow-server:" + Guid.NewGuid().ToString("N")) else None
         with _ ->
             return None
@@ -813,9 +815,6 @@ let private invokeTool (request: RequestContext<CallToolRequestParams>) (cancell
             return failure (InternalFailure "runtime operation failed")
     }
 
-// runStdio returns at end of input; main drains these so process exit cannot cut off a sidecar write.
-let private inFlight = Collections.Concurrent.ConcurrentDictionary<Tasks.Task, unit>()
-
 // The tool token reaches only the confirmation wait; an approved apply is never interrupted.
 let private tools =
     JsonNode.Parse(toolCatalog).AsArray()
@@ -823,10 +822,7 @@ let private tools =
         let name = entry["name"].GetValue<string>()
 
         McpAdapter.requestTool name (entry["description"].GetValue<string>()) (entry["inputSchema"].ToJsonString()) (fun request cancellationToken ->
-            let call = Async.StartAsTask(invokeTool request cancellationToken name)
-            inFlight.TryAdd(call, ()) |> ignore
-            call.ContinueWith(fun (_: Tasks.Task) -> inFlight.TryRemove(call :> Tasks.Task) |> ignore) |> ignore
-            call))
+            Async.StartAsTask(invokeTool request cancellationToken name)))
     |> Seq.toList
 
 let private validateCatalog args =
@@ -858,11 +854,5 @@ let main args =
         McpAdapter.runStdio "mcp-store-workflow" "1" (Some "2025-11-25") tools
         |> Async.AwaitTask
         |> Async.RunSynchronously
-
-        // Calls never fault (the terminal boundary converts failures); a cancelled one has nothing left to drain.
-        try
-            Tasks.Task.WaitAll(Seq.toArray inFlight.Keys)
-        with :? AggregateException ->
-            ()
 
         0

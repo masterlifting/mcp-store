@@ -413,7 +413,9 @@ whose multi-round-trip elicitation is unqualified. Accepted SDK differences:
 `initialize` always answers `2025-11-25`; capabilities are `tools.listChanged`
 and `logging`; transport errors follow [`dotnet/README.md`](../dotnet/README.md);
 the form has an SDK request id, `mode: "form"` and no `additionalProperties`
-(extra content keys still deny).
+(extra content keys still deny). The host checks the call's cancellation token
+after the answer and before the grant; a cancellation that arrives after that
+check does not stop the approved apply.
 
 ## Build and distribution
 

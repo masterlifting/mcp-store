@@ -2,9 +2,9 @@
 
 `Adapter.fs` (`module McpAdapter`) is the one shared edge between F# producers
 and the official MCP SDK `ModelContextProtocol.Core`. A producer compiles it as a
-source file (`<Compile Include="../infrastructure/mcp/Adapter.fs" />`) and adds
-the package reference; there is no separate assembly. Domain and runtime code
-stay free of SDK types.
+source file (`<Compile Include="../infrastructure/mcp/Adapter.fs" />`) and
+imports `Adapter.props`, the one owner of the SDK package version; there is no
+separate assembly. Domain and runtime code stay free of SDK types.
 
 ## API
 
@@ -24,8 +24,9 @@ stay free of SDK types.
 
 ## Verified SDK behavior (2.4.1)
 
-- At stdin EOF the SDK lets running calls finish; `runStdio` cancels them, so
-  child processes stop with the session.
+- At stdin EOF the SDK lets running calls finish and awaits them before
+  `RunAsync` returns; `runStdio` cancels their tokens, so child processes stop
+  with the session. Producers need no drain of their own.
 - A thrown tool exception becomes the generic text
   `An error occurred invoking '<name>'`; producers return their own error payloads.
 - Capabilities are always `tools.listChanged: true` and `logging: {}`.
