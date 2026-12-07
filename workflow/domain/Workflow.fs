@@ -661,7 +661,9 @@ type internal TrustedDecisionRequest =
       Command: TaskCommand
       Operation: string
       Kind: DecisionKind
-      Target: DecisionTarget }
+      Target: DecisionTarget
+      // The prepared task lets the host render a human-readable confirmation; binding ignores it.
+      Task: TaskModel }
 
 // Matching task state and command prevents stale confirmation reuse.
 let internal bindTrustedDecisionRequest
@@ -901,7 +903,7 @@ let private parseContractState (value: string) : Result<ContractState, RuntimeEr
     | "baselined" -> Ok Baselined
     | _ -> Error (InvalidInput "contract state must be 'draft' or 'baselined'")
 
-let private evidenceKindToString (kind: EvidenceKind) =
+let internal evidenceKindToString (kind: EvidenceKind) =
     let (EvidenceKind.EvidenceKind value) = kind
     value
 
@@ -7385,7 +7387,8 @@ let internal prepareTrustedDecision
                       Command = command
                       Operation = metadata.Operation
                       Kind = kind
-                      Target = target }
+                      Target = target
+                      Task = task }
             | _ -> Error errors
         | _ -> Error errors
 

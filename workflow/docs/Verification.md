@@ -236,6 +236,15 @@ stronger same-account claim and is not established here. Do not report OS-key
 isolation as passed or infer an automatic qualification waiver from this
 narrower procedure.
 
+On a disposable task, add a valid `beforeComplete` coverage guard with
+`"waiver":"waivableBy:user"`, using the profile's approved mandate and a
+configured `producerRole` with `"independent":true`. Call `waive-guard` for it,
+record the revision and `runtime.json` bytes, and read the native form: it must
+show the `Waive guard?` action, the guard id, target and checkpoint, the coverage
+mandate, producer role and independence criteria, and that the required coverage
+will be waived. Decline, then verify the same revision and bytes. This check does
+not approve the waiver or qualify approval behavior.
+
 On a disposable copy of a task file that does not match the strict format,
 invoke a read and verify the `task schema is invalid` error and byte-for-byte
 no-write rejection.
@@ -246,10 +255,18 @@ short-name, case, volume, or other identity rebinding.
 
 Exercise unsupported native protocol/form capability and malformed native
 responses as distinct bounded fail-closed diagnostics, with unchanged state and
-no pending mutation. Verify the real confirmation wait is bounded at 120 seconds;
-an actual timeout must fail closed with no persistence and no stranded pending
-operation. Do not expose a model-controlled timeout. Record each unrun case as
-unqualified. No lost-key recovery, key rotation/repair, migration, archive
+no pending mutation. Workflow applies no confirmation timer. Leave one real form
+unanswered for more than 120 seconds and verify the call is still pending, then
+answer it: accepting the exact displayed operation must persist exactly one User
+Decision and one revision increment. Separately verify that decline, dismissal,
+client cancellation, closing stdin while the form is open, and a stale task
+state each fail closed with unchanged runtime bytes and no stranded waiter (the
+server exits at end of input and a later identical call prompts normally). Also
+close stdin right after an admitted prompt-free call and verify its one response
+still arrives. The client's own tool execution limit is independent; record
+the observed limit. If the client disconnects after approval, the apply may
+commit without delivering its response; re-read the task rather than retrying.
+Do not expose a model-controlled timeout. Record each unrun case as unqualified. No lost-key recovery, key rotation/repair, migration, archive
 rebinding, release, install, live switch, or activation is part of this
 procedure. Any later installation/cutover requires separate exact operator
 authorization; these instructions are not that authorization.

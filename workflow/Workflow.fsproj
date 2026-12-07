@@ -17,6 +17,7 @@
     <Compile Include="domain/Workflow.fs" />
     <Compile Include="protocol/Git.fs" />
     <Compile Include="protocol/Adapter.fs" />
+    <Compile Include="protocol/Confirmation.fs" />
     <Compile Include="protocol/Mcp.fs" />
   </ItemGroup>
 </Project>
