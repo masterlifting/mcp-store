@@ -17,12 +17,6 @@ open Common.CE
 open Workflow
 open WorkflowAdapter
 
-[<Literal>]
-let ProtocolVersion = "2024-11-05"
-
-[<Literal>]
-let AcceptedClientProtocolVersion = "2025-11-25"
-
 let private invalid message : Result<'a, string> = Error message
 
 let private objectProperties label (element: JsonElement) allowed required =
