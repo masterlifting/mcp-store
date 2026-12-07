@@ -47,7 +47,31 @@ The MCP host/runtime startup prerequisite is consumer-provisioned and is
 independent of project SDK selection. Project build/test runs use the normal
 workspace or project SDK selection; the producer neither pins nor overrides it.
 
-The server exposes the fixed tools `build`, `test`, and `details` over stdio.
+The server exposes the fixed tools `build`, `test`, and `details` over stdio
+through the official MCP SDK (`ModelContextProtocol.Core`) and the shared
+[`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter. Tool schemas,
+result payloads, error codes, and budgets are unchanged except as listed below. The runtime closure is
+six files: `Mcp.Dotnet.dll`, its `.deps.json` and `.runtimeconfig.json`,
+`FSharp.Core.dll`, `ModelContextProtocol.Core.dll`, and
+`Microsoft.Extensions.AI.Abstractions.dll`.
+
+The SDK owns the protocol. Accepted differences from the former host:
+
+- an unknown tool returns JSON-RPC `-32602`; a malformed JSON line returns
+  `-32700` when its `id` is readable and otherwise gets no reply, as does a
+  request id of an invalid type; a duplicate in-flight request id is not rejected;
+  SDK protocol error messages are not shortened;
+- the protocol version is negotiated; duplicate JSON keys are collapsed;
+  the non-MCP `shutdown`/`exit` methods are gone;
+- capabilities are the SDK defaults `tools.listChanged: true` (the list never
+  changes) and `logging: {}`;
+- argument binding failures return `INVALID_INPUT` with
+  `argument '<name>' is unknown or has an invalid value` or `arguments are invalid`;
+  a missing `details` `runId` returns `runId is required`; a negative `timeoutMs`
+  returns the same range message as any other out-of-range timeout;
+- stderr carries only startup failures and unexpected tool failures, without
+  per-call completion or cancellation lines.
+
 The implementation has no dependency on OpenCode APIs; OpenCode owns only its
 consumer descriptor, launcher, and tool-facing contracts.
 
