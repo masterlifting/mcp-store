@@ -1,12 +1,14 @@
 {
   "componentId": "workflow",
-  "version": "4.1.0",
+  "version": "4.2.0",
   "entryDll": "Mcp.Workflow.dll",
   "publishedFiles": [
     "FSharp.Core.dll",
     "Mcp.Workflow.deps.json",
     "Mcp.Workflow.dll",
-    "Mcp.Workflow.runtimeconfig.json"
+    "Mcp.Workflow.runtimeconfig.json",
+    "Microsoft.Extensions.AI.Abstractions.dll",
+    "ModelContextProtocol.Core.dll"
   ],
   "launchKind": "dotnet-exec",
   "launchArguments": [

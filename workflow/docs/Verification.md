@@ -253,7 +253,7 @@ task ID and to a different project root in disposable locations; verify each
 destination mismatch fails closed without changing either copy. Do not attempt
 short-name, case, volume, or other identity rebinding.
 
-Exercise unsupported native protocol/form capability and malformed native
+Exercise a client without form elicitation and malformed native
 responses as distinct bounded fail-closed diagnostics, with unchanged state and
 no pending mutation. Workflow applies no confirmation timer. Leave one real form
 unanswered for more than 120 seconds and verify the call is still pending, then
@@ -262,8 +262,8 @@ Decision and one revision increment. Separately verify that decline, dismissal,
 client cancellation, closing stdin while the form is open, and a stale task
 state each fail closed with unchanged runtime bytes and no stranded waiter (the
 server exits at end of input and a later identical call prompts normally). Also
-close stdin right after an admitted prompt-free call and verify its one response
-still arrives. The client's own tool execution limit is independent; record
+close stdin right after an admitted mutation and verify it commits with no stray
+task-root entry (its response is not sent). The client's own tool execution limit is independent; record
 the observed limit. If the client disconnects after approval, the apply may
 commit without delivering its response; re-read the task rather than retrying.
 Do not expose a model-controlled timeout. Record each unrun case as unqualified. No lost-key recovery, key rotation/repair, migration, archive

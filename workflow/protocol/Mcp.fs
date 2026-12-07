@@ -1,8 +1,8 @@
 module WorkflowMcp
 
-// Native MCP transport for the Workflow producer. The host owns only the
-// JSON-RPC/DTO boundary; all task semantics, CAS, persistence, and path safety
-// remain in Workflow.
+// MCP edge for the Workflow producer. The official SDK (through McpAdapter) owns
+// the protocol; this host owns only the DTO boundary and native confirmation.
+// All task semantics, CAS, persistence, and path safety remain in Workflow.
 
 open System
 open System.IO
@@ -11,7 +11,8 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open System.Text.RegularExpressions
 open System.Threading
-open System.Threading.Tasks
+open ModelContextProtocol.Protocol
+open ModelContextProtocol.Server
 open Common.CE
 open Workflow
 open WorkflowAdapter
@@ -47,12 +48,6 @@ let private property name (element: JsonElement) =
     | Some item -> Some item.Value
     | None -> None
 
-// A string whose escapes cannot be decoded (for example a lone surrogate) throws only at GetString.
-let private tryString (value: JsonElement) : string option =
-    try
-        Option.ofObj (value.GetString())
-    with :? InvalidOperationException ->
-        None
 
 let private requiredString label name element =
     match property name element with
@@ -690,25 +685,13 @@ let private errorCode error =
 
 let private node (value: 'T) : JsonNode = JsonValue.Create<'T>(value) :> JsonNode
 
-let private resultEnvelope isError (payload: JsonNode) =
-    let content = JsonObject()
-    content["type"] <- node "text"
-    content["text"] <- node (payload.ToJsonString())
-    let contentArray = JsonArray()
-    contentArray.Add content
-    let envelope = JsonObject()
-    envelope["content"] <- contentArray
-    envelope["isError"] <- node isError
-    envelope["structuredContent"] <- payload
-    envelope
-
-let private success (taskJson: string) =
+let private succeed (field: string) (value: JsonNode) =
     let payload = JsonObject()
     payload["ok"] <- node true
-    payload["task"] <- JsonNode.Parse taskJson
-    resultEnvelope false payload
+    payload[field] <- value
+    McpAdapter.result false payload
 
-let private cleanSuccess (cleaned: CleanResult) =
+let private cleanResult (cleaned: CleanResult) =
     let result = JsonObject()
     result["taskId"] <- node cleaned.TaskId
     result["operation"] <- node (if cleaned.Operation = CleanOperation.Cleanup then "cleanup" else "archive")
@@ -717,10 +700,7 @@ let private cleanSuccess (cleaned: CleanResult) =
         match cleaned.ArchivePath with
         | Some path -> node path
         | None -> null
-    let payload = JsonObject()
-    payload["ok"] <- node true
-    payload["result"] <- result
-    resultEnvelope false payload
+    result
 
 let private failure error =
     let payload = JsonObject()
@@ -737,320 +717,99 @@ let private failure error =
 
     payload["ok"] <- node false
     payload["error"] <- detail
-    resultEnvelope true payload
-
-let private response (id: string) result =
-    let response = JsonObject()
-    response["jsonrpc"] <- node "2.0"
-    response["id"] <- JsonNode.Parse id
-    response["result"] <- result
-    response.ToJsonString()
-
-let private protocolError (id: string) (code: int) (message: string) =
-    let error = JsonObject()
-    error["code"] <- node code
-    error["message"] <- node message
-    let response = JsonObject()
-    response["jsonrpc"] <- node "2.0"
-    response["id"] <- JsonNode.Parse id
-    response["error"] <- error
-    response.ToJsonString()
-
-let private requestId (request: JsonElement) : Result<string option, string> =
-    match property "id" request with
-    | None -> Ok None
-    | Some value when value.ValueKind = JsonValueKind.String && (tryString value).IsNone ->
-        invalid "JSON-RPC request id is not a decodable string"
-    | Some value when value.ValueKind = JsonValueKind.String
-                  || value.ValueKind = JsonValueKind.Number
-                  || value.ValueKind = JsonValueKind.Null -> Ok(Some(value.GetRawText()))
-    | Some _ -> invalid "JSON-RPC request id must be a string, number, or null"
-
-let private isReservedServerId (rawId: string) =
-    try
-        use id = JsonDocument.Parse rawId
-        id.RootElement.ValueKind = JsonValueKind.String
-        && id.RootElement.GetString().StartsWith("workflow-server:", StringComparison.Ordinal)
-    with _ -> false
+    McpAdapter.result true payload
 
 // Inline schemas keep MCP clients aligned with the accepted tool argument grammar.
-let private tools =
+let private toolCatalog =
     """[{"name":"task_create","description":"Create a Workflow task using the strict DTO boundary.","inputSchema":{"type":"object","additionalProperties":false,"required":["projectRoot","taskId","title","kind","acceptanceCriteria","workItems"],"properties":{"projectRoot":{"type":"string","minLength":1},"taskId":{"type":"string","pattern":"^[A-Za-z]+-[0-9]+$"},"title":{"type":"string","minLength":1},"kind":{"type":"string","enum":["execution","research"]},"profile":{"type":"string","minLength":1},"acceptanceCriteria":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{"id":{"type":"string","pattern":"^AC[0-9]+$"},"text":{"type":"string","minLength":1}}}},"workItems":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["id","title","children"],"properties":{"id":{"type":"string","pattern":"^W[0-9]+(\\.[0-9]+)*$"},"title":{"type":"string","minLength":1},"dependsOn":{"type":"array","items":{"type":"string","pattern":"^W[0-9]+(\\.[0-9]+)*$"}},"children":{"type":"array","items":{"$ref":"#/$defs/workItem"}}}}}},"$defs":{"workItem":{"type":"object","additionalProperties":false,"required":["id","title","children"],"properties":{"id":{"type":"string","pattern":"^W[0-9]+(\\.[0-9]+)*$"},"title":{"type":"string","minLength":1},"dependsOn":{"type":"array","items":{"type":"string","pattern":"^W[0-9]+(\\.[0-9]+)*$"}},"children":{"type":"array","items":{"$ref":"#/$defs/workItem"}}}}}}},{"name":"task_status","description":"Read a compact lenient Workflow status projection without changing state.","inputSchema":{"type":"object","additionalProperties":false,"required":["projectRoot","taskId"],"properties":{"projectRoot":{"type":"string","minLength":1},"taskId":{"type":"string","pattern":"^[A-Za-z]+-[0-9]+$"}}}},{"name":"task_ready","description":"Read a compact registry-validated start-readiness projection without changing state.","inputSchema":{"type":"object","additionalProperties":false,"required":["projectRoot","taskId"],"properties":{"projectRoot":{"type":"string","minLength":1},"taskId":{"type":"string","pattern":"^[A-Za-z]+-[0-9]+$"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100}}}},{"name":"task_get","description":"Read a Workflow task without changing state.","inputSchema":{"type":"object","additionalProperties":false,"required":["projectRoot","taskId"],"properties":{"projectRoot":{"type":"string","minLength":1},"taskId":{"type":"string","pattern":"^[A-Za-z]+-[0-9]+$"}}}},{"name":"task_apply","description":"Apply one Workflow command with expectedStateRevision CAS. Operations requiring User authority fail closed with structured remediation data (requiredAuthority, decisionKind, target, decisionRefStatus) under the `error.authority` block. Ordinary Coordinator invocation cannot manufacture User authority.","inputSchema":{"type":"object","additionalProperties":false,"required":["projectRoot","taskId","expectedStateRevision","command"],"properties":{"projectRoot":{"type":"string","minLength":1},"taskId":{"type":"string","pattern":"^[A-Za-z]+-[0-9]+$"},"expectedStateRevision":{"type":"integer","minimum":0},"command":{"oneOf":[{"type":"object","additionalProperties":false,"required":["type","workItemId"],"properties":{"type":{"const":"start"},"workItemId":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["type","workItemId","result"],"properties":{"type":{"const":"complete-work"},"workItemId":{"type":"string"},"result":{"type":"string","minLength":1},"evidenceRefs":{"type":"array","items":{"type":"string"}}}},{"type":"object","additionalProperties":false,"required":["type","workItemId","resumeCondition"],"properties":{"type":{"const":"wait"},"workItemId":{"type":"string"},"resumeCondition":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["type","workItemId","blocker"],"properties":{"type":{"const":"block"},"workItemId":{"type":"string"},"blocker":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["type","workItemId"],"properties":{"type":{"const":"resume"},"workItemId":{"type":"string"},"observationRef":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["type","workItemId","role","reason"],"properties":{"type":{"const":"rebind-owner"},"workItemId":{"type":"string"},"role":{"type":"string","minLength":1},"agentId":{"type":"string"},"reason":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["type","id","kind","source","summary"],"properties":{"type":{"const":"add-evidence"},"id":{"type":"string","pattern":"^E[0-9]+$"},"kind":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?![\\s\\S])"},"source":{"type":"string","minLength":1},"summary":{"type":"string","minLength":1},"subject":{"type":"string"},"producerRole":{"type":"string"},"producerId":{"type":"string"},"reference":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["type","evidenceId","reason"],"properties":{"type":{"const":"supersede-evidence"},"evidenceId":{"type":"string","pattern":"^E[0-9]+$"},"reason":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["type","acceptanceId","evidenceRefs"],"properties":{"type":{"const":"verify"},"acceptanceId":{"type":"string","pattern":"^AC[0-9]+$"},"evidenceRefs":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}}}},{"type":"object","additionalProperties":false,"required":["type","id","target","checkpoint","kind"],"properties":{"type":{"const":"add-guard"},"id":{"type":"string","pattern":"^G[0-9]+$"},"target":{"oneOf":[{"const":"task"},{"type":"string","pattern":"^workItem:W[0-9]+(\\.[0-9]+)*$"}]},"checkpoint":{"type":"string","enum":["beforeStart","beforeComplete"]},"kind":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?![\\s\\S])"},"requirement":{"type":"string","enum":["evidenceRequired","coverageRequired"]},"minimumCount":{"type":"integer","minimum":1},"producerRole":{"type":"string"},"independent":{"type":"boolean"},"applicability":{"oneOf":[{"const":"always"},{"type":"string","pattern":"^explicitDecision:(coordinator|user)$"}]},"waiver":{"oneOf":[{"const":"notWaivable"},{"type":"string","pattern":"^waivableBy:(coordinator|user)$"}]}}},{"type":"object","additionalProperties":false,"required":["type","guardId"],"properties":{"type":{"const":"mark-not-applicable"},"guardId":{"type":"string","pattern":"^G[0-9]+$"},"decisionRef":{"type":"string","pattern":"^D[0-9]+$"}}},{"type":"object","additionalProperties":false,"required":["type","guardId"],"properties":{"type":{"const":"waive-guard"},"guardId":{"type":"string","pattern":"^G[0-9]+$"},"decisionRef":{"type":"string","pattern":"^D[0-9]+$"}}},{"type":"object","additionalProperties":false,"required":["type","kind","targets","rationale"],"properties":{"type":{"const":"add-decision"},"kind":{"type":"string","enum":["userDecision","designDecision","assumption","policyApplication","contractRevision","applicabilityDecision","waiverDecision"]},"targets":{"type":"array","minItems":1,"items":{"oneOf":[{"type":"string","pattern":"^waiveAcceptance:AC[0-9]+$"},{"type":"string","pattern":"^guardDisposition:G[0-9]+$"},{"type":"string","pattern":"^skipWorkItem:W[0-9]+(\\.[0-9]+)*$"},{"type":"string","pattern":"^requirementChange:W[0-9]+(\\.[0-9]+)*$"},{"type":"string","pattern":"^contractPatch:.+$"},{"type":"string","pattern":"^reopenTask:[A-Za-z]+-[0-9]+[|](task|(acceptance:AC[0-9]+|workItem:W[0-9]+(\\.[0-9]+)*|guard:G[0-9]+)(;(acceptance:AC[0-9]+|workItem:W[0-9]+(\\.[0-9]+)*|guard:G[0-9]+))*)$"},{"type":"string","pattern":"^questionResolution:Q[0-9]+$"},{"type":"string","pattern":"^reclassify:.+$"},{"type":"string","pattern":"^other:.+$"}]}},"rationale":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["type","id","text","impact"],"properties":{"type":{"const":"add-question"},"id":{"type":"string","pattern":"^Q[0-9]+$"},"text":{"type":"string","minLength":1},"impact":{"oneOf":[{"const":"taskWide"},{"type":"string","pattern":"^workItems:W[0-9]+(\\.[0-9]+)*(,W[0-9]+(\\.[0-9]+)*)*$"}]}}},{"type":"object","additionalProperties":false,"required":["type","questionId","decisionRef"],"properties":{"type":{"const":"resolve-question"},"questionId":{"type":"string","pattern":"^Q[0-9]+$"},"decisionRef":{"type":"string","pattern":"^D[0-9]+$"}}},{"type":"object","additionalProperties":false,"required":["type","reason","targets"],"properties":{"type":{"const":"reopen"},"reason":{"type":"string","minLength":1},"targets":{"type":"array","minItems":1,"items":{"oneOf":[{"const":"task"},{"type":"string","pattern":"^acceptance:AC[0-9]+$"},{"type":"string","pattern":"^workItem:W[0-9]+(\\.[0-9]+)*$"},{"type":"string","pattern":"^guard:G[0-9]+$"}]}},"decisionRef":{"type":"string","pattern":"^D[0-9]+$"}}},{"type":"object","additionalProperties":false,"required":["type","patch"],"properties":{"type":{"const":"apply-contract-patch"},"patch":{"oneOf":[{"type":"object","additionalProperties":false,"required":["type","id","text"],"properties":{"type":{"const":"addAcceptanceCriterion"},"id":{"type":"string","pattern":"^AC[0-9]+$"},"text":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["type","id","text"],"properties":{"type":{"const":"updateAcceptanceCriterion"},"id":{"type":"string","pattern":"^AC[0-9]+$"},"text":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["type","id","target","checkpoint","kind"],"properties":{"type":{"const":"addGuard"},"id":{"type":"string","pattern":"^G[0-9]+$"},"target":{"oneOf":[{"const":"task"},{"type":"string","pattern":"^workItem:W[0-9]+(\\.[0-9]+)*$"}]},"checkpoint":{"type":"string","enum":["beforeStart","beforeComplete"]},"kind":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?![\\s\\S])"},"requirement":{"type":"string","enum":["evidenceRequired","coverageRequired"]},"minimumCount":{"type":"integer","minimum":1},"producerRole":{"type":"string"},"independent":{"type":"boolean"},"applicability":{"oneOf":[{"const":"always"},{"type":"string","pattern":"^explicitDecision:(coordinator|user)$"}]},"waiver":{"oneOf":[{"const":"notWaivable"},{"type":"string","pattern":"^waivableBy:(coordinator|user)$"}]}}},{"type":"object","additionalProperties":false,"required":["type","id"],"properties":{"type":{"const":"removeGuard"},"id":{"type":"string","pattern":"^G[0-9]+$"}}},{"type":"object","additionalProperties":false,"required":["type","id"],"properties":{"type":{"const":"removeAcceptanceCriterion"},"id":{"type":"string","pattern":"^AC[0-9]+$"}}},{"type":"object","additionalProperties":false,"required":["type","text"],"properties":{"type":{"const":"setObjective"},"text":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["type","text"],"properties":{"type":{"const":"setScope"},"text":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["type","text"],"properties":{"type":{"const":"setNonGoals"},"text":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["type","id","title"],"properties":{"type":{"const":"addWorkItem"},"id":{"type":"string","pattern":"^W[0-9]+(\\.[0-9]+)*$"},"title":{"type":"string","minLength":1},"parentId":{"type":"string","pattern":"^W[0-9]+(\\.[0-9]+)*$"},"dependsOn":{"type":"array","items":{"type":"string","pattern":"^W[0-9]+(\\.[0-9]+)*$"}}}},{"type":"object","additionalProperties":false,"required":["type","id","title"],"properties":{"type":{"const":"updateWorkItem"},"id":{"type":"string","pattern":"^W[0-9]+(\\.[0-9]+)*$"},"title":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["type","id"],"properties":{"type":{"const":"removeWorkItem"},"id":{"type":"string","pattern":"^W[0-9]+(\\.[0-9]+)*$"}}},{"type":"object","additionalProperties":false,"required":["type","id","dependsOn"],"properties":{"type":{"const":"setDependencies"},"id":{"type":"string","pattern":"^W[0-9]+(\\.[0-9]+)*$"},"dependsOn":{"type":"array","items":{"type":"string","pattern":"^W[0-9]+(\\.[0-9]+)*$"}}}}]},"decisionRef":{"type":"string","pattern":"^D[0-9]+$"}}},{"type":"object","additionalProperties":false,"required":["type","plan"],"properties":{"type":{"const":"reconcile-contract-drift"},"plan":{"oneOf":[{"type":"object","additionalProperties":false,"required":["type"],"properties":{"type":{"const":"acceptExternalContract"}}},{"type":"object","additionalProperties":false,"required":["type","objective","scope","nonGoals","acceptanceCriteria"],"properties":{"type":{"const":"restoreCanonicalContract"},"objective":{"type":"string"},"scope":{"type":"string"},"nonGoals":{"type":"string"},"acceptanceCriteria":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{"id":{"type":"string","pattern":"^AC[0-9]+$"},"text":{"type":"string","minLength":1}}}}}}]}}},{"type":"object","additionalProperties":false,"required":["type","reason"],"properties":{"type":{"const":"reclassify-task"},"kind":{"type":"string","enum":["execution","research"]},"profile":{"type":"string","minLength":1},"reason":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["type"],"properties":{"type":{"const":"reconcile-profile-drift"}}},{"type":"object","additionalProperties":false,"required":["type","state","evidenceSummary","next"],"properties":{"type":{"const":"complete-task"},"state":{"type":"string","minLength":1},"evidenceSummary":{"type":"string","minLength":1},"next":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["type"],"properties":{"type":{"const":"track-changes"},"baseRef":{"type":"string","minLength":1},"includes":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1}}}},{"type":"object","additionalProperties":false,"required":["type","mandate","bindingId","snapshotId","receipts"],"properties":{"type":{"const":"record-coverage"},"mandate":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?![\\s\\S])"},"bindingId":{"type":"string","pattern":"^[0-9a-f]{64}$"},"snapshotId":{"type":"string","pattern":"^[0-9a-f]{64}$"},"producerRole":{"type":"string"},"producerId":{"type":"string"},"receipts":{"type":"array","maxItems":200,"items":{"type":"object","additionalProperties":false,"required":["item","contentId","disposition"],"properties":{"item":{"type":"string","minLength":1},"contentId":{"type":"string","minLength":1},"disposition":{"type":"string","enum":["reviewed","notApplicable"]},"reason":{"type":"string","minLength":1},"findings":{"type":"array","items":{"type":"string","pattern":"^E[0-9]+$"}}}}}}}]}}}},{"name":"task_clean","description":"Remove disposable temp content or archive an eligible Workflow task without changing task state.","inputSchema":{"type":"object","additionalProperties":false,"required":["projectRoot","taskId","operation"],"properties":{"projectRoot":{"type":"string","minLength":1},"taskId":{"type":"string","pattern":"^[A-Za-z]+-[0-9]+$"},"operation":{"type":"string","enum":["cleanup","archive"]}}}},{"name":"task_validate","description":"Validate a persisted Workflow task and report contract/profile drift.","inputSchema":{"type":"object","additionalProperties":false,"required":["projectRoot","taskId"],"properties":{"projectRoot":{"type":"string","minLength":1},"taskId":{"type":"string","pattern":"^[A-Za-z]+-[0-9]+$"}}}},{"name":"task_coverage","description":"Read an advisory paged change-coverage report (live Git observation against the tracked baseline) without changing state; gates re-check at apply.","inputSchema":{"type":"object","additionalProperties":false,"required":["projectRoot","taskId"],"properties":{"projectRoot":{"type":"string","minLength":1},"taskId":{"type":"string","pattern":"^[A-Za-z]+-[0-9]+$"},"mandate":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?![\\s\\S])"},"view":{"type":"string","enum":["remaining","all"]},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100}}}}]"""
 
-let private initializeResult protocolVersion =
-    let result = JsonObject()
-    result["protocolVersion"] <- node protocolVersion
-    let capabilities = JsonObject()
-    let toolsCapability = JsonObject()
-    toolsCapability["listChanged"] <- node false
-    capabilities["tools"] <- toolsCapability
-    result["capabilities"] <- capabilities
-    let serverInfo = JsonObject()
-    serverInfo["name"] <- node "mcp-store-workflow"
-    serverInfo["version"] <- node "1"
-    result["serverInfo"] <- serverInfo
-    result
+let private supportsConfirmation (server: McpServer) =
+    not (isNull server.ClientCapabilities)
+    && not (isNull server.ClientCapabilities.Elicitation)
+    && not (isNull server.ClientCapabilities.Elicitation.Form)
 
-type private ClientSession =
-    { ProtocolVersion: string
-      SupportsFormElicitation: bool }
+// Only an accept whose content is exactly { "confirm": true } approves.
+let private isConfirmed (response: ElicitResult) =
+    response.Action = "accept"
+    && not (isNull response.Content)
+    && response.Content.Count = 1
+    && (match response.Content.TryGetValue "confirm" with
+        | true, value -> value.ValueKind = JsonValueKind.True
+        | false, _ -> false)
 
-// Typed identity: a numeric id never equals the string with the same digits.
-let private idIdentity (value: JsonElement) : string option =
-    match value.ValueKind with
-    | JsonValueKind.String -> tryString value |> Option.map (fun text -> "s:" + text)
-    | JsonValueKind.Number ->
-        match value.TryGetInt64() with
-        | true, number -> Some("n:" + number.ToString(Globalization.CultureInfo.InvariantCulture))
-        | false, _ -> Some("n:" + value.GetRawText())
-    | _ -> None
-
-// Mutable members are touched only inside HostState's gate.
-type private CallLifetime(identity: string option) =
-    member _.Identity = identity
-    member val Cancelled = false with get, set
-    member val Form: string option = None with get, set
-
-type private Reservation(call: CallLifetime, serverId: string) =
-    member _.Call = call
-    member _.ServerId = serverId
-    member val Outcome = TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-// The gate guards only in-memory lifecycle state; it is never held across I/O or a wait.
-type private HostState() =
-    let gate = obj ()
-    let calls = System.Collections.Generic.Dictionary<string, CallLifetime>(StringComparer.Ordinal)
-    let forms = System.Collections.Generic.Dictionary<string, Reservation>(StringComparer.Ordinal)
-    let mutable closed = false
-    let mutable clientSession: ClientSession option = None
-    let writeLock = obj ()
-
-    // A denied outcome releases the waiter; a still-registered form has no other owner.
-    let dropForm (call: CallLifetime) =
-        match call.Form with
-        | Some key ->
-            call.Form <- None
-            match forms.TryGetValue key with
-            | true, reservation ->
-                forms.Remove key |> ignore
-                reservation.Outcome.TrySetResult None |> ignore
-            | false, _ -> ()
-        | None -> ()
-
-    member _.ClientSession with get () = clientSession and set value = clientSession <- value
-    member _.SupportsTrustedConfirmation =
-        match clientSession with
-        | Some client ->
-            client.ProtocolVersion = AcceptedClientProtocolVersion && client.SupportsFormElicitation
-        | None -> false
-
-    // None means a duplicate in-flight identity; a null id is admitted but cannot be cancelled.
-    member _.Admit(identity: string option) : CallLifetime option =
-        lock gate (fun () ->
-            let call = CallLifetime identity
-            match identity with
-            | None -> Some call
-            | Some key -> if calls.TryAdd(key, call) then Some call else None)
-
-    member _.Retire(call: CallLifetime option) =
-        match call with
-        | None -> ()
-        | Some call ->
-            lock gate (fun () ->
-                dropForm call
-                match call.Identity with
-                | Some key ->
-                    match calls.TryGetValue key with
-                    | true, current when obj.ReferenceEquals(current, call) -> calls.Remove key |> ignore
-                    | _ -> ()
-                | None -> ())
-
-    // Unknown or completed ids are ignored; nothing is remembered about them.
-    member _.Cancel(identity: string) =
-        lock gate (fun () ->
-            match calls.TryGetValue identity with
-            | true, call ->
-                call.Cancelled <- true
-                dropForm call
-            | false, _ -> ())
-
-    member _.Reserve(call: CallLifetime, serverId: string) : Reservation option =
-        lock gate (fun () ->
-            if closed || call.Cancelled || call.Form.IsSome then
-                None
-            else
-                let reservation = Reservation(call, serverId)
-                let key = "s:" + serverId
-                forms.Add(key, reservation)
-                call.Form <- Some key
-                Some reservation)
-
-    member _.Release(reservation: Reservation) =
-        lock gate (fun () ->
-            let key = "s:" + reservation.ServerId
-            match forms.TryGetValue key with
-            | true, current when obj.ReferenceEquals(current, reservation) ->
-                forms.Remove key |> ignore
-                reservation.Call.Form <- None
-            | _ -> ()
-            reservation.Outcome.TrySetResult None |> ignore)
-
-    member _.HasForm(identity: string) = lock gate (fun () -> forms.ContainsKey identity)
-
-    // The reference is claimed here, serialized with cancel and close; an earlier cancel or close denies.
-    member _.Respond(identity: string, accepted: bool) =
-        lock gate (fun () ->
-            match forms.TryGetValue identity with
-            | true, reservation ->
-                forms.Remove identity |> ignore
-                reservation.Call.Form <- None
-                let claimed = accepted && not closed && not reservation.Call.Cancelled
-                reservation.Outcome.TrySetResult(if claimed then Some reservation.ServerId else None) |> ignore
-            | false, _ -> ())
-
-    // Closes confirmation admission and releases every wait.
-    member _.Close() =
-        lock gate (fun () ->
-            closed <- true
-            for reservation in forms.Values do
-                reservation.Call.Form <- None
-                reservation.Outcome.TrySetResult None |> ignore
-            forms.Clear())
-
-    // A failed write closes confirmation for all calls, not only the writer.
-    member this.WriteLine(value: string) : bool =
+// Host-only: tool arguments never reach this path, so a model cannot supply confirmation.
+// Any failure before approval (decline, cancellation, transport loss, malformed answer) denies.
+let private confirm (server: McpServer) (cancellationToken: CancellationToken) (message: string) : Async<string option> =
+    task {
         try
-            lock writeLock (fun () -> Console.Out.WriteLine(value))
-            true
-        with
-        | :? IOException
-        | :? ObjectDisposedException ->
-            this.Close()
-            false
-
-let private toolsResult () =
-    let result = JsonObject()
-    result["tools"] <- JsonNode.Parse tools
-    result
-
-// Keeping this primitive private prevents model arguments from supplying confirmation.
-let private requestConfirmation (state: HostState) (call: CallLifetime option) (message: string) : Async<string option> =
-    async {
-        match state.ClientSession, call with
-        | Some client, Some call when client.ProtocolVersion = AcceptedClientProtocolVersion && client.SupportsFormElicitation ->
-            let id = "workflow-server:" + Guid.NewGuid().ToString("N")
-
-            match state.Reserve(call, id) with
-            | None -> return None
-            | Some reservation ->
-                try
-                    let parameters = JsonObject()
-                    parameters["message"] <- node message
-                    let schema = JsonObject()
-                    schema["type"] <- node "object"
-                    schema["properties"] <- JsonNode.Parse("{\"confirm\":{\"type\":\"boolean\"}}")
-                    schema["required"] <- JsonNode.Parse("[\"confirm\"]")
-                    schema["additionalProperties"] <- node false
-                    parameters["requestedSchema"] <- schema
-                    let request = JsonObject()
-                    request["jsonrpc"] <- node "2.0"
-                    request["id"] <- node id
-                    request["method"] <- node "elicitation/create"
-                    request["params"] <- parameters
-
-                    if state.WriteLine(request.ToJsonString()) then
-                        // No application timer: the wait ends only by response, cancel, close or write failure.
-                        return! reservation.Outcome.Task |> Async.AwaitTask
-                    else
-                        return None
-                finally
-                    state.Release reservation
-        | _ -> return None
+            let schema = ElicitRequestParams.RequestSchema()
+            schema.Properties["confirm"] <- ElicitRequestParams.BooleanSchema()
+            schema.Required <- [| "confirm" |]
+            let! response = server.ElicitAsync(ElicitRequestParams(Message = message, RequestedSchema = schema), cancellationToken)
+            return if isConfirmed response then Some("workflow-server:" + Guid.NewGuid().ToString("N")) else None
+        with _ ->
+            return None
     }
+    |> Async.AwaitTask
 
-// Only a strict accept with a boolean true confirm counts as approval.
-let private isConfirmed (result: JsonElement) =
-    match objectProperties "elicitation result" result [ "action"; "content"; "_meta" ] [ "action" ] with
-    | Error _ -> false
-    | Ok response ->
-        match requiredString "elicitation result" "action" response with
-        | Ok "accept" ->
-            match property "content" response with
-            | Some content ->
-                match objectProperties "elicitation content" content [ "confirm" ] [ "confirm" ] with
-                | Ok body -> optionalBoolean "confirm" body false = Ok true
-                | Error _ -> false
-            | None -> false
-        | _ -> false
-
-let private invokeTool
-    (nativeConfirmationSupported: bool)
-    (confirm: string -> Async<string option>)
-    name
-    arguments
-    : Async<JsonNode> =
+let private invokeTool (request: RequestContext<CallToolRequestParams>) (cancellationToken: CancellationToken) name : Async<CallToolResult> =
     async {
         try
+            let arguments =
+                match request.Params.Arguments with
+                | null -> JsonDocument.Parse("{}").RootElement
+                | values -> JsonSerializer.SerializeToElement values
+
             // Cleanup returns CleanResult, so it cannot share TaskModel dispatch.
             if name = "task_clean" then
                 match parseClean arguments with
                 | Error message -> return failure (InvalidInput message)
-                | Ok request ->
-                    let! result = executeClean request
+                | Ok parsed ->
+                    let! result = executeClean parsed
                     match result with
-                    | Ok cleaned -> return cleanSuccess cleaned
+                    | Ok cleaned -> return succeed "result" (cleanResult cleaned)
                     | Error error -> return failure error
             elif name = "task_coverage" then
                 match parseCoverage arguments with
                 | Error message -> return failure (InvalidInput message)
-                | Ok request ->
-                    let! reported = executeCoverage request
+                | Ok parsed ->
+                    let! reported = executeCoverage parsed
                     match reported with
-                    | Ok value ->
-                        let payload = JsonObject()
-                        payload["ok"] <- node true
-                        payload[CoverageWire.Coverage] <- value
-                        return resultEnvelope false payload
+                    | Ok value -> return succeed CoverageWire.Coverage value
                     | Error error -> return failure error
             elif name = "task_status" || name = "task_ready" then
                 match parseProjection name arguments with
                 | Error message -> return failure (InvalidInput message)
-                | Ok request ->
-                    let! projected = executeProjection request
+                | Ok parsed ->
+                    let! projected = executeProjection parsed
                     match projected with
-                    | Ok value ->
-                        let payload = JsonObject()
-                        payload["ok"] <- node true
-                        payload["projection"] <- value
-                        return resultEnvelope false payload
+                    | Ok value -> return succeed "projection" value
                     | Error error -> return failure error
             else
                 match parseOperation name arguments with
-                | Error message ->
-                    let detail = InvalidInput message
-                    return failure detail
+                | Error message -> return failure (InvalidInput message)
                 | Ok operation ->
                     let! result =
                         match operation with
-                        | ApplyTask (request: ApplyOperation) ->
+                        | ApplyTask (apply: ApplyOperation) ->
                             let callback (trustedRequest: TrustedDecisionRequest) =
                                 async {
                                     let message =
                                         WorkflowConfirmation.message
-                                            request.Root
+                                            apply.Root
                                             trustedRequest.Operation
                                             trustedRequest.Task
                                             trustedRequest.Command
 
-                                    let! confirmationRef = confirm message
+                                    let! confirmationRef = confirm request.Server cancellationToken message
                                     return Ok confirmationRef
                                 }
 
-                            executeApplyWithTrustedConfirmation request nativeConfirmationSupported callback
+                            executeApplyWithTrustedConfirmation apply (supportsConfirmation request.Server) callback
                         | _ -> execute operation
 
                     match result with
-                    | Ok task -> return success (serialize task)
+                    | Ok task -> return succeed "task" (JsonNode.Parse(serialize task))
                     | Error error -> return failure error
         with
         | :? OperationCanceledException as error -> return raise error
@@ -1060,190 +819,21 @@ let private invokeTool
             return failure (InternalFailure "runtime operation failed")
     }
 
-let private handle (state: HostState) (call: CallLifetime option) id methodName parameters : Async<string> =
-    async {
-        match methodName with
-        | "ping" -> return response id (JsonObject())
-        | "initialize" ->
-            match parameters with
-            | None -> return protocolError id -32602 "initialize requires params"
-            | Some values ->
-                match objectProperties "initialize params" values [ "protocolVersion"; "capabilities"; "clientInfo" ] [ "protocolVersion"; "capabilities"; "clientInfo" ] with
-                | Error message -> return protocolError id -32602 message
-                | Ok values ->
-                    match requiredString "initialize params" "protocolVersion" values with
-                    | Error message -> return protocolError id -32602 message
-                    | Ok version when version <> ProtocolVersion && version <> AcceptedClientProtocolVersion ->
-                        return protocolError id -32602 $"unsupported protocol version '{version}'"
-                    | Ok version ->
-                        match property "capabilities" values with
-                        | None -> return protocolError id -32602 "initialize is missing property 'capabilities'"
-                        | Some capabilities when capabilities.ValueKind <> JsonValueKind.Object ->
-                            return protocolError id -32602 "initialize capabilities must be an object"
-                        | Some capabilities ->
-                            let elicitation = property "elicitation" capabilities
-                            let formSupport =
-                                match elicitation with
-                                | Some value when value.ValueKind = JsonValueKind.Object ->
-                                    if value.EnumerateObject() |> Seq.isEmpty then
-                                        true
-                                    else
-                                        match property "form" value with
-                                        | Some form when form.ValueKind = JsonValueKind.Object -> true
-                                        | _ -> false
-                                | _ -> false
-                            let negotiated =
-                                if version = AcceptedClientProtocolVersion then AcceptedClientProtocolVersion
-                                else ProtocolVersion
-                            state.ClientSession <- Some { ProtocolVersion = negotiated; SupportsFormElicitation = formSupport }
-                            return response id (initializeResult negotiated)
-        | "tools/list" -> return response id (toolsResult ())
-        | "tools/call" when call.IsNone -> return protocolError id -32600 "tools/call request id is not admissible"
-        | "tools/call" ->
-            match parameters with
-            | None -> return protocolError id -32602 "tools/call requires params"
-            | Some values ->
-                match objectProperties "tools/call params" values [ "name"; "arguments"; "_meta" ] [ "name" ] with
-                | Error message -> return protocolError id -32602 message
-                | Ok values ->
-                    match requiredString "tools/call params" "name" values with
-                    | Error message -> return protocolError id -32602 message
-                    | Ok name ->
-                        match property "arguments" values with
-                        | Some arguments when arguments.ValueKind <> JsonValueKind.Object ->
-                            return protocolError id -32602 "tools/call arguments must be an object"
-                        | Some arguments ->
-                            let! result = invokeTool state.SupportsTrustedConfirmation (requestConfirmation state call) name arguments
-                            return response id result
-                        | None ->
-                            let! result = invokeTool state.SupportsTrustedConfirmation (requestConfirmation state call) name (JsonDocument.Parse("{}").RootElement)
-                            return response id result
-        | _ -> return protocolError id -32601 $"method '{methodName}' is not supported"
-    }
+// runStdio returns at end of input; main drains these so process exit cannot cut off a sidecar write.
+let private inFlight = Collections.Concurrent.ConcurrentDictionary<Tasks.Task, unit>()
 
-let private parseServerResponse (request: JsonElement) =
-    result {
-        let! _ = objectProperties "JSON-RPC response" request [ "jsonrpc"; "id"; "result"; "error" ] [ "jsonrpc"; "id" ]
-        let! version = requiredString "JSON-RPC response" "jsonrpc" request
-        if version <> "2.0" then return! invalid "JSON-RPC response jsonrpc must be exactly '2.0'"
-        let! _ =
-            match property "id" request |> Option.bind idIdentity with
-            | Some _ -> Ok()
-            | None -> invalid "JSON-RPC response id must be a string or number"
-        let resultValue = property "result" request
-        let errorValue = property "error" request
-        match resultValue, errorValue with
-        | Some value, None -> return value
-        | None, Some error ->
-            let! _ = objectProperties "JSON-RPC error" error [ "code"; "message"; "data" ] [ "code"; "message" ]
-            let! _ = requiredInteger "JSON-RPC error" "code" error
-            let! _ = requiredString "JSON-RPC error" "message" error
-            return error
-        | _ -> return! invalid "JSON-RPC response must contain exactly one of result or error"
-    }
+// The tool token reaches only the confirmation wait; an approved apply is never interrupted.
+let private tools =
+    JsonNode.Parse(toolCatalog).AsArray()
+    |> Seq.map (fun entry ->
+        let name = entry["name"].GetValue<string>()
 
-// Resolves a live reserved form from a response; unidentifiable or uncorrelated input is ignored.
-let private completePending (state: HostState) (response: JsonElement) =
-    match property "id" response |> Option.bind idIdentity with
-    | None -> ()
-    | Some identity ->
-        let accepted =
-            try
-                match parseServerResponse response with
-                | Ok payload -> isConfirmed payload
-                | Error _ -> false
-            with :? InvalidOperationException ->
-                false
-        state.Respond(identity, accepted)
-
-type private Route =
-    | Consumed
-    | Dispatch of CallLifetime option
-
-let private jsonOptions = JsonDocumentOptions(CommentHandling = JsonCommentHandling.Disallow, AllowTrailingCommas = false)
-
-// Runs synchronously in stdin order so admission, cancellation and form responses cannot overtake one another.
-let private route (state: HostState) (line: string) : Route =
-    try
-        use document = JsonDocument.Parse(line, jsonOptions)
-        let message = document.RootElement
-
-        if message.ValueKind <> JsonValueKind.Object then
-            Dispatch None
-        else
-            let id = property "id" message
-
-            match property "method" message with
-            | None ->
-                let isResponse = (property "result" message).IsSome || (property "error" message).IsSome
-                let correlated = id |> Option.bind idIdentity |> Option.exists state.HasForm
-
-                if isResponse || correlated then
-                    completePending state message
-                    Consumed
-                else
-                    Dispatch None
-            | Some methodValue when methodValue.ValueKind = JsonValueKind.String ->
-                match methodValue.GetString(), id with
-                | "notifications/cancelled", None ->
-                    match property "params" message with
-                    | Some parameters ->
-                        match objectProperties "cancel params" parameters [ "requestId"; "reason"; "_meta" ] [ "requestId" ] with
-                        | Ok parameters when property "_meta" parameters |> Option.forall (fun meta -> meta.ValueKind = JsonValueKind.Object) ->
-                            property "requestId" parameters |> Option.bind idIdentity |> Option.iter state.Cancel
-                        | _ -> ()
-                    | None -> ()
-
-                    Consumed
-                | "tools/call", Some value when value.ValueKind = JsonValueKind.Null ->
-                    Dispatch(state.Admit None)
-                | "tools/call", Some value when idIdentity value |> Option.isSome && not (isReservedServerId (value.GetRawText())) ->
-                    match state.Admit(idIdentity value) with
-                    | Some call -> Dispatch(Some call)
-                    | None -> Consumed
-                | _ -> Dispatch None
-            | Some _ -> Dispatch None
-    with
-    | :? JsonException
-    // Undecodable property names or method strings surface here; the line is never admitted.
-    | :? InvalidOperationException -> Dispatch None
-
-let private processLine (state: HostState) (call: CallLifetime option) (line: string) : Async<string> =
-    async {
-        try
-            use document = JsonDocument.Parse(line, jsonOptions)
-            let request = document.RootElement
-
-            if request.ValueKind <> JsonValueKind.Object then
-                return protocolError "null" -32600 "JSON-RPC message must be an object"
-            else
-                match objectProperties "JSON-RPC request" request [ "jsonrpc"; "id"; "method"; "params" ] [ "jsonrpc"; "method" ] with
-                | Error message -> return protocolError "null" -32600 message
-                | Ok request ->
-                    match requiredString "JSON-RPC request" "jsonrpc" request with
-                    | Error message -> return protocolError "null" -32600 message
-                    | Ok version when version <> "2.0" -> return protocolError "null" -32600 "JSON-RPC request jsonrpc must be exactly '2.0'"
-                    | Ok _ ->
-                        match requestId request with
-                        | Error message -> return protocolError "null" -32600 message
-                        | Ok id ->
-                            let methodName = requiredString "JSON-RPC request" "method" request
-
-                            match methodName, id with
-                            | Error message, Some requestId -> return protocolError requestId -32600 message
-                            | Error _, None -> return ""
-                            | Ok _, None -> return ""
-                            | Ok methodName, Some requestId ->
-                                let parameters = property "params" request
-                                if isReservedServerId requestId then return ""
-                                elif methodName = "notifications/initialized" then return ""
-                                else return! handle state call requestId methodName parameters
-        with
-        | :? OperationCanceledException as error -> return raise error
-        | :? JsonException as error -> return protocolError "null" -32700 $"invalid JSON: {error.Message}"
-        | :? FormatException as error -> return protocolError "null" -32600 $"invalid request: {error.Message}"
-        | _ -> return protocolError "null" -32603 "internal MCP error"
-    }
+        McpAdapter.requestTool name (entry["description"].GetValue<string>()) (entry["inputSchema"].ToJsonString()) (fun request cancellationToken ->
+            let call = Async.StartAsTask(invokeTool request cancellationToken name)
+            inFlight.TryAdd(call, ()) |> ignore
+            call.ContinueWith(fun (_: Tasks.Task) -> inFlight.TryRemove(call :> Tasks.Task) |> ignore) |> ignore
+            call))
+    |> Seq.toList
 
 let private validateCatalog args =
     match args with
@@ -1269,53 +859,16 @@ let main args =
         Console.Error.WriteLine($"workflow startup failed: {message}")
         1
     | Ok() ->
-        let run () =
-            async {
-                let state = HostState()
-                let mutable continueReading = true
-                let pendingDispatches = System.Collections.Generic.List<Task>()
+        // Standalone entry bridge. Pinning 2025-11-25 keeps clients on the qualified
+        // server-to-client elicitation path instead of the 2026-07-28 round-trip form.
+        McpAdapter.runStdio "mcp-store-workflow" "1" (Some "2025-11-25") tools
+        |> Async.AwaitTask
+        |> Async.RunSynchronously
 
-                while continueReading do
-                    let! read = Console.In.ReadLineAsync() |> Async.AwaitTask |> Async.Catch
+        // Calls never fault (the terminal boundary converts failures); a cancelled one has nothing left to drain.
+        try
+            Tasks.Task.WaitAll(Seq.toArray inFlight.Keys)
+        with :? AggregateException ->
+            ()
 
-                    // A read failure ends input like EOF so waits are released and admitted calls drain.
-                    let line =
-                        match read with
-                        | Choice1Of2 value -> value
-                        | Choice2Of2 (:? IOException)
-                        | Choice2Of2 (:? ObjectDisposedException) -> null
-                        | Choice2Of2 error -> raise error
-
-                    if isNull line then
-                        continueReading <- false
-                    elif not (String.IsNullOrWhiteSpace line) then
-                        match route state line with
-                        | Consumed -> ()
-                        | Dispatch call ->
-                            pendingDispatches.RemoveAll(fun task -> task.IsCompleted) |> ignore
-                            let dispatch =
-                                async {
-                                    // Retire before replying so the client may reuse the id at once.
-                                    let! output =
-                                        async {
-                                            try
-                                                return! processLine state call line
-                                            finally
-                                                state.Retire call
-                                        }
-
-                                    if output <> "" then state.WriteLine output |> ignore
-                                }
-                            pendingDispatches.Add(Async.StartAsTask dispatch :> Task)
-
-                // No later registration may create an orphan once input has ended.
-                state.Close()
-                try
-                    do! Task.WhenAll(pendingDispatches) |> Async.AwaitTask
-                with _ -> ()
-
-                return 0
-            }
-
-        // Standalone entry bridge
-        run () |> Async.RunSynchronously
+        0

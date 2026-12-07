@@ -14,8 +14,13 @@ stay free of SDK types.
   property or a wrong type fails). The handler receives
   `Result<'Args, string> -> CancellationToken -> Task<CallToolResult>`, and the
   error text names only the argument.
+- `requestTool name description inputSchema handler` is the same without binding:
+  the handler receives the SDK `RequestContext<CallToolRequestParams>` (raw
+  arguments and `Server`, for example for `ElicitAsync`). `tool` is built on it.
 - `result isError payload` returns the payload as text and as `structuredContent`.
-- `runStdio name version tools` serves the tools over stdio until stdin closes.
+- `runStdio name version protocolVersion tools` serves the tools over stdio until
+  stdin closes. `protocolVersion` is `None` for the SDK default or `Some` to pin
+  `McpServerOptions.ProtocolVersion`.
 
 ## Verified SDK behavior (2.4.1)
 
@@ -31,9 +36,6 @@ stay free of SDK types.
 
 ## Extension points (not implemented)
 
-- Elicitation: Core provides `McpServer.ElicitAsync`, reached through the
-  request's `RequestContext.Server`. Handlers do not receive the request
-  context today; a consumer that needs elicitation passes it to its handler.
 - Streamable HTTP: `tool` values are transport-independent; only `runStdio` is
   stdio. Core has `StreamableHttpServerTransport`, but HTTP hosting
   (`StreamableHttpHandler`, `WithHttpTransport`) is in
@@ -42,8 +44,6 @@ stay free of SDK types.
 
 ## Later producers
 
-- Workflow (#95): reuses `tool`, `result` and `runStdio`. Its trusted host-only
-  confirmation stays its own concern until SDK elicitation is proven for it.
 - VM (#96): reuses the adapter as an F# stdio producer.
 - Telegram (#97): the planned F#/.NET MTProto producer reuses the adapter over
   stdio. If its consumers need Streamable HTTP,
