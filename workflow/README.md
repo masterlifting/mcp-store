@@ -57,9 +57,29 @@ not a tool argument and does not change the public tool schema.
 
 - A client without the required protocol or form-elicitation capability gets a
   distinct unsupported-native-confirmation diagnostic before any wait.
-- Rejection, malformed responses, timeout, or transport loss return the
-  confirmation-rejected diagnostic.
-- Every failure path persists nothing.
+- Rejection, dismissal, cancellation, a malformed response to the live form,
+  end of input, or transport loss return the confirmation-rejected diagnostic.
+- Every denial path persists nothing.
+
+Confirmation lifecycle: Workflow applies no timer of its own, so a form stays
+open until the user answers or the client cancels. The client's native tool
+execution limit is independent and is neither removed nor bypassed. Each
+`tools/call` has one ephemeral lifetime and at most one pending form. The stdio
+reader admits the call, standard `notifications/cancelled` (no response id) and
+elicitation responses in input order before any asynchronous work starts, with
+client and server ids kept as typed identities. A duplicate in-flight call id is
+ignored, and nothing is remembered about unknown or completed ids. A cancel
+that arrives before the form is registered denies it. End of input, a read
+failure, or a stdout write failure closes confirmation admission and releases
+every wait; admitted calls that need no confirmation still drain and answer.
+
+Only a strict `accept` with `confirm: true` can claim the one-shot reference,
+and only while the call is not cancelled and admission is open; any earlier
+cancel or close yields no reference and no persistence. Late and duplicate
+responses are ignored. After the reference is claimed, the same exact-binding
+and stale-state revalidation applies, and the atomic apply is not interrupted:
+if the client disconnects afterwards it may finish without its response being
+delivered.
 
 User-required mutations run only through the host's exact-context
 prepare/confirm/revalidate/apply seam, which is not model-callable. Do not forge

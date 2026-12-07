@@ -10,7 +10,6 @@ open System.Security.Cryptography
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Text.RegularExpressions
-open System.Collections.Concurrent
 open System.Threading
 open System.Threading.Tasks
 open Common.CE
@@ -47,6 +46,13 @@ let private property name (element: JsonElement) =
     match element.EnumerateObject() |> Seq.tryFind (fun item -> item.Name = name) with
     | Some item -> Some item.Value
     | None -> None
+
+// A string whose escapes cannot be decoded (for example a lone surrogate) throws only at GetString.
+let private tryString (value: JsonElement) : string option =
+    try
+        Option.ofObj (value.GetString())
+    with :? InvalidOperationException ->
+        None
 
 let private requiredString label name element =
     match property name element with
@@ -753,6 +759,8 @@ let private protocolError (id: string) (code: int) (message: string) =
 let private requestId (request: JsonElement) : Result<string option, string> =
     match property "id" request with
     | None -> Ok None
+    | Some value when value.ValueKind = JsonValueKind.String && (tryString value).IsNone ->
+        invalid "JSON-RPC request id is not a decodable string"
     | Some value when value.ValueKind = JsonValueKind.String
                   || value.ValueKind = JsonValueKind.Number
                   || value.ValueKind = JsonValueKind.Null -> Ok(Some(value.GetRawText()))
@@ -787,23 +795,138 @@ type private ClientSession =
     { ProtocolVersion: string
       SupportsFormElicitation: bool }
 
+// Typed identity: a numeric id never equals the string with the same digits.
+let private idIdentity (value: JsonElement) : string option =
+    match value.ValueKind with
+    | JsonValueKind.String -> tryString value |> Option.map (fun text -> "s:" + text)
+    | JsonValueKind.Number ->
+        match value.TryGetInt64() with
+        | true, number -> Some("n:" + number.ToString(Globalization.CultureInfo.InvariantCulture))
+        | false, _ -> Some("n:" + value.GetRawText())
+    | _ -> None
+
+// Mutable members are touched only inside HostState's gate.
+type private CallLifetime(identity: string option) =
+    member _.Identity = identity
+    member val Cancelled = false with get, set
+    member val Form: string option = None with get, set
+
+type private Reservation(call: CallLifetime, serverId: string) =
+    member _.Call = call
+    member _.ServerId = serverId
+    member val Outcome = TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+// The gate guards only in-memory lifecycle state; it is never held across I/O or a wait.
 type private HostState() =
-    let pending = ConcurrentDictionary<string, TaskCompletionSource<JsonElement>>(StringComparer.Ordinal)
+    let gate = obj ()
+    let calls = System.Collections.Generic.Dictionary<string, CallLifetime>(StringComparer.Ordinal)
+    let forms = System.Collections.Generic.Dictionary<string, Reservation>(StringComparer.Ordinal)
+    let mutable closed = false
     let mutable clientSession: ClientSession option = None
     let writeLock = obj ()
 
-    member _.Pending = pending
+    // A denied outcome releases the waiter; a still-registered form has no other owner.
+    let dropForm (call: CallLifetime) =
+        match call.Form with
+        | Some key ->
+            call.Form <- None
+            match forms.TryGetValue key with
+            | true, reservation ->
+                forms.Remove key |> ignore
+                reservation.Outcome.TrySetResult None |> ignore
+            | false, _ -> ()
+        | None -> ()
+
     member _.ClientSession with get () = clientSession and set value = clientSession <- value
     member _.SupportsTrustedConfirmation =
         match clientSession with
         | Some client ->
             client.ProtocolVersion = AcceptedClientProtocolVersion && client.SupportsFormElicitation
         | None -> false
-    member _.WriteLine(value: string) = lock writeLock (fun () -> Console.Out.WriteLine(value))
-    member _.FailPending() =
-        for KeyValue(key, completion) in pending do
-            let mutable removed = Unchecked.defaultof<TaskCompletionSource<JsonElement>>
-            if pending.TryRemove(key, &removed) then completion.TrySetCanceled() |> ignore
+
+    // None means a duplicate in-flight identity; a null id is admitted but cannot be cancelled.
+    member _.Admit(identity: string option) : CallLifetime option =
+        lock gate (fun () ->
+            let call = CallLifetime identity
+            match identity with
+            | None -> Some call
+            | Some key -> if calls.TryAdd(key, call) then Some call else None)
+
+    member _.Retire(call: CallLifetime option) =
+        match call with
+        | None -> ()
+        | Some call ->
+            lock gate (fun () ->
+                dropForm call
+                match call.Identity with
+                | Some key ->
+                    match calls.TryGetValue key with
+                    | true, current when obj.ReferenceEquals(current, call) -> calls.Remove key |> ignore
+                    | _ -> ()
+                | None -> ())
+
+    // Unknown or completed ids are ignored; nothing is remembered about them.
+    member _.Cancel(identity: string) =
+        lock gate (fun () ->
+            match calls.TryGetValue identity with
+            | true, call ->
+                call.Cancelled <- true
+                dropForm call
+            | false, _ -> ())
+
+    member _.Reserve(call: CallLifetime, serverId: string) : Reservation option =
+        lock gate (fun () ->
+            if closed || call.Cancelled || call.Form.IsSome then
+                None
+            else
+                let reservation = Reservation(call, serverId)
+                let key = "s:" + serverId
+                forms.Add(key, reservation)
+                call.Form <- Some key
+                Some reservation)
+
+    member _.Release(reservation: Reservation) =
+        lock gate (fun () ->
+            let key = "s:" + reservation.ServerId
+            match forms.TryGetValue key with
+            | true, current when obj.ReferenceEquals(current, reservation) ->
+                forms.Remove key |> ignore
+                reservation.Call.Form <- None
+            | _ -> ()
+            reservation.Outcome.TrySetResult None |> ignore)
+
+    member _.HasForm(identity: string) = lock gate (fun () -> forms.ContainsKey identity)
+
+    // The reference is claimed here, serialized with cancel and close; an earlier cancel or close denies.
+    member _.Respond(identity: string, accepted: bool) =
+        lock gate (fun () ->
+            match forms.TryGetValue identity with
+            | true, reservation ->
+                forms.Remove identity |> ignore
+                reservation.Call.Form <- None
+                let claimed = accepted && not closed && not reservation.Call.Cancelled
+                reservation.Outcome.TrySetResult(if claimed then Some reservation.ServerId else None) |> ignore
+            | false, _ -> ())
+
+    // Closes confirmation admission and releases every wait.
+    member _.Close() =
+        lock gate (fun () ->
+            closed <- true
+            for reservation in forms.Values do
+                reservation.Call.Form <- None
+                reservation.Outcome.TrySetResult None |> ignore
+            forms.Clear())
+
+    // A failed write closes confirmation for all calls, not only the writer.
+    member this.WriteLine(value: string) : bool =
+        try
+            lock writeLock (fun () -> Console.Out.WriteLine(value))
+            true
+        with
+        | :? IOException
+        | :? ObjectDisposedException ->
+            this.Close()
+            false
 
 let private toolsResult () =
     let result = JsonObject()
@@ -811,62 +934,54 @@ let private toolsResult () =
     result
 
 // Keeping this primitive private prevents model arguments from supplying confirmation.
-let private requestConfirmation (state: HostState) (message: string) : Async<string option> =
+let private requestConfirmation (state: HostState) (call: CallLifetime option) (message: string) : Async<string option> =
     async {
-        match state.ClientSession with
-        | Some client when client.ProtocolVersion = AcceptedClientProtocolVersion && client.SupportsFormElicitation ->
+        match state.ClientSession, call with
+        | Some client, Some call when client.ProtocolVersion = AcceptedClientProtocolVersion && client.SupportsFormElicitation ->
             let id = "workflow-server:" + Guid.NewGuid().ToString("N")
-            let idKey = JsonSerializer.Serialize id
-            let completion = TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously)
-            if not (state.Pending.TryAdd(idKey, completion)) then return None
-            else
+
+            match state.Reserve(call, id) with
+            | None -> return None
+            | Some reservation ->
                 try
-                    try
-                        let parameters = JsonObject()
-                        parameters["message"] <- node message
-                        let schema = JsonObject()
-                        schema["type"] <- node "object"
-                        schema["properties"] <- JsonNode.Parse("{\"confirm\":{\"type\":\"boolean\"}}")
-                        schema["required"] <- JsonNode.Parse("[\"confirm\"]")
-                        schema["additionalProperties"] <- node false
-                        parameters["requestedSchema"] <- schema
-                        let request = JsonObject()
-                        request["jsonrpc"] <- node "2.0"
-                        request["id"] <- node id
-                        request["method"] <- node "elicitation/create"
-                        request["params"] <- parameters
-                        state.WriteLine(request.ToJsonString())
-                        let! cancellationToken = Async.CancellationToken
-                        let! winner = Task.WhenAny(completion.Task, Task.Delay(TimeSpan.FromMinutes 2.0, cancellationToken)) |> Async.AwaitTask
-                        if not (obj.ReferenceEquals(winner, completion.Task)) then return None
-                        else
-                            let! result = completion.Task |> Async.AwaitTask
-                            if result.ValueKind <> JsonValueKind.Object then return None
-                            else
-                                match objectProperties "elicitation result" result [ "action"; "content"; "_meta" ] [ "action" ] with
-                                | Error _ -> return None
-                                | Ok response ->
-                                    match requiredString "elicitation result" "action" response with
-                                    | Error _ -> return None
-                                    | Ok "accept" ->
-                                        match property "content" response with
-                                        | Some content ->
-                                            match objectProperties "elicitation content" content [ "confirm" ] [ "confirm" ] with
-                                            | Ok body ->
-                                                match optionalBoolean "confirm" body false with
-                                                | Ok true -> return Some id
-                                                | _ -> return None
-                                            | Error _ -> return None
-                                        | None -> return None
-                                    | _ -> return None
-                    with
-                    | :? OperationCanceledException -> return None
-                    | _ -> return None
+                    let parameters = JsonObject()
+                    parameters["message"] <- node message
+                    let schema = JsonObject()
+                    schema["type"] <- node "object"
+                    schema["properties"] <- JsonNode.Parse("{\"confirm\":{\"type\":\"boolean\"}}")
+                    schema["required"] <- JsonNode.Parse("[\"confirm\"]")
+                    schema["additionalProperties"] <- node false
+                    parameters["requestedSchema"] <- schema
+                    let request = JsonObject()
+                    request["jsonrpc"] <- node "2.0"
+                    request["id"] <- node id
+                    request["method"] <- node "elicitation/create"
+                    request["params"] <- parameters
+
+                    if state.WriteLine(request.ToJsonString()) then
+                        // No application timer: the wait ends only by response, cancel, close or write failure.
+                        return! reservation.Outcome.Task |> Async.AwaitTask
+                    else
+                        return None
                 finally
-                    let mutable ignored = Unchecked.defaultof<TaskCompletionSource<JsonElement>>
-                    state.Pending.TryRemove(idKey, &ignored) |> ignore
+                    state.Release reservation
         | _ -> return None
     }
+
+// Only a strict accept with a boolean true confirm counts as approval.
+let private isConfirmed (result: JsonElement) =
+    match objectProperties "elicitation result" result [ "action"; "content"; "_meta" ] [ "action" ] with
+    | Error _ -> false
+    | Ok response ->
+        match requiredString "elicitation result" "action" response with
+        | Ok "accept" ->
+            match property "content" response with
+            | Some content ->
+                match objectProperties "elicitation content" content [ "confirm" ] [ "confirm" ] with
+                | Ok body -> optionalBoolean "confirm" body false = Ok true
+                | Error _ -> false
+            | None -> false
+        | _ -> false
 
 let private invokeTool
     (nativeConfirmationSupported: bool)
@@ -920,23 +1035,11 @@ let private invokeTool
                         | ApplyTask (request: ApplyOperation) ->
                             let callback (trustedRequest: TrustedDecisionRequest) =
                                 async {
-                                    let commandJson =
-                                        match property "command" arguments with
-                                        | Some command -> command.GetRawText()
-                                        | None -> "{}"
-
                                     let message =
-                                        String.concat
-                                            "\n"
-                                            [ "Confirm this exact Workflow task operation as the user."
-                                              $"Operation: {trustedRequest.Operation}"
-                                              $"Decision kind: {trustedRequest.Kind}"
-                                              $"Decision target: {trustedRequest.Target}"
-                                              $"Project root: {request.Root}"
-                                              $"Task: {request.TaskId}"
-                                              $"Expected state revision: {request.ExpectedStateRevision}"
-                                              "Validated task_apply command (complete):"
-                                              commandJson ]
+                                        WorkflowConfirmation.message
+                                            trustedRequest.Operation
+                                            trustedRequest.Task
+                                            trustedRequest.Command
 
                                     let! confirmationRef = confirm message
                                     return Ok confirmationRef
@@ -956,7 +1059,7 @@ let private invokeTool
             return failure (InternalFailure "runtime operation failed")
     }
 
-let private handle (state: HostState) id methodName parameters : Async<string> =
+let private handle (state: HostState) (call: CallLifetime option) id methodName parameters : Async<string> =
     async {
         match methodName with
         | "ping" -> return response id (JsonObject())
@@ -994,6 +1097,7 @@ let private handle (state: HostState) id methodName parameters : Async<string> =
                             state.ClientSession <- Some { ProtocolVersion = negotiated; SupportsFormElicitation = formSupport }
                             return response id (initializeResult negotiated)
         | "tools/list" -> return response id (toolsResult ())
+        | "tools/call" when call.IsNone -> return protocolError id -32600 "tools/call request id is not admissible"
         | "tools/call" ->
             match parameters with
             | None -> return protocolError id -32602 "tools/call requires params"
@@ -1008,10 +1112,10 @@ let private handle (state: HostState) id methodName parameters : Async<string> =
                         | Some arguments when arguments.ValueKind <> JsonValueKind.Object ->
                             return protocolError id -32602 "tools/call arguments must be an object"
                         | Some arguments ->
-                            let! result = invokeTool state.SupportsTrustedConfirmation (requestConfirmation state) name arguments
+                            let! result = invokeTool state.SupportsTrustedConfirmation (requestConfirmation state call) name arguments
                             return response id result
                         | None ->
-                            let! result = invokeTool state.SupportsTrustedConfirmation (requestConfirmation state) name (JsonDocument.Parse("{}").RootElement)
+                            let! result = invokeTool state.SupportsTrustedConfirmation (requestConfirmation state call) name (JsonDocument.Parse("{}").RootElement)
                             return response id result
         | _ -> return protocolError id -32601 $"method '{methodName}' is not supported"
     }
@@ -1021,45 +1125,96 @@ let private parseServerResponse (request: JsonElement) =
         let! _ = objectProperties "JSON-RPC response" request [ "jsonrpc"; "id"; "result"; "error" ] [ "jsonrpc"; "id" ]
         let! version = requiredString "JSON-RPC response" "jsonrpc" request
         if version <> "2.0" then return! invalid "JSON-RPC response jsonrpc must be exactly '2.0'"
-        let! id =
-            match property "id" request with
-            | Some value when value.ValueKind = JsonValueKind.String || value.ValueKind = JsonValueKind.Number -> Ok(value.GetRawText())
-            | _ -> invalid "JSON-RPC response id must be a string or number"
+        let! _ =
+            match property "id" request |> Option.bind idIdentity with
+            | Some _ -> Ok()
+            | None -> invalid "JSON-RPC response id must be a string or number"
         let resultValue = property "result" request
         let errorValue = property "error" request
         match resultValue, errorValue with
-        | Some value, None -> return id, value.Clone()
+        | Some value, None -> return value
         | None, Some error ->
             let! _ = objectProperties "JSON-RPC error" error [ "code"; "message"; "data" ] [ "code"; "message" ]
             let! _ = requiredInteger "JSON-RPC error" "code" error
             let! _ = requiredString "JSON-RPC error" "message" error
-            return id, error.Clone()
+            return error
         | _ -> return! invalid "JSON-RPC response must contain exactly one of result or error"
     }
 
-let private completePending (state: HostState) (line: string) =
-    try
-        use document = JsonDocument.Parse(line, JsonDocumentOptions(CommentHandling = JsonCommentHandling.Disallow, AllowTrailingCommas = false))
-        match parseServerResponse document.RootElement with
-        | Ok(id, payload) ->
-            match state.Pending.TryRemove id with
-            | true, completion -> completion.TrySetResult payload |> ignore
-            | false, _ -> ()
-        | Error _ -> ()
-    with _ -> ()
+// Resolves a live reserved form from a response; unidentifiable or uncorrelated input is ignored.
+let private completePending (state: HostState) (response: JsonElement) =
+    match property "id" response |> Option.bind idIdentity with
+    | None -> ()
+    | Some identity ->
+        let accepted =
+            try
+                match parseServerResponse response with
+                | Ok payload -> isConfirmed payload
+                | Error _ -> false
+            with :? InvalidOperationException ->
+                false
+        state.Respond(identity, accepted)
 
-let private processLine (state: HostState) (line: string) : Async<string> =
+type private Route =
+    | Consumed
+    | Dispatch of CallLifetime option
+
+let private jsonOptions = JsonDocumentOptions(CommentHandling = JsonCommentHandling.Disallow, AllowTrailingCommas = false)
+
+// Runs synchronously in stdin order so admission, cancellation and form responses cannot overtake one another.
+let private route (state: HostState) (line: string) : Route =
+    try
+        use document = JsonDocument.Parse(line, jsonOptions)
+        let message = document.RootElement
+
+        if message.ValueKind <> JsonValueKind.Object then
+            Dispatch None
+        else
+            let id = property "id" message
+
+            match property "method" message with
+            | None ->
+                let isResponse = (property "result" message).IsSome || (property "error" message).IsSome
+                let correlated = id |> Option.bind idIdentity |> Option.exists state.HasForm
+
+                if isResponse || correlated then
+                    completePending state message
+                    Consumed
+                else
+                    Dispatch None
+            | Some methodValue when methodValue.ValueKind = JsonValueKind.String ->
+                match methodValue.GetString(), id with
+                | "notifications/cancelled", None ->
+                    match property "params" message with
+                    | Some parameters ->
+                        match objectProperties "cancel params" parameters [ "requestId"; "reason"; "_meta" ] [ "requestId" ] with
+                        | Ok parameters when property "_meta" parameters |> Option.forall (fun meta -> meta.ValueKind = JsonValueKind.Object) ->
+                            property "requestId" parameters |> Option.bind idIdentity |> Option.iter state.Cancel
+                        | _ -> ()
+                    | None -> ()
+
+                    Consumed
+                | "tools/call", Some value when value.ValueKind = JsonValueKind.Null ->
+                    Dispatch(state.Admit None)
+                | "tools/call", Some value when idIdentity value |> Option.isSome && not (isReservedServerId (value.GetRawText())) ->
+                    match state.Admit(idIdentity value) with
+                    | Some call -> Dispatch(Some call)
+                    | None -> Consumed
+                | _ -> Dispatch None
+            | Some _ -> Dispatch None
+    with
+    | :? JsonException
+    // Undecodable property names or method strings surface here; the line is never admitted.
+    | :? InvalidOperationException -> Dispatch None
+
+let private processLine (state: HostState) (call: CallLifetime option) (line: string) : Async<string> =
     async {
         try
-            use document = JsonDocument.Parse(line, JsonDocumentOptions(CommentHandling = JsonCommentHandling.Disallow, AllowTrailingCommas = false))
+            use document = JsonDocument.Parse(line, jsonOptions)
             let request = document.RootElement
 
             if request.ValueKind <> JsonValueKind.Object then
                 return protocolError "null" -32600 "JSON-RPC message must be an object"
-            elif property "method" request |> Option.isNone
-                 && (property "result" request |> Option.isSome || property "error" request |> Option.isSome) then
-                completePending state line
-                return ""
             else
                 match objectProperties "JSON-RPC request" request [ "jsonrpc"; "id"; "method"; "params" ] [ "jsonrpc"; "method" ] with
                 | Error message -> return protocolError "null" -32600 message
@@ -1079,9 +1234,9 @@ let private processLine (state: HostState) (line: string) : Async<string> =
                             | Ok _, None -> return ""
                             | Ok methodName, Some requestId ->
                                 let parameters = property "params" request
-                                if isReservedServerId requestId || state.Pending.ContainsKey requestId then return ""
+                                if isReservedServerId requestId then return ""
                                 elif methodName = "notifications/initialized" then return ""
-                                else return! handle state requestId methodName parameters
+                                else return! handle state call requestId methodName parameters
         with
         | :? OperationCanceledException as error -> return raise error
         | :? JsonException as error -> return protocolError "null" -32700 $"invalid JSON: {error.Message}"
@@ -1120,20 +1275,40 @@ let main args =
                 let pendingDispatches = System.Collections.Generic.List<Task>()
 
                 while continueReading do
-                    let! line = Console.In.ReadLineAsync() |> Async.AwaitTask
+                    let! read = Console.In.ReadLineAsync() |> Async.AwaitTask |> Async.Catch
+
+                    // A read failure ends input like EOF so waits are released and admitted calls drain.
+                    let line =
+                        match read with
+                        | Choice1Of2 value -> value
+                        | Choice2Of2 (:? IOException)
+                        | Choice2Of2 (:? ObjectDisposedException) -> null
+                        | Choice2Of2 error -> raise error
 
                     if isNull line then
                         continueReading <- false
                     elif not (String.IsNullOrWhiteSpace line) then
-                        pendingDispatches.RemoveAll(fun task -> task.IsCompleted) |> ignore
-                        let dispatch =
-                            async {
-                                let! output = processLine state line
-                                if output <> "" then state.WriteLine output
-                            }
-                        pendingDispatches.Add(Async.StartAsTask dispatch :> Task)
+                        match route state line with
+                        | Consumed -> ()
+                        | Dispatch call ->
+                            pendingDispatches.RemoveAll(fun task -> task.IsCompleted) |> ignore
+                            let dispatch =
+                                async {
+                                    // Retire before replying so the client may reuse the id at once.
+                                    let! output =
+                                        async {
+                                            try
+                                                return! processLine state call line
+                                            finally
+                                                state.Retire call
+                                        }
 
-                state.FailPending()
+                                    if output <> "" then state.WriteLine output |> ignore
+                                }
+                            pendingDispatches.Add(Async.StartAsTask dispatch :> Task)
+
+                // No later registration may create an orphan once input has ended.
+                state.Close()
                 try
                     do! Task.WhenAll(pendingDispatches) |> Async.AwaitTask
                 with _ -> ()
