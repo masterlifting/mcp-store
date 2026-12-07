@@ -55,31 +55,18 @@ denial from the ordinary Coordinator path can start the client's native form
 confirmation; routine Coordinator applies stay prompt-free. The confirmation is
 not a tool argument and does not change the public tool schema.
 
-- A client without the required protocol or form-elicitation capability gets a
-  distinct unsupported-native-confirmation diagnostic before any wait.
-- Rejection, dismissal, cancellation, a malformed response to the live form,
-  end of input, or transport loss return the confirmation-rejected diagnostic.
+- A client without form elicitation gets a distinct
+  unsupported-native-confirmation diagnostic before any prompt.
+- Rejection, dismissal, cancellation, a malformed or error answer, end of input,
+  or transport loss return the confirmation-rejected diagnostic.
 - Every denial path persists nothing.
 
-Confirmation lifecycle: Workflow applies no timer of its own, so a form stays
-open until the user answers or the client cancels. The client's native tool
-execution limit is independent and is neither removed nor bypassed. Each
-`tools/call` has one ephemeral lifetime and at most one pending form. The stdio
-reader admits the call, standard `notifications/cancelled` (no response id) and
-elicitation responses in input order before any asynchronous work starts, with
-client and server ids kept as typed identities. A duplicate in-flight call id is
-ignored, and nothing is remembered about unknown or completed ids. A cancel
-that arrives before the form is registered denies it. End of input, a read
-failure, or a stdout write failure closes confirmation admission and releases
-every wait; admitted calls that need no confirmation still drain and answer.
-
-Only a strict `accept` with `confirm: true` can claim the one-shot reference,
-and only while the call is not cancelled and admission is open; any earlier
-cancel or close yields no reference and no persistence. Late and duplicate
-responses are ignored. After the reference is claimed, the same exact-binding
-and stale-state revalidation applies, and the atomic apply is not interrupted:
-if the client disconnects afterwards it may finish without its response being
-delivered.
+The confirmation is one SDK form elicitation. Only an `accept` with content
+exactly `{"confirm": true}` approves; then the exact-binding and stale-state
+revalidation applies and the atomic apply is not interrupted. Workflow sets no
+timer; the client's own tool limit is independent. At end of input open forms
+are denied and running calls finish without a response, so re-read the task
+rather than retry.
 
 User-required mutations run only through the host's exact-context
 prepare/confirm/revalidate/apply seam, which is not model-callable. Do not forge
@@ -415,28 +402,28 @@ expected; it fails closed instead of guessing.
 - Unchanged pre-existing worktree content is exempt from divergence, and later
   index or `HEAD` changes to it are not detected.
 
+## MCP host
+
+The eight tools are served over stdio by the official MCP SDK through the shared
+[`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter; schemas,
+validation and payloads are unchanged. The runtime closure adds
+`ModelContextProtocol.Core.dll` and `Microsoft.Extensions.AI.Abstractions.dll`.
+The protocol is pinned to `2025-11-25` because OpenCode prefers `2026-07-28`,
+whose multi-round-trip elicitation is unqualified. Accepted SDK differences:
+`initialize` always answers `2025-11-25`; capabilities are `tools.listChanged`
+and `logging`; transport errors follow [`dotnet/README.md`](../dotnet/README.md);
+the form has an SDK request id, `mode: "form"` and no `additionalProperties`
+(extra content keys still deny). The host checks the call's cancellation token
+after the answer and before the grant; a cancellation that arrives after that
+check does not stop the approved apply.
+
 ## Build and distribution
 
-The producer targets `net11.0` and runs on the .NET 11 framework. Build with:
-
-```text
-dotnet build workflow/Workflow.fsproj -c Release
-```
-
-The producer has no automated behavioral test suite. The package gate
-`dotnet fsi workflow/tests/distribution/Run.fsx` verifies the archive, manifest,
-pin and bytes of the already built and pinned `dist` (it does not build).
-Behavior is confirmed by a manual smoke of the extracted distribution (see
-[Verification.md](docs/Verification.md)). Adding automated tests requires
-explicit, specific approval.
-
-The component-local release scripts build the framework-dependent archive and
-consumer pin. The shared resolver owns installation, verification, and launch
-(`infrastructure/resolver/README.md`); it validates the distribution manifest
-and starts the entry DLL with `dotnet exec`, supplying the manifest-declared
+The producer targets `net11.0`. Build, package gates and the no-automated-tests
+rule are in the repository `AGENTS.md`; the manual smoke is in
+[Verification.md](docs/Verification.md). The shared resolver
+(`infrastructure/resolver/README.md`) installs, verifies and launches the archive
+with `dotnet exec`, supplying the manifest-declared
 `--profile-catalog <absolute path>` and
-`--profile-catalog-sha256 <lowercase SHA-256>` arguments. Consumers must use the
-published immutable archive and verified manifest/pin; they must not restore or
-build producer source at runtime. See `workflow/release/` for release entry
-points and `infrastructure/distribution/README.md` for the shared manifest
-contract.
+`--profile-catalog-sha256 <lowercase SHA-256>` arguments. Consumers use the
+published immutable archive and verified pin, never producer source.

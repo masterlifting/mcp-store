@@ -249,7 +249,7 @@ module Program =
                         new DotnetService(Environment.CurrentDirectory, dotnetHost = validatedHost, artifactRoot = artifactRoot)
 
                     // Standalone entry bridge: the only synchronous wait in the dotnet MCP flow.
-                    McpAdapter.runStdio "mcp-store-dotnet" "1" (McpHost.tools service)
+                    McpAdapter.runStdio "mcp-store-dotnet" "1" None (McpHost.tools service)
                     |> Async.AwaitTask
                     |> Async.RunSynchronously
                     0
