@@ -1037,6 +1037,7 @@ let private invokeTool
                                 async {
                                     let message =
                                         WorkflowConfirmation.message
+                                            request.Root
                                             trustedRequest.Operation
                                             trustedRequest.Task
                                             trustedRequest.Command

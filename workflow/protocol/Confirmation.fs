@@ -2,6 +2,7 @@ module internal WorkflowConfirmation
 
 open System
 open System.Globalization
+open System.IO
 open Workflow
 
 // Model-authored text must not forge prompt structure or hide content with control, format or separator characters.
@@ -36,6 +37,17 @@ let private items (label: string) (entries: string list) =
 
 let private warning (text: string) = [ ""; "Warning: " + text ]
 
+let private producerDetails producerRole independent =
+    let role =
+        match producerRole with
+        | Some producerRole -> $", produced by role {oneLine producerRole}"
+        | None -> ""
+
+    let independence =
+        if independent then ", by a producer independent of the work's owner" else ""
+
+    role + independence
+
 let rec findWorkItem (id: string) (entries: WorkItem list) : WorkItem option =
     entries
     |> List.tryPick (fun (entry: WorkItem) ->
@@ -68,20 +80,9 @@ let private guardDetails (task: TaskModel) (id: string) =
         let requires =
             match guard.Requirement with
             | EvidenceRequired requirement ->
-                $"Requires: {requirement.MinimumCount} evidence of kind {oneLine (evidenceKindToString requirement.Kind)}"
+                $"Requires: {requirement.MinimumCount} evidence of kind {oneLine (evidenceKindToString requirement.Kind)}{producerDetails requirement.ProducerRole requirement.RequireIndependentProducer}"
             | CoverageRequired requirement ->
-                let role =
-                    match requirement.ProducerRole with
-                    | Some producerRole -> $", produced by role {oneLine producerRole}"
-                    | None -> ""
-
-                let independence =
-                    if requirement.RequireIndependentProducer then
-                        ", by a producer independent of the work's owner"
-                    else
-                        ""
-
-                $"Requires: a complete {oneLine (evidenceKindToString requirement.Mandate)} review of the tracked changes{role}{independence}"
+                $"Requires: a complete {oneLine (evidenceKindToString requirement.Mandate)} review of the tracked changes{producerDetails requirement.ProducerRole requirement.RequireIndependentProducer}"
 
         [ $"Guard: {oneLine id}"; $"Applies to: {oneLine target}, {checkpoint}"; requires ]
 
@@ -99,16 +100,17 @@ let private contractContent (task: TaskModel) =
     @ items "Acceptance criteria" (task.AcceptanceCriteria |> List.map (fun c -> $"{c.Id}: {c.Text}"))
 
 // Question, task, then the operation-specific body; warnings are separate lines before the closing question.
-let private render (task: TaskModel) (question: string) (body: string list) =
-    [ [ question; $"{oneLine task.Id} - {oneLine task.Title}" ]; body; [ ""; "Approve this change?" ] ]
+let private render (root: string) (task: TaskModel) (question: string) (body: string list) =
+    let project = Path.GetFileName(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+    [ [ question; $"Project: {oneLine project}"; $"{oneLine task.Id} - {oneLine task.Title}" ]; body; [ ""; "Approve this change?" ] ]
     |> List.concat
     |> String.concat "\n"
 
-let private patchMessage (task: TaskModel) (patch: ContractPatch) =
+let private patchMessage (root: string) (task: TaskModel) (patch: ContractPatch) =
     match patch with
-    | ContractPatch.SetObjective text -> render task "Update task objective?" (change "objective" task.Objective text)
-    | ContractPatch.SetScope text -> render task "Update task scope?" (change "scope" task.Scope text)
-    | ContractPatch.SetNonGoals text -> render task "Update task non-goals?" (change "non-goals" task.NonGoals text)
+    | ContractPatch.SetObjective text -> render root task "Update task objective?" (change "objective" task.Objective text)
+    | ContractPatch.SetScope text -> render root task "Update task scope?" (change "scope" task.Scope text)
+    | ContractPatch.SetNonGoals text -> render root task "Update task non-goals?" (change "non-goals" task.NonGoals text)
     | ContractPatch.UpdateAcceptanceCriterion (id, text) ->
         let verified =
             task.AcceptanceCriteria
@@ -120,14 +122,14 @@ let private patchMessage (task: TaskModel) (patch: ContractPatch) =
                     | Pending -> false))
 
         render
-            task
+            root task
             "Update acceptance criterion?"
             ([ $"Criterion: {oneLine id}" ]
              @ change "text" (criterionText task id) text
              @ (if verified then warning "the criterion is verified; changing its text returns it to pending." else []))
     | ContractPatch.RemoveAcceptanceCriterion id ->
         render
-            task
+            root task
             "Remove acceptance criterion?"
             ([ $"Criterion: {oneLine id}" ]
              @ value "Text" (criterionText task id)
@@ -138,13 +140,13 @@ let private patchMessage (task: TaskModel) (patch: ContractPatch) =
             | Some entry -> entry.Title
             | None -> "(not found)"
 
-        render task "Update work item title?" ([ $"Work item: {oneLine id}" ] @ change "title" current title)
+        render root task "Update work item title?" ([ $"Work item: {oneLine id}" ] @ change "title" current title)
     | ContractPatch.RemoveWorkItem id ->
         render
-            task
+            root task
             "Remove work item?"
             ([ $"Work item: {workItemLabel task id |> oneLine}" ]
-             @ warning "the work item and all of its child work items are removed.")
+             @ warning "the selected work item is removed.")
     | ContractPatch.SetDependencies (id, dependencies) ->
         let current =
             match findWorkItem id task.WorkItems with
@@ -154,7 +156,7 @@ let private patchMessage (task: TaskModel) (patch: ContractPatch) =
         let removed = current |> List.filter (fun dependency -> not (List.contains dependency dependencies))
 
         render
-            task
+            root task
             "Change work item dependencies?"
             ([ $"Work item: {workItemLabel task id |> oneLine}" ]
              @ items "Current dependencies" current
@@ -164,15 +166,15 @@ let private patchMessage (task: TaskModel) (patch: ContractPatch) =
     | ContractPatch.AddAcceptanceCriterion _
     | ContractPatch.AddGuard _
     | ContractPatch.RemoveGuard _
-    | ContractPatch.AddWorkItem _ -> render task "Apply this contract change?" []
+    | ContractPatch.AddWorkItem _ -> render root task "Apply this contract change?" []
 
 // operation names a command that never requires trusted confirmation; it is only a diagnostic label.
-let message (operation: string) (task: TaskModel) (command: TaskCommand) : string =
+let message (root: string) (operation: string) (task: TaskModel) (command: TaskCommand) : string =
     match command with
-    | ApplyContractPatch (patch, _) -> patchMessage task patch
+    | ApplyContractPatch (patch, _) -> patchMessage root task patch
     | ReopenTask request ->
         render
-            task
+            root task
             "Reopen task?"
             ([ $"Current state: {oneLine task.Lifecycle}" ]
              @ items "Reopen" (request.Targets |> List.map (reopenTarget task))
@@ -183,7 +185,7 @@ let message (operation: string) (task: TaskModel) (command: TaskCommand) : strin
                     []))
     | ReconcileContractDrift ReconciliationPlan.AcceptExternalContract ->
         render
-            task
+            root task
             "Accept externally changed task contract?"
             ([ "The task contract differs from its recorded fingerprint. Current content:" ]
              @ contractContent task
@@ -195,7 +197,7 @@ let message (operation: string) (task: TaskModel) (command: TaskCommand) : strin
             | Research -> "research"
 
         render
-            task
+            root task
             "Reclassify task?"
             (change "kind" (kind task.Kind) (request.Kind |> Option.defaultValue task.Kind |> kind)
              @ change "profile" task.Profile (request.Profile |> Option.defaultValue task.Profile)
@@ -203,11 +205,11 @@ let message (operation: string) (task: TaskModel) (command: TaskCommand) : strin
              @ warning "this reclassification weakens the task's requirements.")
     | MarkGuardNotApplicable (id, _) ->
         render
-            task
+            root task
             "Mark guard not applicable?"
             (guardDetails task id @ warning "the guard will no longer be required for this task.")
     | WaiveGuard (id, _) ->
-        render task "Waive guard?" (guardDetails task id @ warning "the guard's required evidence or coverage will be waived.")
+        render root task "Waive guard?" (guardDetails task id @ warning "the guard's required evidence or coverage will be waived.")
     // Commands below never require trusted confirmation.
     | ReconcileContractDrift (ReconciliationPlan.RestoreCanonicalContract _)
     | StartWorkItem _
@@ -244,4 +246,4 @@ let message (operation: string) (task: TaskModel) (command: TaskCommand) : strin
     | CoverageRecorded _
     | EvidenceCertified _
     | VerdictsLapsed _
-    | CompleteTask _ -> render task $"Apply {oneLine operation}?" []
+    | CompleteTask _ -> render root task $"Apply {oneLine operation}?" []
