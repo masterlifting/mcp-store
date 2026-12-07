@@ -10,8 +10,8 @@ stay free of SDK types.
 
 - `tool<'Args> name description inputSchema handler` creates a tool with an
   explicit JSON Schema. Arguments bind strictly to the public F# record
-  `'Args` (camelCase; an unknown property or a wrong type fails; absent or
-  `null` reads as `None`). The handler receives
+  `'Args` (camelCase; absent reads as `None`; an explicit `null`, an unknown
+  property or a wrong type fails). The handler receives
   `Result<'Args, string> -> CancellationToken -> Task<CallToolResult>`, and the
   error text names only the argument.
 - `result isError payload` returns the payload as text and as `structuredContent`.
@@ -29,10 +29,24 @@ stay free of SDK types.
   of a private F# record, and `[<JsonRequired>]` does not work on F# records, so
   required fields are checked by the handler.
 
+## Extension points (not implemented)
+
+- Elicitation: Core provides `McpServer.ElicitAsync`, reached through the
+  request's `RequestContext.Server`. Handlers do not receive the request
+  context today; a consumer that needs elicitation passes it to its handler.
+- Streamable HTTP: `tool` values are transport-independent; only `runStdio` is
+  stdio. Core has `StreamableHttpServerTransport`, but HTTP hosting
+  (`StreamableHttpHandler`, `WithHttpTransport`) is in
+  `ModelContextProtocol.AspNetCore`, which a consumer adds with its own run
+  function.
+
 ## Later producers
 
-- Workflow (#95): can reuse the adapter for its tools. The trusted host-only
-  confirmation stays its own concern; SDK elicitation is not proven here.
-- VM (#96): can reuse it if it is an F# stdio producer.
-- Telegram (#97): Python, so it cannot use this module. Streamable HTTP is not
-  part of this stdio adapter; in .NET it would need `ModelContextProtocol.AspNetCore`.
+- Workflow (#95): reuses `tool`, `result` and `runStdio`. Its trusted host-only
+  confirmation stays its own concern until SDK elicitation is proven for it.
+- VM (#96): reuses the adapter as an F# stdio producer.
+- Telegram (#97): the planned F#/.NET MTProto producer reuses the adapter over
+  stdio. If its consumers need Streamable HTTP,
+  it adds the AspNetCore run path above (localhost only); otherwise HTTP is
+  deferred. The existing Python package under `telegram/` is separate and does
+  not use this module.

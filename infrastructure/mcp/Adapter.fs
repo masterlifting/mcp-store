@@ -17,17 +17,22 @@ let private bindingOptions =
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
     )
 
-// Absent or null fields bind to None; unknown properties and wrong types fail without exposing .NET type names.
+let private invalid (name: string) = Error $"argument '{name}' is unknown or has an invalid value"
+
+// Absent fields bind to None; explicit nulls, unknown properties and wrong types fail without exposing .NET type names.
 let private bind<'Args> (request: RequestContext<CallToolRequestParams>) : Result<'Args, string> =
     let arguments = request.Params.Arguments |> Option.ofObj |> Option.defaultWith (fun () -> dict [])
 
-    try
-        Ok(JsonSerializer.SerializeToElement(arguments).Deserialize<'Args> bindingOptions)
-    with :? JsonException as error ->
-        match error.Path with
-        | null -> Error "arguments are invalid"
-        | path when path.StartsWith "$." -> Error $"argument '{path.Substring 2}' is unknown or has an invalid value"
-        | _ -> Error "arguments are invalid"
+    // Schemas allow no null values, and binding alone would read null as absent.
+    match arguments |> Seq.tryFind (fun argument -> argument.Value.ValueKind = JsonValueKind.Null) with
+    | Some argument -> invalid argument.Key
+    | None ->
+        try
+            Ok(JsonSerializer.SerializeToElement(arguments).Deserialize<'Args> bindingOptions)
+        with :? JsonException as error ->
+            match error.Path with
+            | path when not (isNull path) && path.StartsWith "$." -> invalid (path.Substring 2)
+            | _ -> Error "arguments are invalid"
 
 let result (isError: bool) (payload: JsonNode) : CallToolResult =
     CallToolResult(
