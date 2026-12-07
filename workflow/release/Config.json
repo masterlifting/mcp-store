@@ -1,6 +1,6 @@
 {
   "componentId": "workflow",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "entryDll": "Mcp.Workflow.dll",
   "publishedFiles": [
     "FSharp.Core.dll",
