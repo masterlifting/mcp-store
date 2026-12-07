@@ -13,6 +13,9 @@
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="ModelContextProtocol.Core" Version="2.4.1" />
+  </ItemGroup>
+  <ItemGroup>
     <Compile Include="domain/Domain.fs" />
     <Compile Include="domain/Budgets.fs" />
     <Compile Include="runtime/Authorization.fs" />
@@ -21,6 +24,7 @@
     <Compile Include="runtime/Parsers.fs" />
     <Compile Include="runtime/Artifacts.fs" />
     <Compile Include="runtime/Service.fs" />
+    <Compile Include="../infrastructure/mcp/Adapter.fs" />
     <Compile Include="protocol/Host.fs" />
   </ItemGroup>
 </Project>

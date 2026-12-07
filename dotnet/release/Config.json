@@ -6,7 +6,9 @@
     "FSharp.Core.dll",
     "Mcp.Dotnet.deps.json",
     "Mcp.Dotnet.dll",
-    "Mcp.Dotnet.runtimeconfig.json"
+    "Mcp.Dotnet.runtimeconfig.json",
+    "Microsoft.Extensions.AI.Abstractions.dll",
+    "ModelContextProtocol.Core.dll"
   ],
   "launchKind": "dotnet-exec",
   "launchArguments": [

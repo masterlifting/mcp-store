@@ -47,7 +47,24 @@ The MCP host/runtime startup prerequisite is consumer-provisioned and is
 independent of project SDK selection. Project build/test runs use the normal
 workspace or project SDK selection; the producer neither pins nor overrides it.
 
-The server exposes the fixed tools `build`, `test`, and `details` over stdio.
+The server exposes the fixed tools `build`, `test`, and `details` over stdio
+through the official MCP SDK (`ModelContextProtocol.Core`) and the shared
+[`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter. Tool schemas,
+result payloads, error codes, and budgets are unchanged. The runtime closure is
+six files: `Mcp.Dotnet.dll`, its `.deps.json` and `.runtimeconfig.json`,
+`FSharp.Core.dll`, `ModelContextProtocol.Core.dll`, and
+`Microsoft.Extensions.AI.Abstractions.dll`.
+
+The SDK owns the protocol. Accepted differences from the former host:
+
+- an unknown tool returns JSON-RPC `-32602`; an invalid JSON line gets no reply;
+- the protocol version is negotiated; duplicate JSON keys are collapsed;
+  the non-MCP `shutdown`/`exit` methods are gone;
+- capabilities are the SDK defaults `tools.listChanged: true` (the list never
+  changes) and `logging: {}`;
+- invalid arguments return `INVALID_INPUT` with
+  `argument '<name>' is unknown or has an invalid value` or `arguments are invalid`.
+
 The implementation has no dependency on OpenCode APIs; OpenCode owns only its
 consumer descriptor, launcher, and tool-facing contracts.
 
