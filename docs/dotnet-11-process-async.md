@@ -64,3 +64,17 @@ Priority: inventory artifact consumers and prototype compatible fieldless cases;
 ### Serialization verification (not executed)
 
 On the pinned SDK, manually compare old/new JSON and round trips for fieldless and payload cases, mixed/recursive unions, option/list, missing/null/empty, invalid discriminator, unknown/duplicate members, naming and case sensitivity. Verify private case/type accessibility and SDK/FSI parity where used. Compare schema and exact bytes where hashes, receipts, pins or canonical files depend on them; verify actual consumers and authority rejection. Distinguish mechanical conversion from semantic validation, trusted construction and derived output. Record net code deletion and reject replacements that add equivalent custom converters or compatibility infrastructure. No permanent test suite, production serialization changes or data migration in this research PR.
+
+## RegexOptions.AnyNewLine
+
+[Official regex documentation](https://learn.microsoft.com/en-us/dotnet/standard/base-types/regular-expression-options#anynewline-mode): .NET 11 adds a flag (not a new newline-matching escape) for line-aware anchors and dot. CRLF is atomic, Multiline controls embedded anchors, Singleline still lets dot cross lines; absolute anchors A/z are unchanged. Incompatible with NonBacktracking and ECMAScript. Explicit newline literals, character classes and String.Split are unchanged. Do not broaden accepted grammars merely to adopt an API.
+
+| Boundary | Recommendation |
+| --- | --- |
+| [dotnet/runtime/Parsers.fs:16-81](https://github.com/masterlifting/mcp-store/blob/main/dotnet/runtime/Parsers.fs#L16-L81) | Diagnostic parsing already reads individual lines via StringReader.ReadLine, so AnyNewLine provides little direct simplification. Keep the existing reader unless accepting additional Unicode line separators is an explicit requirement; inspect the summary regex at line 158 for actual line-boundary dependence before changing it. |
+| [infrastructure/release/Check.ps1:43-107](https://github.com/masterlifting/mcp-store/blob/main/infrastructure/release/Check.ps1#L43-L107) | Multiple multiline workflow gates, explicit CRLF/LF regex and split. Candidate only if the actual PowerShell host runtime supports the .NET 11 flag and workflow YAML grammar permits the same line breaks. The pinned dotnet SDK does not upgrade PowerShell's runtime. Explicit newline consumption and split remain necessary. Keep gates strict; do not broaden accepted release structure or change host solely for this feature. |
+| workflow/protocol/Mcp.fs, infrastructure/release/Toolchain.fs | Identifier/digest/version validators are not line parsers. Retain absolute anchors where already used; no global regex option change. |
+
+Recommendation: no immediate production change justified by current compiled F# candidates. Reassess individual multiline patterns when a real parsing defect or meaningful deletion is demonstrated.
+
+Verification (not executed): compare old/new success, match text, groups and indices for LF, CRLF, CR, mixed input, Unicode NEL/LS/PS, blank lines, final newline/no final newline and malicious separator placements. Preserve exact bytes and grammar for hashed or authority-bearing content; use the pinned SDK and verify PowerShell separately. No production change or permanent test suite.
