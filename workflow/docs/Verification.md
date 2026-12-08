@@ -210,8 +210,8 @@ the same revision and bytes.
 On a disposable copy of a task file that does not match the strict format,
 invoke a read and verify the `task schema is invalid` error and no write. Copy a
 valid task to a different task ID and verify the identity mismatch fails closed.
-A task file that still carries an `integrityReceipt` from a 4.x producer is read
-normally and loses the field on its next write.
+A task file written by a 4.x producer (with `integrityReceipt`) fails with
+`task schema is invalid` and no write.
 
 Exercise a client without form elicitation and malformed native responses as
 distinct bounded fail-closed diagnostics, with unchanged state and no pending
@@ -257,12 +257,9 @@ two WorkItems (one depending on the other) and three task-design guards (one
   confirmation.
 - `add-guard` with `"target":"task"`, `"independent":true` and the default
   evidence requirement is rejected; a coverage guard of that shape is accepted.
-- On a copy of a task baselined by the previous producer with such a guard and
-  no approval: `start` reports `planApprovalRequired`; `approve-plan` asks once
-  and keeps the recorded fingerprint; `removeGuard` of that guard asks its own
-  `Remove guard?` confirmation and then removes it; any other baselined guard
-  removal is still refused, and so is the removal of a guard that a Decision
-  references, directly or inside a `reopenTask:` target.
+- In a Draft, removing a guard that a Decision references, directly or inside a
+  `reopenTask:` target, is refused with no write; a baselined guard removal is
+  refused as before.
 
 ## Review coverage (disposable only)
 

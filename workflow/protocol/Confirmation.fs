@@ -164,14 +164,8 @@ let private patchMessage (root: string) (task: TaskModel) (patch: ContractPatch)
              @ items "Current dependencies" current
              @ items "New dependencies" dependencies
              @ (if removed.IsEmpty then [] else warning ("removes dependencies: " + (removed |> List.map oneLine |> String.concat ", ") + ".")))
-    // Only a task-target independent evidence guard, which can never be satisfied, is removable after baseline.
-    | ContractPatch.RemoveGuard id ->
-        render
-            root task
-            "Remove guard?"
-            (guardDetails task id
-             @ warning "a task target has no owner to prove independence against, so this guard can never be satisfied; it is removed from the task contract.")
     // These patches never require trusted confirmation.
+    | ContractPatch.RemoveGuard _
     | ContractPatch.AddAcceptanceCriterion _
     | ContractPatch.AddGuard _
     | ContractPatch.AddWorkItem _ -> render root task "Apply this contract change?" []

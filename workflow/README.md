@@ -15,9 +15,9 @@ changes nor generated artifacts update a consumer's installed producer or pin.
 strict task format with no format version field. A task file that does not
 match the format fails with a `task schema is invalid` error that suggests
 recreating the task. Workflow never migrates or rewrites the file outside
-ordinary operations. An `integrityReceipt` written by producers before 5.0.0 is
-accepted, ignored and dropped on the next write; 4.x producers cannot read tasks
-written by 5.0.0.
+ordinary operations. Task files written by 4.x producers (they carry
+`integrityReceipt`) are rejected this way, and 4.x producers cannot read tasks
+written by 5.0.0; recreate such tasks.
 
 The task root permits only four entries: a regular `runtime.json` file and
 optional `docs/`, `scripts/`, and `temp/` directories. Their nested contents
@@ -161,18 +161,15 @@ Decisions never count. Later changes follow the existing patch, disposition and
 User-authority rules; the approval is a historical fact, not approval of every
 later plan version.
 
-An open execution task baselined by an earlier producer has no approval: active
-and finished work stays, but further starts need `approve-plan`, which does not
-re-baseline. Historical records are not rewritten.
+A started research task that is reclassified to execution is already baselined:
+further starts need `approve-plan`, which then does not re-baseline.
 
 A task-target `evidenceRequired` guard with `independent: true` can never be
 satisfied, because independence is proven against a WorkItem owner. Authoring
 (`add-guard`, `addGuard`, profile guards) rejects it; coverage guards are
-unaffected. An existing task-design guard of this shape may be removed after
-baseline with `removeGuard`, which requires User confirmation; other baselined
-guard removals stay refused. A guard that any Decision references (a
-`guardDisposition:` target, or a `guard:` entry inside a `reopenTask:` target)
-cannot be removed, because Decisions are kept as
+unaffected. A baselined guard cannot be removed. In a Draft, a guard that any
+Decision references (a `guardDisposition:` target, or a `guard:` entry inside a
+`reopenTask:` target) cannot be removed either, because Decisions are kept as
 history; such a guard needs a disposition, or the task is recreated.
 
 Operator procedures are in [Verification.md](docs/Verification.md), including

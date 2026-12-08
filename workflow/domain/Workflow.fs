@@ -3493,8 +3493,7 @@ module private Dto =
                           "objective"; "scope"; "nonGoals"; "contractState"; "contractFingerprint";
                           "contractRevision"; "stateRevision"; "lifecycle"; "evidence"; "acceptanceCriteria";
                           "guards"; "profileGuardKeys"; "decisions"; "questions"; "workItems"; "completionHistory" ]
-                        // A receipt written by producers before 5.0.0 is accepted, ignored and dropped on the next write.
-                        [ "terminalHandoff"; CoverageWire.Tracking; CoverageWire.Coverage; "integrityReceipt" ]
+                        [ "terminalHandoff"; CoverageWire.Tracking; CoverageWire.Coverage ]
                         props
                 let! id = stringProperty "id" props
                 let! title = stringProperty "title" props
@@ -5825,13 +5824,6 @@ module private Domain =
         match patch with
         | ContractPatch.AddAcceptanceCriterion _
         | ContractPatch.AddGuard _ -> Ok MinimumAuthority.CoordinatorAuthority
-        | ContractPatch.RemoveGuard id when
-            task.Guards |> List.exists (fun guard ->
-                guard.Id = id && guard.Origin = TaskDesign && guard.Target = TaskTarget
-                && (match guard.Requirement with
-                    | EvidenceRequired requirement -> requirement.RequireIndependentProducer
-                    | CoverageRequired _ -> false)) ->
-            Ok MinimumAuthority.UserAuthority
         | ContractPatch.RemoveGuard _ ->
             Error(
                 InvalidInput
@@ -6414,6 +6406,7 @@ module private Domain =
                 let baseline =
                     match task.ContractState with
                     | Draft -> [ ContractBaselined(contractFingerprintOf (contractContentOf task)) ]
+                    // A started research task reclassified to execution is already baselined.
                     | Baselined -> []
 
                 let _, dispositionEvents =
