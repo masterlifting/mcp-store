@@ -4536,15 +4536,15 @@ module private Domain =
                   Disposition = disposition }
         }
 
-    let private decisionFromDto (allowVerifiedUser: bool) (dto: DecisionDto) : Result<Decision, RuntimeError> =
+    let private decisionFromDto (allowStoredUser: bool) (dto: DecisionDto) : Result<Decision, RuntimeError> =
         result {
             let! id = decisionId dto.Id
             let! authority = parseDecisionAuthority dto.Authority
 
-            // Receipt verification prevents forged persisted User claims from gaining authority.
+            // Only task files loaded from the runtime sidecar may carry persisted User claims; pure deserialize rejects them.
             do!
                 match authority with
-                | User when allowVerifiedUser -> Ok()
+                | User when allowStoredUser -> Ok()
                 | User ->
                     Error(
                         AuthorityDenied(
@@ -4589,7 +4589,7 @@ module private Domain =
 
             do!
                 match confirmationRef with
-                | Some _ when allowVerifiedUser && authority = User -> Ok()
+                | Some _ when allowStoredUser && authority = User -> Ok()
                 | Some _ ->
                     Error(
                         AuthorityDenied(
@@ -4779,7 +4779,7 @@ module private Domain =
                    CreatedAt = createdAt }: CoverageRecord)
         }
 
-    let private fromDtoCore (allowVerifiedUser: bool) (profiles: Map<string, EffectiveProfile>) (strictProfile: bool) (dto: TaskDto) =
+    let private fromDtoCore (allowStoredUser: bool) (profiles: Map<string, EffectiveProfile>) (strictProfile: bool) (dto: TaskDto) =
         result {
             let! id = taskId dto.Id
             let! title = nonEmpty "task title" dto.Title
@@ -4820,7 +4820,7 @@ module private Domain =
             let! evidence = dto.Evidence |> List.map evidenceFromDto |> collectResults
             let! acceptanceCriteria = dto.AcceptanceCriteria |> List.map acceptanceFromDto |> collectResults
             let! guards = dto.Guards |> List.map guardFromDto |> collectResults
-            let! decisions = dto.Decisions |> List.map (decisionFromDto allowVerifiedUser) |> collectResults
+            let! decisions = dto.Decisions |> List.map (decisionFromDto allowStoredUser) |> collectResults
             let! questions = dto.Questions |> List.map questionFromDto |> collectResults
             let! workItems = dto.WorkItems |> List.map workItemFromDto |> collectResults
             let! terminalHandoff =
@@ -4950,8 +4950,8 @@ module private Domain =
 
     let fromDto profiles strictProfile dto = fromDtoCore false profiles strictProfile dto
 
-    // Receipt verification prevents forged persisted User claims from gaining authority.
-    let internal fromVerifiedDto profiles strictProfile dto = fromDtoCore true profiles strictProfile dto
+    // Only task files loaded from the runtime sidecar may carry persisted User claims; pure deserialize rejects them.
+    let internal fromStoredDto profiles strictProfile dto = fromDtoCore true profiles strictProfile dto
 
     let rec private workItemFromSpec (acceptanceIds: string list) (spec: WorkItemSpec) =
         result {
@@ -8157,7 +8157,7 @@ let private readTaskLenient root requestedId path : Async<Result<TaskModel, Runt
 
                 match parseTaskDto requestedId text with
                 | Error error -> return Error error
-                | Ok dto -> return Domain.fromVerifiedDto Map.empty false dto
+                | Ok dto -> return Domain.fromStoredDto Map.empty false dto
         with
         | :? OperationCanceledException as error -> return raise error
         | :? IOException as error -> return Error(PersistenceFailure $"could not read runtime sidecar: {error.Message}")
@@ -8180,7 +8180,7 @@ let private readTaskWith root requestedId profiles path : Async<Result<TaskModel
 
                 match parseTaskDto requestedId text with
                 | Error error -> return Error error
-                | Ok dto -> return Domain.fromVerifiedDto profiles false dto
+                | Ok dto -> return Domain.fromStoredDto profiles false dto
         with
         | :? OperationCanceledException as error -> return raise error
         | :? IOException as error -> return Error(PersistenceFailure $"could not read runtime sidecar: {error.Message}")
@@ -8203,7 +8203,7 @@ let private readTaskWithSnapshot root requestedId profiles path : Async<Result<T
                 match parseTaskDto requestedId text with
                 | Error error -> return Error error
                 | Ok dto ->
-                    match Domain.fromVerifiedDto profiles false dto with
+                    match Domain.fromStoredDto profiles false dto with
                     | Error error -> return Error error
                     | Ok task -> return Ok(task, bytes)
         with
@@ -8623,7 +8623,7 @@ let internal applyTrustedTask
                             let taskResult =
                                 Encoding.UTF8.GetString rawBytes
                                 |> parseTaskDto id
-                                |> Result.bind (Domain.fromVerifiedDto profiles false)
+                                |> Result.bind (Domain.fromStoredDto profiles false)
 
                             match taskResult with
                             | Error error -> return Error error
@@ -8677,7 +8677,7 @@ let internal applyTrustedTask
                                         let taskResult =
                                             Encoding.UTF8.GetString currentBytes
                                             |> parseTaskDto id
-                                            |> Result.bind (Domain.fromVerifiedDto currentProfiles false)
+                                            |> Result.bind (Domain.fromStoredDto currentProfiles false)
 
                                         match taskResult with
                                         | Error error -> return Error error
@@ -9102,7 +9102,7 @@ let cleanTask root requestedTaskId operation : Async<Result<CleanResult, Runtime
                     let taskResult =
                         try
                             let json = File.ReadAllText sidecar
-                            parseTaskDto requestedTaskId json |> Result.bind (Domain.fromVerifiedDto Map.empty false)
+                            parseTaskDto requestedTaskId json |> Result.bind (Domain.fromStoredDto Map.empty false)
                         with
                         | :? FileNotFoundException as error -> Error(NotFound error.Message)
                         | :? DirectoryNotFoundException as error -> Error(NotFound error.Message)
