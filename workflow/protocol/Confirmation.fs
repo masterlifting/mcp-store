@@ -220,7 +220,7 @@ let private planMessage (root: string) (task: TaskModel) (notApplicable: string 
 // operation names a command that never requires trusted confirmation; it is only a diagnostic label.
 let message (root: string) (operation: string) (task: TaskModel) (command: TaskCommand) : string =
     match command with
-    | ApprovePlan (notApplicable, waived) -> planMessage root task notApplicable waived
+    | ApprovePlan exceptions -> planMessage root task exceptions.NotApplicable exceptions.Waived
     | ApplyContractPatch (patch, _) -> patchMessage root task patch
     | ReopenTask request ->
         render

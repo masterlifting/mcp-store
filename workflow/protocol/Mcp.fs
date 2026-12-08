@@ -483,7 +483,7 @@ let private parseCommand element =
             let! notApplicable = strings "notApplicable" notApplicableJson
             let! waiveJson = optionalArray "waive" command
             let! waive = strings "waive" waiveJson
-            return ApprovePlan(notApplicable, waive)
+            return ApprovePlan { NotApplicable = notApplicable; Waived = waive }
         | "mark-not-applicable" ->
             let! command = commandObject "mark-not-applicable" element [ "guardId"; "decisionRef" ] [ "guardId" ]
             let! id = requiredString "task_apply command" "guardId" command
