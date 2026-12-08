@@ -577,10 +577,13 @@ type CoverageSubmission =
       ProducerId: string option
       Receipts: CoverageReceipt list }
 
-// Guard exceptions proposed with the plan approval, by guard ID.
+// One guard exception proposed with the plan approval and the reason shown to the User.
+type PlanException = { GuardId: string; Reason: string }
+
+// Guard exceptions proposed with the plan approval.
 type PlanExceptions =
-    { NotApplicable: string list
-      Waived: string list }
+    { NotApplicable: PlanException list
+      Waived: PlanException list }
 
 type TaskCommand =
     | ApprovePlan of PlanExceptions
@@ -670,7 +673,8 @@ type internal TrustedDecisionRequest =
       Operation: string
       Kind: DecisionKind
       Target: DecisionTarget
-      // The prepared task lets the host render a human-readable confirmation; binding ignores it.
+      // The effective task (a drifted Draft already carries the profile guards the
+      // apply will sync) lets the host render the confirmation; binding ignores it.
       Task: TaskModel }
 
 // Matching task state and command prevents stale confirmation reuse.
@@ -5686,6 +5690,11 @@ module private Domain =
                 if task.Guards |> List.exists (fun guard -> guard.Id = valid) |> not then
                     return! Error (InvalidInput $"guard '{valid}' was not found")
 
+                // Decisions are historical records and must keep a valid target,
+                // so a guard that any Decision references stays in the contract.
+                if task.Decisions |> List.exists (fun decision -> decision.Targets |> List.contains (GuardDispositionTarget valid)) then
+                    return! Error (InvalidInput $"guard '{valid}' is referenced by a Decision and cannot be removed; use a disposition instead")
+
                 return ContractPatch.RemoveGuard valid
             }
         | ContractPatch.UpdateAcceptanceCriterion (id, text) ->
@@ -5955,10 +5964,11 @@ module private Domain =
     let trackingRequired =
         codedTransition CoverageCodes.trackingRequired "run track-changes to capture a baseline first"
 
+    // A baselined contract means work may already have started (research start,
+    // plan approval or a pre-5.0.0 baseline), so an implicit tracking base is
+    // refused once the contract is baselined.
     let private workStarted (task: TaskModel) =
-        (flattenItems task.WorkItems |> List.exists (fun item -> item.State <> PendingWork))
-        || task.TerminalHandoff.IsSome
-        || not task.CompletionHistory.IsEmpty
+        task.ContractState = Baselined || (flattenItems task.WorkItems |> List.exists (fun item -> item.State <> PendingWork))
 
     // Validates a track-changes request and returns the includes it contributes.
     let planTracking (task: TaskModel) (request: TrackChangesRequest) : Result<string list, RuntimeError> =
@@ -6354,16 +6364,20 @@ module private Domain =
                 return! Error(InvalidTransition "the plan is already approved")
 
             let requested =
-                (proposed.NotApplicable |> List.map (fun id -> id, true))
-                @ (proposed.Waived |> List.map (fun id -> id, false))
+                (proposed.NotApplicable |> List.map (fun item -> item, true))
+                @ (proposed.Waived |> List.map (fun item -> item, false))
 
-            if (requested |> List.map fst |> List.distinct).Length <> requested.Length then
+            if (requested |> List.map (fun (item, _) -> item.GuardId) |> List.distinct).Length <> requested.Length then
                 return! Error(InvalidInput "a guard can be named only once in a plan approval")
 
             let! exceptions =
                 requested
-                |> List.map (fun (id, isNotApplicable) ->
+                |> List.map (fun (item, isNotApplicable) ->
+                    let id = item.GuardId
+
                     match task.Guards |> List.tryFind (fun guard -> guard.Id = id) with
+                    | _ when String.IsNullOrWhiteSpace item.Reason ->
+                        Error(InvalidInput $"Guard '{id}' needs a reason for its plan approval exception")
                     | None -> Error(NotFound $"Guard '{id}' was not found")
                     | Some guard when guard.Disposition <> GuardDisposition.Applicable ->
                         Error(InvalidTransition $"Guard '{id}' is already disposed")
@@ -6371,7 +6385,7 @@ module private Domain =
                         Error(InvalidTransition $"Guard '{id}' is always applicable and cannot be marked NotApplicable")
                     | Some { Waiver = NotWaivable } when not isNotApplicable ->
                         Error(InvalidTransition $"Guard '{id}' is not waivable")
-                    | Some _ -> Ok(id, isNotApplicable))
+                    | Some _ -> Ok(id, item.Reason.Trim(), isNotApplicable))
                 |> collectResults
 
             let! outcome =
@@ -6395,13 +6409,13 @@ module private Domain =
                 let _, dispositionEvents =
                     exceptions
                     |> List.fold
-                        (fun (current: TaskModel, events) (id, isNotApplicable) ->
+                        (fun (current: TaskModel, events) (id, reason, isNotApplicable) ->
                             let decision =
                                 { approval with
                                     Id = nextDecisionId current
                                     Kind = (if isNotApplicable then ApplicabilityDecision else WaiverDecision)
                                     Targets = [ GuardDispositionTarget id ]
-                                    Rationale = $"plan approval {approval.Id} exception for guard {id}" }
+                                    Rationale = reason }
 
                             let disposition =
                                 if isNotApplicable then
@@ -7108,6 +7122,33 @@ module private Domain =
                               syncProfileGuards task.Guards task.ProfileGuardKeys profile task.Kind true
                           ) ]
 
+    // A drifted Draft contract absorbs the current profile guards before any
+    // command is validated; returns the synced guards and the prospective task.
+    let private draftProfileSync (profile: EffectiveProfile) (task: TaskModel) =
+        let syncedGuards =
+            syncProfileGuards task.Guards task.ProfileGuardKeys profile task.Kind false
+
+        let prospective =
+            { task with
+                Guards =
+                    (task.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized))
+                    @ (syncedGuards |> List.map _.Guard)
+                ProfileGuardKeys =
+                    syncedGuards
+                    |> List.choose (fun item -> item.Key |> Option.map (fun key -> item.Guard.Id, key))
+                    |> Map.ofList }
+
+        syncedGuards, prospective
+
+    // The task a command is decided against: a drifted Draft is shown with the
+    // profile guards the same apply will sync, so a confirmation renders exactly
+    // the guards it commits.
+    let internal effectiveTask (profiles: Map<string, EffectiveProfile>) (task: TaskModel) =
+        match Map.tryFind task.Profile profiles with
+        | Some profile when profile.Fingerprint <> task.ProfileFingerprint && task.ContractState = Draft ->
+            snd (draftProfileSync profile task)
+        | _ -> task
+
     // profile availability/drift gates every mutation. Draft absorbs
     // the current profile by replacement, baselined drift blocks until explicit
     // reconciliation, and reopening syncs atomically with the current profile.
@@ -7150,18 +7191,7 @@ module private Domain =
                     // Profile, and its mandatory guards must be materialized before
                     // the command is validated so the command cannot bypass the
                     // newly materialized obligations.
-                    let syncedGuards =
-                        syncProfileGuards task.Guards task.ProfileGuardKeys profile task.Kind false
-
-                    let prospective =
-                        { task with
-                            Guards =
-                                (task.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized))
-                                @ (syncedGuards |> List.map _.Guard)
-                            ProfileGuardKeys =
-                                syncedGuards
-                                |> List.choose (fun item -> item.Key |> Option.map (fun key -> item.Guard.Id, key))
-                                |> Map.ofList }
+                    let syncedGuards, prospective = draftProfileSync profile task
 
                     match decideCommand now trustedContext observed prospective command with
                     | Error errors -> Error errors
@@ -7512,7 +7542,7 @@ let internal prepareTrustedDecision
                       Operation = metadata.Operation
                       Kind = kind
                       Target = target
-                      Task = task }
+                      Task = Domain.effectiveTask profiles task }
             | _ -> Error errors
         | _ -> Error errors
 

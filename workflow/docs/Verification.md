@@ -232,17 +232,22 @@ two WorkItems (one depending on the other) and three task-design guards (one
 
 - `task_ready` and `start` report `planApprovalRequired`; bytes and revision are
   unchanged. A research task still starts and baselines without approval.
-- `{"type":"approve-plan","notApplicable":["G3"]}` for the `always` guard, an
-  unknown or repeated guard ID, or a waiver of a `notWaivable` guard fails with
-  no prompt and no write.
-- `{"type":"approve-plan","notApplicable":["G1"],"waive":["G2"]}` shows the
-  `Approve execution plan?` form with the contract, WorkItem tree with
-  dependencies, guards and both proposed exceptions. Decline: bytes unchanged.
-  Change the task during an open form, then accept: stale rejection, no write.
+- `{"type":"approve-plan","notApplicable":[{"guardId":"G3","reason":"..."}]}` for
+  the `always` guard, an unknown or repeated guard ID, a blank reason, or a waiver
+  of a `notWaivable` guard fails with no prompt and no write.
+- `{"type":"approve-plan","notApplicable":[{"guardId":"G1","reason":"..."}],"waive":[{"guardId":"G2","reason":"..."}]}`
+  shows the `Approve execution plan?` form with the contract, WorkItem tree with
+  dependencies, guards and both proposed exceptions with their reasons. Decline:
+  bytes unchanged. Change the task during an open form, then accept: stale
+  rejection, no write.
 - Accept on unchanged state: one revision increment, Baselined contract, a User
   `userDecision` on `planApproval:<taskId>`, a User `applicabilityDecision` for
-  G1 and `waiverDecision` for G2 with the same `confirmationRef`, and both
-  dispositions set. `start` then succeeds; a repeated `approve-plan` is refused.
+  G1 and `waiverDecision` for G2 with the same `confirmationRef` and the given
+  reasons as rationale, and both dispositions set. `start` then succeeds; a
+  repeated `approve-plan` is refused, and `track-changes` without `baseRef` is
+  refused (`TRACKING_BASE_REQUIRED`).
+- On a Draft whose profile changed after creation, the form lists the guards the
+  apply will sync from the current profile.
 - On another task, approve with an exception for an `explicitDecision:coordinator`
   guard: the disposition counts as satisfied and the task stays readable.
 - After approval, `addWorkItem`, evidence, a failed and retried verification and
@@ -254,7 +259,8 @@ two WorkItems (one depending on the other) and three task-design guards (one
   no approval: `start` reports `planApprovalRequired`; `approve-plan` asks once
   and keeps the recorded fingerprint; `removeGuard` of that guard asks its own
   `Remove guard?` confirmation and then removes it; any other baselined guard
-  removal is still refused.
+  removal is still refused, and so is the removal of a guard that a Decision
+  references.
 
 ## Review coverage (disposable only)
 

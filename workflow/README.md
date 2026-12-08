@@ -139,18 +139,22 @@ Coordinator-authorized, preserves records, and does not change
 An execution task starts no WorkItem until its plan is approved; `start` and
 `task_ready` report `planApprovalRequired`. Research tasks are unchanged and
 baseline on their first start. Planning (patches, guards, `track-changes`,
-evidence, questions) stays available before approval.
+evidence, questions) stays available before approval. A baselined contract
+counts as started work, so `track-changes` set up after approval needs `baseRef`.
 
 `task_apply` command `approve-plan` takes optional `notApplicable` and `waive`
-guard-ID lists. Each named guard must exist, be applicable, appear once, and
-allow that disposition by its own policy (`explicitDecision:*` or
-`waivableBy:*`); invalid input fails before any prompt.
+lists of `{guardId, reason}` entries. Each named guard must exist, be
+applicable, appear once, have a nonblank reason, and allow that disposition by
+its own policy (`explicitDecision:*` or `waivableBy:*`); invalid input fails
+before any prompt.
 It then asks one native User confirmation showing the current contract,
 WorkItems with dependencies and owners, applicable guards, and the proposed
-exceptions. On approval one atomic write records a User `userDecision` targeting
-`planApproval:<taskId>`, baselines a Draft contract, and per exception adds a
-User `applicabilityDecision` or `waiverDecision` with the same confirmation
-reference and sets the disposition; a User Decision meets any disposition
+exceptions with their reasons. A Draft whose profile changed is shown with the
+profile guards the same apply syncs. On approval one atomic write records a User
+`userDecision` targeting `planApproval:<taskId>`, baselines a Draft contract,
+and per exception adds a User `applicabilityDecision` or `waiverDecision` with
+the same confirmation reference and the reason as rationale, and sets the
+disposition; a User Decision meets any disposition
 authority, including coordinator-level policies. A task is approved once; Coordinator
 Decisions never count. Later changes follow the existing patch, disposition and
 User-authority rules; the approval is a historical fact, not approval of every
@@ -165,7 +169,9 @@ satisfied, because independence is proven against a WorkItem owner. Authoring
 (`add-guard`, `addGuard`, profile guards) rejects it; coverage guards are
 unaffected. An existing task-design guard of this shape may be removed after
 baseline with `removeGuard`, which requires User confirmation; other baselined
-guard removals stay refused.
+guard removals stay refused. A guard that any Decision references (for example a
+`guardDisposition:` target) cannot be removed, because Decisions are kept as
+history; such a guard needs a disposition, or the task is recreated.
 
 Operator procedures are in [Verification.md](docs/Verification.md), including
 [native User confirmation](docs/Verification.md#native-user-confirmation-disposable-only).

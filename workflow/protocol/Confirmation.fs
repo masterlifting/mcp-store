@@ -199,7 +199,13 @@ let rec private workItemLines (depth: int) (entries: WorkItem list) =
         $"{indent}- {oneLine entry.Id} - {oneLine entry.Title} [{stateName entry.State}{dependencies}{owner}]"
         :: workItemLines (depth + 1) entry.Children)
 
-let private planMessage (root: string) (task: TaskModel) (notApplicable: string list) (waived: string list) =
+let private planMessage (root: string) (task: TaskModel) (notApplicableExceptions: PlanException list) (waivedExceptions: PlanException list) =
+    let entries (exceptions: PlanException list) =
+        exceptions |> List.map (fun item -> $"{oneLine item.GuardId} - reason: {oneLine item.Reason}")
+
+    let notApplicable = entries notApplicableExceptions
+    let waived = entries waivedExceptions
+
     let applicable =
         task.Guards
         |> List.filter (fun guard -> guard.Disposition = GuardDisposition.Applicable)
