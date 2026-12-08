@@ -213,6 +213,25 @@ let private planMessage (root: string) (task: TaskModel) (notApplicableException
         |> List.filter (fun guard -> guard.Disposition = GuardDisposition.Applicable)
         |> List.collect (fun guard -> guardDetails task guard.Id |> List.map (fun line -> "  " + line))
 
+    // Guards disposed before approval stay visible with their current disposition
+    // and the recorded Decision rationale; the approval does not change them.
+    let disposed =
+        task.Guards
+        |> List.collect (fun guard ->
+            let shown (state: string) (reference: string) =
+                let rationale =
+                    match task.Decisions |> List.tryFind (fun decision -> decision.Id = reference) with
+                    | Some decision -> $" - reason: {oneLine decision.Rationale}"
+                    | None -> ""
+
+                (guardDetails task guard.Id |> List.map (fun line -> "  " + line))
+                @ [ $"  Disposition: {state} by {oneLine reference}{rationale}" ]
+
+            match guard.Disposition with
+            | GuardDisposition.Applicable -> []
+            | GuardDisposition.NotApplicable reference -> shown "not applicable" reference
+            | GuardDisposition.Waived reference -> shown "waived" reference)
+
     render
         root task
         "Approve execution plan?"
@@ -221,6 +240,7 @@ let private planMessage (root: string) (task: TaskModel) (notApplicableException
          @ (workItemLines 1 task.WorkItems)
          @ [ ""; "Guards:" ]
          @ (if applicable.IsEmpty then [ "  (none)" ] else applicable)
+         @ (if disposed.IsEmpty then [] else [ ""; "Already disposed (not part of this approval):" ] @ disposed)
          @ items "Proposed not applicable" notApplicable
          @ items "Proposed waived" waived
          @ (if notApplicable.IsEmpty && waived.IsEmpty then [] else warning "the proposed guards will no longer be required for this task."))

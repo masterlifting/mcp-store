@@ -248,6 +248,8 @@ two WorkItems (one depending on the other) and three task-design guards (one
   refused (`TRACKING_BASE_REQUIRED`).
 - On a Draft whose profile changed after creation, the form lists the guards the
   apply will sync from the current profile.
+- On a Draft with a guard waived before approval, the form lists it under
+  `Already disposed` with its disposition and Decision rationale.
 - On another task, approve with an exception for an `explicitDecision:coordinator`
   guard: the disposition counts as satisfied and the task stays readable.
 - After approval, `addWorkItem`, evidence, a failed and retried verification and
@@ -260,7 +262,7 @@ two WorkItems (one depending on the other) and three task-design guards (one
   and keeps the recorded fingerprint; `removeGuard` of that guard asks its own
   `Remove guard?` confirmation and then removes it; any other baselined guard
   removal is still refused, and so is the removal of a guard that a Decision
-  references.
+  references, directly or inside a `reopenTask:` target.
 
 ## Review coverage (disposable only)
 

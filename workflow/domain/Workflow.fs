@@ -5691,8 +5691,18 @@ module private Domain =
                     return! Error (InvalidInput $"guard '{valid}' was not found")
 
                 // Decisions are historical records and must keep a valid target,
-                // so a guard that any Decision references stays in the contract.
-                if task.Decisions |> List.exists (fun decision -> decision.Targets |> List.contains (GuardDispositionTarget valid)) then
+                // so a guard that any Decision references, directly or inside a
+                // reopen target, stays in the contract.
+                let referencedByHistory =
+                    task.Decisions
+                    |> List.exists (fun decision ->
+                        decision.Targets
+                        |> List.exists (function
+                            | GuardDispositionTarget target -> target = valid
+                            | ReopenTaskTarget (_, targets) -> targets |> List.contains (ReopenTarget.GuardTarget valid)
+                            | _ -> false))
+
+                if referencedByHistory then
                     return! Error (InvalidInput $"guard '{valid}' is referenced by a Decision and cannot be removed; use a disposition instead")
 
                 return ContractPatch.RemoveGuard valid

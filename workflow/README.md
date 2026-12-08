@@ -148,8 +148,9 @@ applicable, appear once, have a nonblank reason, and allow that disposition by
 its own policy (`explicitDecision:*` or `waivableBy:*`); invalid input fails
 before any prompt.
 It then asks one native User confirmation showing the current contract,
-WorkItems with dependencies and owners, applicable guards, and the proposed
-exceptions with their reasons. A Draft whose profile changed is shown with the
+WorkItems with dependencies and owners, applicable guards, guards already
+disposed before approval (with their disposition and Decision rationale; the
+approval does not change them), and the proposed exceptions with their reasons. A Draft whose profile changed is shown with the
 profile guards the same apply syncs. On approval one atomic write records a User
 `userDecision` targeting `planApproval:<taskId>`, baselines a Draft contract,
 and per exception adds a User `applicabilityDecision` or `waiverDecision` with
@@ -169,8 +170,9 @@ satisfied, because independence is proven against a WorkItem owner. Authoring
 (`add-guard`, `addGuard`, profile guards) rejects it; coverage guards are
 unaffected. An existing task-design guard of this shape may be removed after
 baseline with `removeGuard`, which requires User confirmation; other baselined
-guard removals stay refused. A guard that any Decision references (for example a
-`guardDisposition:` target) cannot be removed, because Decisions are kept as
+guard removals stay refused. A guard that any Decision references (a
+`guardDisposition:` target, or a `guard:` entry inside a `reopenTask:` target)
+cannot be removed, because Decisions are kept as
 history; such a guard needs a disposition, or the task is recreated.
 
 Operator procedures are in [Verification.md](docs/Verification.md), including
