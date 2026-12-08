@@ -26,7 +26,9 @@ let private oneLine (text: string) = (clean text).Replace('\n', ' ')
 let private indented (text: string) =
     (clean text).Split('\n') |> Array.map (fun line -> "  " + line) |> String.concat "\n"
 
-let private value (label: string) (text: string) = [ ""; label + ":"; indented text ]
+// A blank value takes one line so empty sections do not push the confirmation off screen.
+let private value (label: string) (text: string) =
+    if String.IsNullOrWhiteSpace(clean text) then [ ""; label + ": (none)" ] else [ ""; label + ":"; indented text ]
 
 let private change (label: string) (current: string) (next: string) =
     value ("Current " + label) current @ value ("New " + label) next
