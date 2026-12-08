@@ -81,8 +81,9 @@ validation plus a tree-order `pending` list. Each item contains `workItemId`,
 `startable`, and typed blockers; confirm dependencies, guards, open questions,
 lifecycle, and ancestor state/question cases as available in disposable
 fixtures. Missing, unknown, or drifted profiles must reject the read even when
-the task contract is Draft. A valid Draft task with a valid profile remains
-startable; contract fingerprint drift is meaningful only after baselining.
+the task contract is Draft. A valid Draft research task with a valid profile
+remains startable; a Draft execution task shows `planApprovalRequired` until
+`approve-plan`. Contract fingerprint drift is meaningful only after baselining.
 There is no Draft profile state. Add enough pending items to verify offset/limit pagination
 (default 0/25, maximum limit 100), `total`, `nextOffset`, revisions, and the
 20-blocker per-item cap with total/truncation indicators. A later valid
@@ -125,9 +126,9 @@ In `task_apply` arguments, wrap the command shown as
   child under eligible pending/active ancestry. Verify generated hierarchy,
   inherited acceptance references, pending state, and empty result/evidence/
   owner. For example: `{"type":"apply-contract-patch","patch":{"type":"addWorkItem","id":"W2","title":"Additional work","dependsOn":[]}}`, then add child `W1.1` with `parentId":"W1"`.
-- On a fresh Draft fixture, use the authorized Coordinator `start` command on
-  its pending work item; the first material start establishes the contract
-  baseline. Read with `task_get` to confirm Baselined state and current
+- On a fresh Draft execution fixture, approve the plan (see
+  [Plan approval](#plan-approval-disposable-only)), which establishes the
+  contract baseline. Read with `task_get` to confirm Baselined state and current
   revisions before patching.
   Apply `addWorkItem` without `decisionRef`; it should succeed as a
   Coordinator-authorized patch. A dependency-only strengthening should also
@@ -152,7 +153,7 @@ In `task_apply` arguments, wrap the command shown as
 ## Lifecycle, history, and authority
 
 Complete a disposable task through normal commands, retaining its terminal
-handoff and history. The first material start also establishes the contract
+handoff and history. Approve the plan first; approval establishes the contract
 baseline. Record actual evidence and verify the acceptance criterion before
 completion (`add-evidence` requires `id`, `kind`, `source`, and `summary`;
 `verify` takes the criterion ID and evidence refs). The command shapes are
@@ -270,6 +271,36 @@ Do not expose a model-controlled timeout. Record each unrun case as unqualified.
 rebinding, release, install, live switch, or activation is part of this
 procedure. Any later installation/cutover requires separate exact operator
 authorization; these instructions are not that authorization.
+
+## Plan approval (disposable only)
+
+Use the isolated setup of the previous section. On a Draft execution task with
+two WorkItems (one depending on the other) and three task-design guards (one
+`explicitDecision:user`, one `waivableBy:user`, one `always`/`notWaivable`):
+
+- `task_ready` and `start` report `planApprovalRequired`; bytes and revision are
+  unchanged. A research task still starts and baselines without approval.
+- `{"type":"approve-plan","notApplicable":["G3"]}` for the `always` guard, an
+  unknown or repeated guard ID, or a waiver of a `notWaivable` guard fails with
+  no prompt and no write.
+- `{"type":"approve-plan","notApplicable":["G1"],"waive":["G2"]}` shows the
+  `Approve execution plan?` form with the contract, WorkItem tree with
+  dependencies, guards and both proposed exceptions. Decline: bytes unchanged.
+  Change the task during an open form, then accept: stale rejection, no write.
+- Accept on unchanged state: one revision increment, Baselined contract, a User
+  `userDecision` on `planApproval:<taskId>`, a User `applicabilityDecision` for
+  G1 and `waiverDecision` for G2 with the same `confirmationRef`, and both
+  dispositions set. `start` then succeeds; a repeated `approve-plan` is refused.
+- After approval, `addWorkItem`, evidence, a failed and retried verification and
+  `complete-work` need no prompt; a weakening patch still asks its own
+  confirmation.
+- `add-guard` with `"target":"task"`, `"independent":true` and the default
+  evidence requirement is rejected; a coverage guard of that shape is accepted.
+- On a copy of a task baselined by the previous producer with such a guard and
+  no approval: `start` reports `planApprovalRequired`; `approve-plan` asks once
+  and keeps the recorded fingerprint; `removeGuard` of that guard asks its own
+  `Remove guard?` confirmation and then removes it; any other baselined guard
+  removal is still refused.
 
 ## Review coverage (disposable only)
 

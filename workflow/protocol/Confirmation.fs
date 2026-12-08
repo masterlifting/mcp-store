@@ -162,15 +162,65 @@ let private patchMessage (root: string) (task: TaskModel) (patch: ContractPatch)
              @ items "Current dependencies" current
              @ items "New dependencies" dependencies
              @ (if removed.IsEmpty then [] else warning ("removes dependencies: " + (removed |> List.map oneLine |> String.concat ", ") + ".")))
+    // Only a task-target independent evidence guard, which can never be satisfied, is removable after baseline.
+    | ContractPatch.RemoveGuard id ->
+        render
+            root task
+            "Remove guard?"
+            (guardDetails task id
+             @ warning "a task target has no owner to prove independence against, so this guard can never be satisfied; it is removed from the task contract.")
     // These patches never require trusted confirmation.
     | ContractPatch.AddAcceptanceCriterion _
     | ContractPatch.AddGuard _
-    | ContractPatch.RemoveGuard _
     | ContractPatch.AddWorkItem _ -> render root task "Apply this contract change?" []
+
+let private stateName (state: WorkItemState) =
+    match state with
+    | PendingWork -> "pending"
+    | ActiveWork -> "active"
+    | WaitingWork _ -> "waiting"
+    | BlockedWork _ -> "blocked"
+    | DoneWork -> "done"
+    | SkippedWork _ -> "skipped"
+
+let rec private workItemLines (depth: int) (entries: WorkItem list) =
+    entries
+    |> List.collect (fun entry ->
+        let owner =
+            match entry.Owner with
+            | Some owner -> $"; owner {oneLine owner.Role}"
+            | None -> ""
+
+        let dependencies =
+            if entry.DependsOn.IsEmpty then "" else "; after " + (entry.DependsOn |> List.map oneLine |> String.concat ", ")
+
+        let indent = String.replicate depth "  "
+
+        $"{indent}- {oneLine entry.Id} - {oneLine entry.Title} [{stateName entry.State}{dependencies}{owner}]"
+        :: workItemLines (depth + 1) entry.Children)
+
+let private planMessage (root: string) (task: TaskModel) (notApplicable: string list) (waived: string list) =
+    let applicable =
+        task.Guards
+        |> List.filter (fun guard -> guard.Disposition = GuardDisposition.Applicable)
+        |> List.collect (fun guard -> guardDetails task guard.Id |> List.map (fun line -> "  " + line))
+
+    render
+        root task
+        "Approve execution plan?"
+        (contractContent task
+         @ [ ""; "Work items:" ]
+         @ (workItemLines 1 task.WorkItems)
+         @ [ ""; "Guards:" ]
+         @ (if applicable.IsEmpty then [ "  (none)" ] else applicable)
+         @ items "Proposed not applicable" notApplicable
+         @ items "Proposed waived" waived
+         @ (if notApplicable.IsEmpty && waived.IsEmpty then [] else warning "the proposed guards will no longer be required for this task."))
 
 // operation names a command that never requires trusted confirmation; it is only a diagnostic label.
 let message (root: string) (operation: string) (task: TaskModel) (command: TaskCommand) : string =
     match command with
+    | ApprovePlan (notApplicable, waived) -> planMessage root task notApplicable waived
     | ApplyContractPatch (patch, _) -> patchMessage root task patch
     | ReopenTask request ->
         render

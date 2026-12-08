@@ -96,8 +96,8 @@ type Acceptance =
       State: AcceptanceState }
 
 // task semantic contract has two phases. Draft absorbs ordinary
-// Coordinator design; the first material StartWorkItem establishes the baseline
-// and records the contract fingerprint that later writes must match.
+// Coordinator design; execution plan approval (or a research task's first
+// StartWorkItem) establishes the baseline and records the contract fingerprint that later writes must match.
 type ContractState =
     | Draft
     | Baselined
@@ -391,6 +391,7 @@ type DecisionKind =
     | WaiverDecision
 
 type DecisionTarget =
+    | PlanApprovalTarget of string
     | WaiveAcceptanceTarget of string
     | GuardDispositionTarget of string
     | SkipWorkItemTarget of string
@@ -493,6 +494,7 @@ type WorkItemState =
 
 // Readiness is derived, never persisted.
 type ReadinessReason =
+    | PlanApprovalRequired
     | WorkItemNotPending
     | UnmetDependency of string
     | UnmetGuard of string
@@ -576,6 +578,7 @@ type CoverageSubmission =
       Receipts: CoverageReceipt list }
 
 type TaskCommand =
+    | ApprovePlan of string list * string list
     | StartWorkItem of string
     | CompleteWorkItem of string * WorkItemCompletion
     | WaitWorkItem of string * ResumeCondition
@@ -1110,6 +1113,7 @@ let private reopenTargetToString target =
 
 let decisionTargetToString target =
     match target with
+    | PlanApprovalTarget id -> $"planApproval:{id}"
     | WaiveAcceptanceTarget id -> $"waiveAcceptance:{id}"
     | GuardDispositionTarget id -> $"guardDisposition:{id}"
     | SkipWorkItemTarget id -> $"skipWorkItem:{id}"
@@ -1191,7 +1195,9 @@ let parseDecisionTarget (value: string) : Result<DecisionTarget, RuntimeError> =
     let suffix (prefix: string) =
         value.Substring(prefix.Length).Trim()
 
-    if value.StartsWith("waiveAcceptance:", StringComparison.Ordinal) then
+    if value.StartsWith("planApproval:", StringComparison.Ordinal) then
+        Ok(PlanApprovalTarget(suffix "planApproval:"))
+    elif value.StartsWith("waiveAcceptance:", StringComparison.Ordinal) then
         Ok(WaiveAcceptanceTarget(suffix "waiveAcceptance:"))
     elif value.StartsWith("guardDisposition:", StringComparison.Ordinal) then
         Ok(GuardDispositionTarget(suffix "guardDisposition:"))
@@ -1802,6 +1808,10 @@ let private validateCapabilityList name values =
         return valid
     }
 
+// Independence is proven against a WorkItem owner; a task target has none, so the guard could never pass.
+let private independentTaskGuardMessage =
+    "cannot require an independent producer for the task target; target the WorkItem whose owner it must differ from"
+
 let private validateProfileGuardSpec (spec: ProfileGuardSpec) =
     result {
         let! key = nonEmpty "profile guard key" spec.Key
@@ -1815,6 +1825,9 @@ let private validateProfileGuardSpec (spec: ProfileGuardSpec) =
 
         if value.MinimumCount < 1 then
             return! Error (InvalidInput "profile guard minimumCount must be at least 1")
+
+        if value.RequireIndependentProducer then
+            return! Error (InvalidInput $"profile guard '{key}' {independentTaskGuardMessage}")
 
         let! producerRole = optionalNonEmpty "profile guard producerRole" value.ProducerRole
 
@@ -4073,6 +4086,13 @@ module private Domain =
     // Decision is provenance-only here, so this validates structure, not authority.
     let private validateDecisionTarget (task: TaskModel) target =
         match target with
+        | PlanApprovalTarget id ->
+            result {
+                let! valid = taskId id
+                if valid <> task.Id then
+                    return! Error (InvalidInput $"decision targets plan approval of task '{valid}' instead of '{task.Id}'")
+                return PlanApprovalTarget valid
+            }
         | WaiveAcceptanceTarget id ->
             result {
                 let! valid = acceptanceId id
@@ -5236,6 +5256,13 @@ module private Domain =
                 | TaskTarget -> false
                 | WorkItemTarget id -> id = workItem.Id))
 
+    let private planApproved (task: TaskModel) =
+        task.Decisions
+        |> List.exists (fun decision ->
+            decision.Authority = User
+            && decision.Kind = UserDecision
+            && decision.Targets |> List.contains (PlanApprovalTarget task.Id))
+
     let readiness (task: TaskModel) (workItem: WorkItem) =
         match workItem.State with
         | PendingWork ->
@@ -5266,8 +5293,11 @@ module private Domain =
             let unmandated =
                 missingReviewMandate task |> Option.map (fun (guard, _) -> MandateRequired guard.Id) |> Option.toList
 
+            let planApproval =
+                if task.Kind = Execution && not (planApproved task) then [ PlanApprovalRequired ] else []
+
             let reasons =
-                (unmet |> List.map UnmetDependency) @ unmetGuards @ unmandated @ untracked @ openQuestions
+                planApproval @ (unmet |> List.map UnmetDependency) @ unmetGuards @ unmandated @ untracked @ openQuestions
 
             if reasons.IsEmpty then Ready else NotReady reasons
         | _ -> NotReady [ WorkItemNotPending ]
@@ -5276,6 +5306,7 @@ module private Domain =
         reasons
         |> List.map (fun reason ->
             match reason with
+            | PlanApprovalRequired -> "planApprovalRequired: the execution plan needs approve-plan before work starts"
             | WorkItemNotPending -> "work item is not pending"
             | UnmetDependency id -> $"dependency '{id}' is not satisfied"
             | UnmetGuard id -> $"guard '{id}' is not satisfied"
@@ -5360,6 +5391,9 @@ module private Domain =
                     result {
                         if value.MinimumCount < 1 then
                             return! Error (InvalidInput "guard minimumCount must be at least 1")
+
+                        if value.RequireIndependentProducer && target = TaskTarget then
+                            return! Error (InvalidInput $"guard '{id}' {independentTaskGuardMessage}")
 
                         let! producerRole = optionalNonEmpty "guard producerRole" value.ProducerRole
                         return EvidenceRequired { value with ProducerRole = producerRole }
@@ -5776,6 +5810,13 @@ module private Domain =
         match patch with
         | ContractPatch.AddAcceptanceCriterion _
         | ContractPatch.AddGuard _ -> Ok MinimumAuthority.CoordinatorAuthority
+        | ContractPatch.RemoveGuard id when
+            task.Guards |> List.exists (fun guard ->
+                guard.Id = id && guard.Origin = TaskDesign && guard.Target = TaskTarget
+                && (match guard.Requirement with
+                    | EvidenceRequired requirement -> requirement.RequireIndependentProducer
+                    | CoverageRequired _ -> false)) ->
+            Ok MinimumAuthority.UserAuthority
         | ContractPatch.RemoveGuard _ ->
             Error(
                 InvalidInput
@@ -5919,7 +5960,9 @@ module private Domain =
         codedTransition CoverageCodes.trackingRequired "run track-changes to capture a baseline first"
 
     let private workStarted (task: TaskModel) =
-        task.ContractState = Baselined || (flattenItems task.WorkItems |> List.exists (fun item -> item.State <> PendingWork))
+        (flattenItems task.WorkItems |> List.exists (fun item -> item.State <> PendingWork))
+        || task.TerminalHandoff.IsSome
+        || not task.CompletionHistory.IsEmpty
 
     // Validates a track-changes request and returns the includes it contributes.
     let planTracking (task: TaskModel) (request: TrackChangesRequest) : Result<string list, RuntimeError> =
@@ -6296,13 +6339,96 @@ module private Domain =
         }
         |> Result.mapError List.singleton
 
+    // One trusted User confirmation approves the current plan and its named guard exceptions.
+    // Each exception gets its own User Decision of the disposition's kind, so existing disposition rules apply unchanged.
+    let private decidePlanApproval
+        (now: DateTimeOffset)
+        (trustedContext: TrustedDecisionContext option)
+        (task: TaskModel)
+        (notApplicable: string list)
+        (waived: string list)
+        =
+        result {
+            if task.Lifecycle <> "open" then
+                return! Error(InvalidTransition "only an open task can approve its plan")
+
+            if task.Kind <> Execution then
+                return! Error(InvalidTransition "only an execution task has a plan to approve")
+
+            if planApproved task then
+                return! Error(InvalidTransition "the plan is already approved")
+
+            let requested = (notApplicable |> List.map (fun id -> id, true)) @ (waived |> List.map (fun id -> id, false))
+
+            if (requested |> List.map fst |> List.distinct).Length <> requested.Length then
+                return! Error(InvalidInput "a guard can be named only once in a plan approval")
+
+            let! exceptions =
+                requested
+                |> List.map (fun (id, isNotApplicable) ->
+                    match task.Guards |> List.tryFind (fun guard -> guard.Id = id) with
+                    | None -> Error(NotFound $"Guard '{id}' was not found")
+                    | Some guard when guard.Disposition <> GuardDisposition.Applicable ->
+                        Error(InvalidTransition $"Guard '{id}' is already disposed")
+                    | Some { Applicability = Always } when isNotApplicable ->
+                        Error(InvalidTransition $"Guard '{id}' is always applicable and cannot be marked NotApplicable")
+                    | Some { Waiver = NotWaivable } when not isNotApplicable ->
+                        Error(InvalidTransition $"Guard '{id}' is not waivable")
+                    | Some _ -> Ok(id, isNotApplicable))
+                |> collectResults
+
+            let! outcome =
+                authorize
+                    now
+                    task
+                    "task_apply.approve-plan"
+                    UserDecision
+                    (PlanApprovalTarget task.Id)
+                    MinimumAuthority.UserAuthority
+                    None
+                    trustedContext
+
+            match outcome with
+            | NewDecision approval when approval.Authority = User ->
+                let baseline =
+                    match task.ContractState with
+                    | Draft -> [ ContractBaselined(contractFingerprintOf (contractContentOf task)) ]
+                    | Baselined -> []
+
+                let _, dispositionEvents =
+                    exceptions
+                    |> List.fold
+                        (fun (current: TaskModel, events) (id, isNotApplicable) ->
+                            let decision =
+                                { approval with
+                                    Id = nextDecisionId current
+                                    Kind = (if isNotApplicable then ApplicabilityDecision else WaiverDecision)
+                                    Targets = [ GuardDispositionTarget id ]
+                                    Rationale = $"plan approval {approval.Id} exception for guard {id}" }
+
+                            let disposition =
+                                if isNotApplicable then
+                                    GuardDisposition.NotApplicable decision.Id
+                                else
+                                    GuardDisposition.Waived decision.Id
+
+                            { current with Decisions = current.Decisions @ [ decision ] },
+                            events @ [ DecisionAdded decision; GuardDispositionSet(id, disposition) ])
+                        ({ task with Decisions = task.Decisions @ [ approval ] }, [])
+
+                return baseline @ [ DecisionAdded approval ] @ dispositionEvents
+            | _ -> return! Error(InvalidTransition "plan approval requires a trusted User confirmation")
+        }
+        |> Result.mapError List.singleton
+
     let private decideUngated (now: DateTimeOffset) (trustedContext: TrustedDecisionContext option) (observed: Observed) (task: TaskModel) command =
         match command with
+        | ApprovePlan (notApplicable, waived) -> decidePlanApproval now trustedContext task notApplicable waived
         | StartWorkItem id ->
             match startEligibility task id with
             | Error error -> Error [ error ]
             | Ok() ->
-                // The first material start records its baseline immediately before activation.
+                // A research task records its baseline at the first start; an approved execution plan is already baselined.
                 match task.ContractState with
                 | Draft ->
                     Ok
@@ -7232,10 +7358,11 @@ module private Domain =
                     // Command-only form; decide always normalizes it into GuardAdded.
                     current
                 | GuardAdded guard -> { current with Guards = current.Guards @ [ guard ] }
+                | ApprovePlan _
                 | MarkGuardNotApplicable _
                 | WaiveGuard _ ->
                     // Command-only forms; decide always normalizes them into
-                    // GuardDispositionSet (plus any DecisionAdded).
+                    // DecisionAdded, GuardDispositionSet and, for a draft plan, ContractBaselined.
                     current
                 | GuardDispositionSet (id, disposition) ->
                     { current with
@@ -8769,6 +8896,7 @@ let private readyProjection (task: TaskModel) (offset: int) (limit: int) =
                 match Domain.readiness task item with
                 | NotReady reasons ->
                     reasons |> List.iter (function
+                        | PlanApprovalRequired -> add "planApprovalRequired" None None None
                         | UnmetDependency id -> add "dependency" (Some id) None None
                         | UnmetGuard id -> add "guard" (Some id) None None
                         | TrackingRequired id -> add "trackingRequired" (Some id) None None

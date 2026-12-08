@@ -123,6 +123,7 @@ fields by type:
 
 - `dependency`, `guard`, `question`, `trackingRequired`, `mandateRequired`:
   `type`, `id`.
+- `planApprovalRequired`: `type` only.
 - `lifecycle`: `type`, `state`.
 - `ancestorState`: `type`, `id` (ancestor WorkItem ID), `state`.
 - `ancestorQuestion`: `type`, `id` (question ID), `ancestorId`.
@@ -150,6 +151,37 @@ obligations need trusted User authority and fail closed without it. Reopen
 accepts only the singleton target `task` for completed tasks, is
 Coordinator-authorized, preserves records, and does not change
 `contractRevision`; aborted and nonterminal tasks cannot be reopened.
+
+### Plan approval
+
+An execution task starts no WorkItem until its plan is approved; `start` and
+`task_ready` report `planApprovalRequired`. Research tasks are unchanged and
+baseline on their first start. Planning (patches, guards, `track-changes`,
+evidence, questions) stays available before approval.
+
+`task_apply` command `approve-plan` takes optional `notApplicable` and `waive`
+guard-ID lists. Each named guard must exist, be applicable, appear once, and
+allow that disposition by its own policy; invalid input fails before any prompt.
+It then asks one native User confirmation showing the current contract,
+WorkItems with dependencies and owners, applicable guards, and the proposed
+exceptions. On approval one atomic write records a User `userDecision` targeting
+`planApproval:<taskId>`, baselines a Draft contract, and per exception adds a
+User `applicabilityDecision` or `waiverDecision` with the same confirmation
+reference and sets the disposition. A task is approved once; Coordinator
+Decisions never count. Later changes follow the existing patch, disposition and
+User-authority rules; the approval is a historical fact, not approval of every
+later plan version.
+
+An open execution task baselined by an earlier producer has no approval: active
+and finished work stays, but further starts need `approve-plan`, which does not
+re-baseline. Historical records are not rewritten.
+
+A task-target `evidenceRequired` guard with `independent: true` can never be
+satisfied, because independence is proven against a WorkItem owner. Authoring
+(`add-guard`, `addGuard`, profile guards) rejects it; coverage guards are
+unaffected. An existing task-design guard of this shape may be removed after
+baseline with `removeGuard`, which requires User confirmation; other baselined
+guard removals stay refused.
 
 Operator procedures are in [Verification.md](docs/Verification.md), including
 [integrity and native User confirmation](docs/Verification.md#integrity-and-native-user-confirmation-disposable-only).
