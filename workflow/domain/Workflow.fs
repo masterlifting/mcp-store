@@ -96,8 +96,8 @@ type Acceptance =
       State: AcceptanceState }
 
 // task semantic contract has two phases. Draft absorbs ordinary
-// Coordinator design; the first material StartWorkItem establishes the baseline
-// and records the contract fingerprint that later writes must match.
+// Coordinator design; execution plan approval (or a research task's first
+// StartWorkItem) establishes the baseline and records the contract fingerprint that later writes must match.
 type ContractState =
     | Draft
     | Baselined
@@ -391,6 +391,7 @@ type DecisionKind =
     | WaiverDecision
 
 type DecisionTarget =
+    | PlanApprovalTarget of string
     | WaiveAcceptanceTarget of string
     | GuardDispositionTarget of string
     | SkipWorkItemTarget of string
@@ -493,6 +494,7 @@ type WorkItemState =
 
 // Readiness is derived, never persisted.
 type ReadinessReason =
+    | PlanApprovalRequired
     | WorkItemNotPending
     | UnmetDependency of string
     | UnmetGuard of string
@@ -575,7 +577,16 @@ type CoverageSubmission =
       ProducerId: string option
       Receipts: CoverageReceipt list }
 
+// One guard exception proposed with the plan approval and the reason shown to the User.
+type PlanException = { GuardId: string; Reason: string }
+
+// Guard exceptions proposed with the plan approval.
+type PlanExceptions =
+    { NotApplicable: PlanException list
+      Waived: PlanException list }
+
 type TaskCommand =
+    | ApprovePlan of PlanExceptions
     | StartWorkItem of string
     | CompleteWorkItem of string * WorkItemCompletion
     | WaitWorkItem of string * ResumeCondition
@@ -662,7 +673,8 @@ type internal TrustedDecisionRequest =
       Operation: string
       Kind: DecisionKind
       Target: DecisionTarget
-      // The prepared task lets the host render a human-readable confirmation; binding ignores it.
+      // The effective task (a drifted Draft already carries the profile guards the
+      // apply will sync) lets the host render the confirmation; binding ignores it.
       Task: TaskModel }
 
 // Matching task state and command prevents stale confirmation reuse.
@@ -837,8 +849,7 @@ type TaskDto =
       TerminalHandoff: TerminalHandoffDto option
       CompletionHistory: TerminalHandoffDto list
       Tracking: TrackingDto option
-      Coverage: CoverageRecordDto list
-      IntegrityReceipt: string }
+      Coverage: CoverageRecordDto list }
 
 type CreateRequest =
     { Id: string
@@ -1110,6 +1121,7 @@ let private reopenTargetToString target =
 
 let decisionTargetToString target =
     match target with
+    | PlanApprovalTarget id -> $"planApproval:{id}"
     | WaiveAcceptanceTarget id -> $"waiveAcceptance:{id}"
     | GuardDispositionTarget id -> $"guardDisposition:{id}"
     | SkipWorkItemTarget id -> $"skipWorkItem:{id}"
@@ -1191,7 +1203,9 @@ let parseDecisionTarget (value: string) : Result<DecisionTarget, RuntimeError> =
     let suffix (prefix: string) =
         value.Substring(prefix.Length).Trim()
 
-    if value.StartsWith("waiveAcceptance:", StringComparison.Ordinal) then
+    if value.StartsWith("planApproval:", StringComparison.Ordinal) then
+        Ok(PlanApprovalTarget(suffix "planApproval:"))
+    elif value.StartsWith("waiveAcceptance:", StringComparison.Ordinal) then
         Ok(WaiveAcceptanceTarget(suffix "waiveAcceptance:"))
     elif value.StartsWith("guardDisposition:", StringComparison.Ordinal) then
         Ok(GuardDispositionTarget(suffix "guardDisposition:"))
@@ -1802,6 +1816,10 @@ let private validateCapabilityList name values =
         return valid
     }
 
+// Independence is proven against a WorkItem owner; a task target has none, so the guard could never pass.
+let private independentTaskGuardMessage =
+    "cannot require an independent producer for the task target; target the WorkItem whose owner it must differ from"
+
 let private validateProfileGuardSpec (spec: ProfileGuardSpec) =
     result {
         let! key = nonEmpty "profile guard key" spec.Key
@@ -1815,6 +1833,9 @@ let private validateProfileGuardSpec (spec: ProfileGuardSpec) =
 
         if value.MinimumCount < 1 then
             return! Error (InvalidInput "profile guard minimumCount must be at least 1")
+
+        if value.RequireIndependentProducer then
+            return! Error (InvalidInput $"profile guard '{key}' {independentTaskGuardMessage}")
 
         let! producerRole = optionalNonEmpty "profile guard producerRole" value.ProducerRole
 
@@ -2802,8 +2823,7 @@ module private Dto =
           TerminalHandoff = task.TerminalHandoff |> Option.map handoffDto
           CompletionHistory = task.CompletionHistory |> List.map handoffDto
           Tracking = task.Tracking |> Option.map trackingDto
-          Coverage = task.Coverage |> List.map coverageDto
-          IntegrityReceipt = "" }
+          Coverage = task.Coverage |> List.map coverageDto }
 
     let private writeString (writer: Utf8JsonWriter) (name: string) (value: string) =
         writer.WriteString(name, value)
@@ -3017,9 +3037,6 @@ module private Dto =
                 writer.WriteEndObject()
 
             writer.WriteEndArray()
-
-        if not (String.IsNullOrEmpty dto.IntegrityReceipt) then
-            writeString writer "integrityReceipt" dto.IntegrityReceipt
 
         writer.WriteEndObject()
         writer.Flush()
@@ -3475,7 +3492,7 @@ module private Dto =
                         [ "id"; "title"; "created"; "kind"; "profile"; "profileFingerprint";
                           "objective"; "scope"; "nonGoals"; "contractState"; "contractFingerprint";
                           "contractRevision"; "stateRevision"; "lifecycle"; "evidence"; "acceptanceCriteria";
-                          "guards"; "profileGuardKeys"; "decisions"; "questions"; "workItems"; "completionHistory"; "integrityReceipt" ]
+                          "guards"; "profileGuardKeys"; "decisions"; "questions"; "workItems"; "completionHistory" ]
                         [ "terminalHandoff"; CoverageWire.Tracking; CoverageWire.Coverage ]
                         props
                 let! id = stringProperty "id" props
@@ -3516,10 +3533,6 @@ module private Dto =
                     | Some value when value.ValueKind <> JsonValueKind.Array ->
                         Error (InvalidInput $"property '{CoverageWire.Coverage}' must be an array")
                     | Some value -> value.EnumerateArray() |> Seq.toList |> List.map parseCoverageRecord |> collectResults
-                let! integrityReceipt =
-                    match tryProperty "integrityReceipt" props with
-                    | Some value when value.ValueKind = JsonValueKind.String -> Ok(value.GetString())
-                    | _ -> Error (InvalidInput "task state integrity receipt is missing or malformed")
                 let! evidence = evidenceJson |> List.map parseEvidence |> collectResults
                 let! acceptanceCriteria = acceptanceJson |> List.map parseAcceptance |> collectResults
                 let! guards = guardsJson |> List.map parseGuard |> collectResults
@@ -3551,8 +3564,7 @@ module private Dto =
                       TerminalHandoff = terminalHandoff
                       CompletionHistory = completionHistory
                       Tracking = tracking
-                      Coverage = coverage
-                      IntegrityReceipt = integrityReceipt }
+                      Coverage = coverage }
             }
         with
         | :? JsonException as error -> Error (InvalidInput $"invalid JSON: {error.Message}")
@@ -4014,9 +4026,9 @@ module private Domain =
                 match findDecision referenceId task.Decisions with
                 | Some decision ->
                     decision.Kind = requiredKind
+                    // A trusted User Decision meets any policy authority; plan approval records exceptions this way.
                     && (decisionAuthorizes decision authority (GuardDispositionTarget guard.Id)
-                        || (authority = MinimumAuthority.UserAuthority
-                            && decision.Authority = User
+                        || (decision.Authority = User
                             && decision.Targets |> List.contains (GuardDispositionTarget guard.Id)))
                 | None -> false
         | _ -> false
@@ -4073,6 +4085,13 @@ module private Domain =
     // Decision is provenance-only here, so this validates structure, not authority.
     let private validateDecisionTarget (task: TaskModel) target =
         match target with
+        | PlanApprovalTarget id ->
+            result {
+                let! valid = taskId id
+                if valid <> task.Id then
+                    return! Error (InvalidInput $"decision targets plan approval of task '{valid}' instead of '{task.Id}'")
+                return PlanApprovalTarget valid
+            }
         | WaiveAcceptanceTarget id ->
             result {
                 let! valid = acceptanceId id
@@ -4520,15 +4539,15 @@ module private Domain =
                   Disposition = disposition }
         }
 
-    let private decisionFromDto (allowVerifiedUser: bool) (dto: DecisionDto) : Result<Decision, RuntimeError> =
+    let private decisionFromDto (allowStoredUser: bool) (dto: DecisionDto) : Result<Decision, RuntimeError> =
         result {
             let! id = decisionId dto.Id
             let! authority = parseDecisionAuthority dto.Authority
 
-            // Receipt verification prevents forged persisted User claims from gaining authority.
+            // Only task files loaded from the runtime sidecar may carry persisted User claims; pure deserialize rejects them.
             do!
                 match authority with
-                | User when allowVerifiedUser -> Ok()
+                | User when allowStoredUser -> Ok()
                 | User ->
                     Error(
                         AuthorityDenied(
@@ -4573,7 +4592,7 @@ module private Domain =
 
             do!
                 match confirmationRef with
-                | Some _ when allowVerifiedUser && authority = User -> Ok()
+                | Some _ when allowStoredUser && authority = User -> Ok()
                 | Some _ ->
                     Error(
                         AuthorityDenied(
@@ -4763,7 +4782,7 @@ module private Domain =
                    CreatedAt = createdAt }: CoverageRecord)
         }
 
-    let private fromDtoCore (allowVerifiedUser: bool) (profiles: Map<string, EffectiveProfile>) (strictProfile: bool) (dto: TaskDto) =
+    let private fromDtoCore (allowStoredUser: bool) (profiles: Map<string, EffectiveProfile>) (strictProfile: bool) (dto: TaskDto) =
         result {
             let! id = taskId dto.Id
             let! title = nonEmpty "task title" dto.Title
@@ -4804,7 +4823,7 @@ module private Domain =
             let! evidence = dto.Evidence |> List.map evidenceFromDto |> collectResults
             let! acceptanceCriteria = dto.AcceptanceCriteria |> List.map acceptanceFromDto |> collectResults
             let! guards = dto.Guards |> List.map guardFromDto |> collectResults
-            let! decisions = dto.Decisions |> List.map (decisionFromDto allowVerifiedUser) |> collectResults
+            let! decisions = dto.Decisions |> List.map (decisionFromDto allowStoredUser) |> collectResults
             let! questions = dto.Questions |> List.map questionFromDto |> collectResults
             let! workItems = dto.WorkItems |> List.map workItemFromDto |> collectResults
             let! terminalHandoff =
@@ -4901,7 +4920,7 @@ module private Domain =
                             $"Acceptance Criterion references unknown or superseded evidence '{invalidEvidenceRefs.Head}'"
                     )
             do! validateWorkTreeDependencies workItems
-            let task =
+            let task: TaskModel =
                 { Id = id
                   Title = title
                   Created = created
@@ -4934,8 +4953,8 @@ module private Domain =
 
     let fromDto profiles strictProfile dto = fromDtoCore false profiles strictProfile dto
 
-    // Receipt verification prevents forged persisted User claims from gaining authority.
-    let internal fromVerifiedDto profiles strictProfile dto = fromDtoCore true profiles strictProfile dto
+    // Only task files loaded from the runtime sidecar may carry persisted User claims; pure deserialize rejects them.
+    let internal fromStoredDto profiles strictProfile dto = fromDtoCore true profiles strictProfile dto
 
     let rec private workItemFromSpec (acceptanceIds: string list) (spec: WorkItemSpec) =
         result {
@@ -4991,7 +5010,7 @@ module private Domain =
                 return! Error (InvalidInput "WorkItem IDs must be unique")
             do! validateWorkTreeDependencies workItems
             let materialized = syncProfileGuards [] Map.empty profile request.Kind false
-            let task =
+            let task: TaskModel =
                 { Id = id
                   Title = title
                   Created = DateTimeOffset.UtcNow
@@ -5236,6 +5255,13 @@ module private Domain =
                 | TaskTarget -> false
                 | WorkItemTarget id -> id = workItem.Id))
 
+    let private planApproved (task: TaskModel) =
+        task.Decisions
+        |> List.exists (fun decision ->
+            decision.Authority = User
+            && decision.Kind = UserDecision
+            && decision.Targets |> List.contains (PlanApprovalTarget task.Id))
+
     let readiness (task: TaskModel) (workItem: WorkItem) =
         match workItem.State with
         | PendingWork ->
@@ -5266,8 +5292,11 @@ module private Domain =
             let unmandated =
                 missingReviewMandate task |> Option.map (fun (guard, _) -> MandateRequired guard.Id) |> Option.toList
 
+            let planApproval =
+                if task.Kind = Execution && not (planApproved task) then [ PlanApprovalRequired ] else []
+
             let reasons =
-                (unmet |> List.map UnmetDependency) @ unmetGuards @ unmandated @ untracked @ openQuestions
+                planApproval @ (unmet |> List.map UnmetDependency) @ unmetGuards @ unmandated @ untracked @ openQuestions
 
             if reasons.IsEmpty then Ready else NotReady reasons
         | _ -> NotReady [ WorkItemNotPending ]
@@ -5276,6 +5305,7 @@ module private Domain =
         reasons
         |> List.map (fun reason ->
             match reason with
+            | PlanApprovalRequired -> "planApprovalRequired: the execution plan needs approve-plan before work starts"
             | WorkItemNotPending -> "work item is not pending"
             | UnmetDependency id -> $"dependency '{id}' is not satisfied"
             | UnmetGuard id -> $"guard '{id}' is not satisfied"
@@ -5360,6 +5390,9 @@ module private Domain =
                     result {
                         if value.MinimumCount < 1 then
                             return! Error (InvalidInput "guard minimumCount must be at least 1")
+
+                        if value.RequireIndependentProducer && target = TaskTarget then
+                            return! Error (InvalidInput $"guard '{id}' {independentTaskGuardMessage}")
 
                         let! producerRole = optionalNonEmpty "guard producerRole" value.ProducerRole
                         return EvidenceRequired { value with ProducerRole = producerRole }
@@ -5656,6 +5689,21 @@ module private Domain =
                 if task.Guards |> List.exists (fun guard -> guard.Id = valid) |> not then
                     return! Error (InvalidInput $"guard '{valid}' was not found")
 
+                // Decisions are historical records and must keep a valid target,
+                // so a guard that any Decision references, directly or inside a
+                // reopen target, stays in the contract.
+                let referencedByHistory =
+                    task.Decisions
+                    |> List.exists (fun decision ->
+                        decision.Targets
+                        |> List.exists (function
+                            | GuardDispositionTarget target -> target = valid
+                            | ReopenTaskTarget (_, targets) -> targets |> List.contains (ReopenTarget.GuardTarget valid)
+                            | _ -> false))
+
+                if referencedByHistory then
+                    return! Error (InvalidInput $"guard '{valid}' is referenced by a Decision and cannot be removed; use a disposition instead")
+
                 return ContractPatch.RemoveGuard valid
             }
         | ContractPatch.UpdateAcceptanceCriterion (id, text) ->
@@ -5918,6 +5966,9 @@ module private Domain =
     let trackingRequired =
         codedTransition CoverageCodes.trackingRequired "run track-changes to capture a baseline first"
 
+    // A baselined contract means work may already have started (research start,
+    // plan approval or a pre-5.0.0 baseline), so an implicit tracking base is
+    // refused once the contract is baselined.
     let private workStarted (task: TaskModel) =
         task.ContractState = Baselined || (flattenItems task.WorkItems |> List.exists (fun item -> item.State <> PendingWork))
 
@@ -6296,13 +6347,102 @@ module private Domain =
         }
         |> Result.mapError List.singleton
 
+    // One trusted User confirmation approves the current plan and its named guard exceptions.
+    // Each exception gets its own User Decision of the disposition's kind, so existing disposition rules apply unchanged.
+    let private decidePlanApproval
+        (now: DateTimeOffset)
+        (trustedContext: TrustedDecisionContext option)
+        (task: TaskModel)
+        (proposed: PlanExceptions)
+        =
+        result {
+            if task.Lifecycle <> "open" then
+                return! Error(InvalidTransition "only an open task can approve its plan")
+
+            if task.Kind <> Execution then
+                return! Error(InvalidTransition "only an execution task has a plan to approve")
+
+            if planApproved task then
+                return! Error(InvalidTransition "the plan is already approved")
+
+            let requested =
+                (proposed.NotApplicable |> List.map (fun item -> item, true))
+                @ (proposed.Waived |> List.map (fun item -> item, false))
+
+            if (requested |> List.map (fun (item, _) -> item.GuardId) |> List.distinct).Length <> requested.Length then
+                return! Error(InvalidInput "a guard can be named only once in a plan approval")
+
+            let! exceptions =
+                requested
+                |> List.map (fun (item, isNotApplicable) ->
+                    let id = item.GuardId
+
+                    match task.Guards |> List.tryFind (fun guard -> guard.Id = id) with
+                    | _ when String.IsNullOrWhiteSpace item.Reason ->
+                        Error(InvalidInput $"Guard '{id}' needs a reason for its plan approval exception")
+                    | None -> Error(NotFound $"Guard '{id}' was not found")
+                    | Some guard when guard.Disposition <> GuardDisposition.Applicable ->
+                        Error(InvalidTransition $"Guard '{id}' is already disposed")
+                    | Some { Applicability = Always } when isNotApplicable ->
+                        Error(InvalidTransition $"Guard '{id}' is always applicable and cannot be marked NotApplicable")
+                    | Some { Waiver = NotWaivable } when not isNotApplicable ->
+                        Error(InvalidTransition $"Guard '{id}' is not waivable")
+                    | Some _ -> Ok(id, item.Reason.Trim(), isNotApplicable))
+                |> collectResults
+
+            let! outcome =
+                authorize
+                    now
+                    task
+                    "task_apply.approve-plan"
+                    UserDecision
+                    (PlanApprovalTarget task.Id)
+                    MinimumAuthority.UserAuthority
+                    None
+                    trustedContext
+
+            match outcome with
+            | NewDecision approval when approval.Authority = User ->
+                let baseline =
+                    match task.ContractState with
+                    | Draft -> [ ContractBaselined(contractFingerprintOf (contractContentOf task)) ]
+                    // A started research task reclassified to execution is already baselined.
+                    | Baselined -> []
+
+                let _, dispositionEvents =
+                    exceptions
+                    |> List.fold
+                        (fun (current: TaskModel, events) (id, reason, isNotApplicable) ->
+                            let decision =
+                                { approval with
+                                    Id = nextDecisionId current
+                                    Kind = (if isNotApplicable then ApplicabilityDecision else WaiverDecision)
+                                    Targets = [ GuardDispositionTarget id ]
+                                    Rationale = reason }
+
+                            let disposition =
+                                if isNotApplicable then
+                                    GuardDisposition.NotApplicable decision.Id
+                                else
+                                    GuardDisposition.Waived decision.Id
+
+                            { current with Decisions = current.Decisions @ [ decision ] },
+                            events @ [ DecisionAdded decision; GuardDispositionSet(id, disposition) ])
+                        ({ task with Decisions = task.Decisions @ [ approval ] }, [])
+
+                return baseline @ [ DecisionAdded approval ] @ dispositionEvents
+            | _ -> return! Error(InvalidTransition "plan approval requires a trusted User confirmation")
+        }
+        |> Result.mapError List.singleton
+
     let private decideUngated (now: DateTimeOffset) (trustedContext: TrustedDecisionContext option) (observed: Observed) (task: TaskModel) command =
         match command with
+        | ApprovePlan exceptions -> decidePlanApproval now trustedContext task exceptions
         | StartWorkItem id ->
             match startEligibility task id with
             | Error error -> Error [ error ]
             | Ok() ->
-                // The first material start records its baseline immediately before activation.
+                // A research task records its baseline at the first start; an approved execution plan is already baselined.
                 match task.ContractState with
                 | Draft ->
                     Ok
@@ -6985,6 +7125,33 @@ module private Domain =
                               syncProfileGuards task.Guards task.ProfileGuardKeys profile task.Kind true
                           ) ]
 
+    // A drifted Draft contract absorbs the current profile guards before any
+    // command is validated; returns the synced guards and the prospective task.
+    let private draftProfileSync (profile: EffectiveProfile) (task: TaskModel) =
+        let syncedGuards =
+            syncProfileGuards task.Guards task.ProfileGuardKeys profile task.Kind false
+
+        let prospective =
+            { task with
+                Guards =
+                    (task.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized))
+                    @ (syncedGuards |> List.map _.Guard)
+                ProfileGuardKeys =
+                    syncedGuards
+                    |> List.choose (fun item -> item.Key |> Option.map (fun key -> item.Guard.Id, key))
+                    |> Map.ofList }
+
+        syncedGuards, prospective
+
+    // The task a command is decided against: a drifted Draft is shown with the
+    // profile guards the same apply will sync, so a confirmation renders exactly
+    // the guards it commits.
+    let internal effectiveTask (profiles: Map<string, EffectiveProfile>) (task: TaskModel) =
+        match Map.tryFind task.Profile profiles with
+        | Some profile when profile.Fingerprint <> task.ProfileFingerprint && task.ContractState = Draft ->
+            snd (draftProfileSync profile task)
+        | _ -> task
+
     // profile availability/drift gates every mutation. Draft absorbs
     // the current profile by replacement, baselined drift blocks until explicit
     // reconciliation, and reopening syncs atomically with the current profile.
@@ -7027,18 +7194,7 @@ module private Domain =
                     // Profile, and its mandatory guards must be materialized before
                     // the command is validated so the command cannot bypass the
                     // newly materialized obligations.
-                    let syncedGuards =
-                        syncProfileGuards task.Guards task.ProfileGuardKeys profile task.Kind false
-
-                    let prospective =
-                        { task with
-                            Guards =
-                                (task.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized))
-                                @ (syncedGuards |> List.map _.Guard)
-                            ProfileGuardKeys =
-                                syncedGuards
-                                |> List.choose (fun item -> item.Key |> Option.map (fun key -> item.Guard.Id, key))
-                                |> Map.ofList }
+                    let syncedGuards, prospective = draftProfileSync profile task
 
                     match decideCommand now trustedContext observed prospective command with
                     | Error errors -> Error errors
@@ -7232,10 +7388,11 @@ module private Domain =
                     // Command-only form; decide always normalizes it into GuardAdded.
                     current
                 | GuardAdded guard -> { current with Guards = current.Guards @ [ guard ] }
+                | ApprovePlan _
                 | MarkGuardNotApplicable _
                 | WaiveGuard _ ->
                     // Command-only forms; decide always normalizes them into
-                    // GuardDispositionSet (plus any DecisionAdded).
+                    // DecisionAdded, GuardDispositionSet and, for a draft plan, ContractBaselined.
                     current
                 | GuardDispositionSet (id, disposition) ->
                     { current with
@@ -7388,7 +7545,7 @@ let internal prepareTrustedDecision
                       Operation = metadata.Operation
                       Kind = kind
                       Target = target
-                      Task = task }
+                      Task = Domain.effectiveTask profiles task }
             | _ -> Error errors
         | _ -> Error errors
 
@@ -7448,98 +7605,17 @@ let deserialize json =
     | Error error -> Error error
     | Ok dto -> Domain.fromDto builtinProfiles true dto
 
-let private canonicalRoot (root: string) =
-    let full = Path.GetFullPath root
-    let filesystemRoot = Path.GetPathRoot full
-    let normalized =
-        if String.Equals(full, filesystemRoot, StringComparison.OrdinalIgnoreCase) then filesystemRoot
-        else full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-
-    if OperatingSystem.IsWindows() then
-        if normalized.StartsWith("\\\\?\\", StringComparison.Ordinal)
-           || normalized.StartsWith("\\\\.\\", StringComparison.Ordinal) then
-            invalidArg (nameof root) "device-prefixed project roots are unsupported for authenticated task identity"
-
-        normalized.ToUpperInvariant()
-    else
-        normalized
-
-let private frameField (stream: Stream) (value: byte array) =
-    if uint64 value.Length > uint64 UInt32.MaxValue then
-        invalidArg (nameof value) "integrity frame field exceeds the supported length"
-
-    let length = uint32 value.Length
-    stream.WriteByte(byte (length >>> 24))
-    stream.WriteByte(byte (length >>> 16))
-    stream.WriteByte(byte (length >>> 8))
-    stream.WriteByte(byte length)
-    stream.Write(value, 0, value.Length)
-
-let private receiptPayloadDomain = "Mcp.Workflow.TaskIntegrity\000"
-
-let private receiptPrefix = "hmac-sha256:"
-
-let private receiptPattern = $"^{receiptPrefix}[0-9a-f]{{64}}$"
-
-let private receiptPayload (root: string) (requestedId: string) (dto: TaskDto) =
-    use stream = new MemoryStream()
-    let prefix = Encoding.UTF8.GetBytes receiptPayloadDomain
-    stream.Write(prefix, 0, prefix.Length)
-    let platform: string = if OperatingSystem.IsWindows() then "windows" else "unix"
-    frameField stream (Encoding.UTF8.GetBytes(platform))
-    frameField stream (Encoding.UTF8.GetBytes(canonicalRoot root))
-    frameField stream (Encoding.UTF8.GetBytes requestedId)
-    // Excluding the receipt avoids authenticating a value derived from itself.
-    frameField stream (Encoding.UTF8.GetBytes(Dto.toJson { dto with IntegrityReceipt = "" }))
-    stream.ToArray()
-
 let private hasPersistedUserClaim (dto: TaskDto) =
     dto.Decisions
     |> List.exists (fun decision ->
         String.Equals(decision.Authority, "user", StringComparison.OrdinalIgnoreCase)
         || not (String.IsNullOrWhiteSpace decision.ConfirmationRef))
 
-let private verifyIntegrityReceiptWithKey root requestedId (key: byte array) (dto: TaskDto) : Result<unit, RuntimeError> =
-    let receipt = dto.IntegrityReceipt
-    if isNull receipt || not (System.Text.RegularExpressions.Regex.IsMatch(receipt, receiptPattern)) then
-        Error(InvalidInput "task state integrity receipt is missing or malformed")
-    else
-        try
-            let tag = Convert.FromHexString(receipt.Substring(receiptPrefix.Length))
-            try
-                let valid = WorkflowIntegrity.verify key (receiptPayload root requestedId dto) tag
-                if valid then Ok() else Error(InvalidInput "task state integrity receipt is invalid")
-            finally
-                CryptographicOperations.ZeroMemory tag
-        with
-        | :? FormatException -> Error(InvalidInput "task state integrity receipt is malformed")
-        | :? IOException as error -> Error(PersistenceFailure $"could not verify task state integrity receipt: {error.Message}")
-        | :? UnauthorizedAccessException as error ->
-            Error(PersistenceFailure $"could not verify task state integrity receipt: {error.Message}")
-        | :? CryptographicException as error ->
-            Error(PersistenceFailure $"could not verify task state integrity receipt: {error.Message}")
-
-let private verifyIntegrityReceipt root requestedId dto =
-    try
-        let key = WorkflowIntegrity.loadExistingKey ()
-        try verifyIntegrityReceiptWithKey root requestedId key dto
-        finally CryptographicOperations.ZeroMemory key
-    with
-    | :? IOException as error -> Error(PersistenceFailure $"could not verify task state integrity receipt: {error.Message}")
-    | :? UnauthorizedAccessException as error -> Error(PersistenceFailure $"could not verify task state integrity receipt: {error.Message}")
-    | :? CryptographicException as error -> Error(PersistenceFailure $"could not verify task state integrity receipt: {error.Message}")
-
-let private parseVerifiedDto root requestedId json =
+let private parseTaskDto requestedId json =
     match Dto.fromJson json with
     | Error error -> Error error
     | Ok dto when dto.Id <> requestedId -> Error(InvalidInput "runtime task identity does not match requested task")
-    | Ok dto -> verifyIntegrityReceipt root requestedId dto |> Result.map (fun () -> dto)
-
-let private parseVerifiedDtoWithKey root requestedId key json =
-    match Dto.fromJson json with
-    | Error error -> Error error
-    | Ok dto when dto.Id <> requestedId -> Error(InvalidInput "runtime task identity does not match requested task")
-    | Ok dto -> verifyIntegrityReceiptWithKey root requestedId key dto |> Result.map (fun () -> dto)
+    | Ok dto -> Ok dto
 
 // Runtime sidecars and locks must stay physically inside the project root. A
 // junction/symlink planted at `.tasks`, the task directory, or the sidecar/lock
@@ -8112,9 +8188,9 @@ let private readTaskLenient root requestedId path : Async<Result<TaskModel, Runt
                 let! bytes = awaitOperational (File.ReadAllBytesAsync path)
                 let text = Encoding.UTF8.GetString bytes
 
-                match parseVerifiedDto root requestedId text with
+                match parseTaskDto requestedId text with
                 | Error error -> return Error error
-                | Ok dto -> return Domain.fromVerifiedDto Map.empty false dto
+                | Ok dto -> return Domain.fromStoredDto Map.empty false dto
         with
         | :? OperationCanceledException as error -> return raise error
         | :? IOException as error -> return Error(PersistenceFailure $"could not read runtime sidecar: {error.Message}")
@@ -8135,9 +8211,9 @@ let private readTaskWith root requestedId profiles path : Async<Result<TaskModel
                 let! bytes = awaitOperational (File.ReadAllBytesAsync path)
                 let text = Encoding.UTF8.GetString bytes
 
-                match parseVerifiedDto root requestedId text with
+                match parseTaskDto requestedId text with
                 | Error error -> return Error error
-                | Ok dto -> return Domain.fromVerifiedDto profiles false dto
+                | Ok dto -> return Domain.fromStoredDto profiles false dto
         with
         | :? OperationCanceledException as error -> return raise error
         | :? IOException as error -> return Error(PersistenceFailure $"could not read runtime sidecar: {error.Message}")
@@ -8145,7 +8221,7 @@ let private readTaskWith root requestedId profiles path : Async<Result<TaskModel
             return Error(PersistenceFailure $"could not read runtime sidecar: {error.Message}")
     }
 
-// Reusing the authenticated bytes prevents decisions from applying to a different snapshot.
+// Reusing the read bytes prevents decisions from applying to a different snapshot.
 let private readTaskWithSnapshot root requestedId profiles path : Async<Result<TaskModel * byte array, RuntimeError>> =
     async {
         try
@@ -8157,10 +8233,10 @@ let private readTaskWithSnapshot root requestedId profiles path : Async<Result<T
                 let! bytes = awaitOperational (File.ReadAllBytesAsync path)
                 let text = Encoding.UTF8.GetString bytes
 
-                match parseVerifiedDto root requestedId text with
+                match parseTaskDto requestedId text with
                 | Error error -> return Error error
                 | Ok dto ->
-                    match Domain.fromVerifiedDto profiles false dto with
+                    match Domain.fromStoredDto profiles false dto with
                     | Error error -> return Error error
                     | Ok task -> return Ok(task, bytes)
         with
@@ -8319,21 +8395,21 @@ let private persist root requestedId path (expectedBytes: byte array option) (cr
                     async {
                         let! bytes = awaitOperational (File.ReadAllBytesAsync path)
                         if expectedBytes |> Option.exists (fun expected -> not (bytes.AsSpan().SequenceEqual(expected.AsSpan()))) then
-                            return Error(InvalidTransition "task state changed before authenticated persistence")
+                            return Error(InvalidTransition "task state changed before persistence")
                         else
                             return Ok(Some bytes)
                     }
                 else
                     async {
                         if expectedBytes.IsSome then
-                            return Error(InvalidTransition "task state disappeared before authenticated persistence")
+                            return Error(InvalidTransition "task state disappeared before persistence")
                         else
                             return Ok None
                     }
 
             match previous with
             | Error error -> return Error error
-            | Ok None when not creation -> return Error(InvalidTransition "authenticated task disappeared before continuation")
+            | Ok None when not creation -> return Error(InvalidTransition "task state disappeared before continuation")
             | Ok(Some _) when creation -> return Error(InvalidInput "task already exists; creation cannot replace existing state")
             | Ok previous ->
                 let nextDto = Dto.fromDomain taskModel
@@ -8341,35 +8417,18 @@ let private persist root requestedId path (expectedBytes: byte array option) (cr
                 if previous.IsNone && hasPersistedUserClaim nextDto then
                     return Error(InvalidInput "new task cannot contain pre-existing User authority claims")
                 else
-                    let key = if previous.IsSome then WorkflowIntegrity.loadExistingKey () else WorkflowIntegrity.loadOrCreateKey ()
+                    let priorValidation =
+                        previous
+                        |> Option.map (fun bytes -> Encoding.UTF8.GetString bytes |> parseTaskDto requestedId)
+                        |> Option.defaultValue (Ok nextDto)
 
-                    try
-                        let priorValidation =
-                            previous
-                            |> Option.map (fun bytes ->
-                                Encoding.UTF8.GetString bytes
-                                |> parseVerifiedDtoWithKey root requestedId key)
-                            |> Option.defaultValue (Ok nextDto)
-
-                        match priorValidation with
-                        | Error error -> return Error error
-                        | Ok _ ->
-                            let tag = WorkflowIntegrity.authenticate key (receiptPayload root requestedId nextDto)
-
-                            try
-                                let authenticated = { nextDto with IntegrityReceipt = receiptPrefix + Convert.ToHexString(tag).ToLowerInvariant() }
-                                return! atomicWrite path (Dto.toJson authenticated)
-                            finally
-                                CryptographicOperations.ZeroMemory tag
-                    finally
-                        CryptographicOperations.ZeroMemory key
+                    match priorValidation with
+                    | Error error -> return Error error
+                    | Ok _ -> return! atomicWrite path (Dto.toJson nextDto)
         with
         | :? OperationCanceledException as error -> return raise error
-        | :? IOException as error -> return Error(PersistenceFailure $"could not preserve task state integrity receipt: {error.Message}")
-        | :? UnauthorizedAccessException as error ->
-            return Error(PersistenceFailure $"could not preserve task state integrity receipt: {error.Message}")
-        | :? CryptographicException as error ->
-            return Error(PersistenceFailure $"could not preserve task state integrity receipt: {error.Message}")
+        | :? IOException as error -> return Error(PersistenceFailure $"could not persist task state: {error.Message}")
+        | :? UnauthorizedAccessException as error -> return Error(PersistenceFailure $"could not persist task state: {error.Message}")
     }
 
 // the caller may name an explicit active profile; an omitted profile
@@ -8596,8 +8655,8 @@ let internal applyTrustedTask
                             let! rawBytes = awaitOperational (File.ReadAllBytesAsync path)
                             let taskResult =
                                 Encoding.UTF8.GetString rawBytes
-                                |> parseVerifiedDto root id
-                                |> Result.bind (Domain.fromVerifiedDto profiles false)
+                                |> parseTaskDto id
+                                |> Result.bind (Domain.fromStoredDto profiles false)
 
                             match taskResult with
                             | Error error -> return Error error
@@ -8650,8 +8709,8 @@ let internal applyTrustedTask
                                     else
                                         let taskResult =
                                             Encoding.UTF8.GetString currentBytes
-                                            |> parseVerifiedDto root id
-                                            |> Result.bind (Domain.fromVerifiedDto currentProfiles false)
+                                            |> parseTaskDto id
+                                            |> Result.bind (Domain.fromStoredDto currentProfiles false)
 
                                         match taskResult with
                                         | Error error -> return Error error
@@ -8769,6 +8828,7 @@ let private readyProjection (task: TaskModel) (offset: int) (limit: int) =
                 match Domain.readiness task item with
                 | NotReady reasons ->
                     reasons |> List.iter (function
+                        | PlanApprovalRequired -> add "planApprovalRequired" None None None
                         | UnmetDependency id -> add "dependency" (Some id) None None
                         | UnmetGuard id -> add "guard" (Some id) None None
                         | TrackingRequired id -> add "trackingRequired" (Some id) None None
@@ -9075,7 +9135,7 @@ let cleanTask root requestedTaskId operation : Async<Result<CleanResult, Runtime
                     let taskResult =
                         try
                             let json = File.ReadAllText sidecar
-                            parseVerifiedDto root requestedTaskId json |> Result.bind (Domain.fromVerifiedDto Map.empty false)
+                            parseTaskDto requestedTaskId json |> Result.bind (Domain.fromStoredDto Map.empty false)
                         with
                         | :? FileNotFoundException as error -> Error(NotFound error.Message)
                         | :? DirectoryNotFoundException as error -> Error(NotFound error.Message)

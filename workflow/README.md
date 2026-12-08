@@ -12,11 +12,12 @@ changes nor generated artifacts update a consumer's installed producer or pin.
 ## Persisted task state
 
 `.tasks/<TASK-ID>/runtime.json` is the sole task-state authority. It uses a
-strict task format with no format version field and carries an integrity
-receipt. A task file that does not match the format fails with a
-`task schema is invalid` error that suggests recreating the task; a missing or
-invalid receipt fails with an integrity receipt error. Workflow never migrates or
-rewrites the file.
+strict task format with no format version field. A task file that does not
+match the format fails with a `task schema is invalid` error that suggests
+recreating the task. Workflow never migrates or rewrites the file outside
+ordinary operations. Task files written by 4.x producers (they carry
+`integrityReceipt`) are rejected this way, and 4.x producers cannot read tasks
+written by 5.0.0; recreate such tasks.
 
 The task root permits only four entries: a regular `runtime.json` file and
 optional `docs/`, `scripts/`, and `temp/` directories. Their nested contents
@@ -72,31 +73,12 @@ User-required mutations run only through the host's exact-context
 prepare/confirm/revalidate/apply seam, which is not model-callable. Do not forge
 authority, edit task records directly, or infer permission to mutate user data.
 
-### Integrity receipt
+### Trust model
 
-A random 256-bit key is stored under the current account's
-`LocalApplicationData/mcp-store/workflow/integrity.key`, outside task files.
-Verifying with an existing key never creates directories or rotates or repairs
-the key; only creating a new task may bootstrap a missing key.
-
-Every task requires an `integrityReceipt` of `hmac-sha256:` plus 64 lowercase
-hexadecimal characters. The HMAC-SHA256 frame binds platform, canonical project
-root, requested task ID, and the complete deterministic receipt-excluded task
-DTO. A missing, malformed, invalid, or wrong-destination receipt rejects every
-task operation. Creation and continuation use the signed atomic writer;
-continuation verifies the prior receipt and expected bytes before replacing it.
-
-### Current threat model
-
-The native operator confirmation path and the destination-bound HMAC receipt
-provide approval guardrails and detection of unauthenticated persisted-byte
-tampering. The HMAC authenticates bytes only while its key stays inaccessible; it
-does not prove protected-UI provenance when a caller can access the key. Direct
-file-tool permissions are a harness guardrail for normal agent behavior, not
-producer enforcement. Shell, script, or MCP code running under the same OS
-account may bypass those permissions and read the key, so there is no
-forgery-protection guarantee against that actor. Excluding the key from
-model-callable tools is a prerequisite for any stronger same-account claim.
+The operator is trusted and agents are fallible but not adversarial. Native
+confirmation and revision checks guard ordinary Workflow operations; they do not
+detect or prevent direct edits of `runtime.json` outside Workflow, which file-tool
+permissions of the harness are expected to keep out of normal agent behavior.
 
 Producer installation does not migrate or delete task data, and a source change
 does not update an installed producer or consumer pin. Before installing a
@@ -123,6 +105,7 @@ fields by type:
 
 - `dependency`, `guard`, `question`, `trackingRequired`, `mandateRequired`:
   `type`, `id`.
+- `planApprovalRequired`: `type` only.
 - `lifecycle`: `type`, `state`.
 - `ancestorState`: `type`, `id` (ancestor WorkItem ID), `state`.
 - `ancestorQuestion`: `type`, `id` (question ID), `ancestorId`.
@@ -151,9 +134,47 @@ accepts only the singleton target `task` for completed tasks, is
 Coordinator-authorized, preserves records, and does not change
 `contractRevision`; aborted and nonterminal tasks cannot be reopened.
 
+### Plan approval
+
+An execution task starts no WorkItem until its plan is approved; `start` and
+`task_ready` report `planApprovalRequired`. Research tasks are unchanged and
+baseline on their first start. Planning (patches, guards, `track-changes`,
+evidence, questions) stays available before approval. A baselined contract
+counts as started work, so `track-changes` set up after approval needs `baseRef`.
+
+`task_apply` command `approve-plan` takes optional `notApplicable` and `waive`
+lists of `{guardId, reason}` entries. Each named guard must exist, be
+applicable, appear once, have a nonblank reason, and allow that disposition by
+its own policy (`explicitDecision:*` or `waivableBy:*`); invalid input fails
+before any prompt.
+It then asks one native User confirmation showing the current contract,
+WorkItems with dependencies and owners, applicable guards, guards already
+disposed before approval (with their disposition and Decision rationale; the
+approval does not change them), and the proposed exceptions with their reasons. A Draft whose profile changed is shown with the
+profile guards the same apply syncs. On approval one atomic write records a User
+`userDecision` targeting `planApproval:<taskId>`, baselines a Draft contract,
+and per exception adds a User `applicabilityDecision` or `waiverDecision` with
+the same confirmation reference and the reason as rationale, and sets the
+disposition; a User Decision meets any disposition
+authority, including coordinator-level policies. A task is approved once; Coordinator
+Decisions never count. Later changes follow the existing patch, disposition and
+User-authority rules; the approval is a historical fact, not approval of every
+later plan version.
+
+A started research task that is reclassified to execution is already baselined:
+further starts need `approve-plan`, which then does not re-baseline.
+
+A task-target `evidenceRequired` guard with `independent: true` can never be
+satisfied, because independence is proven against a WorkItem owner. Authoring
+(`add-guard`, `addGuard`, profile guards) rejects it; coverage guards are
+unaffected. A baselined guard cannot be removed. In a Draft, a guard that any
+Decision references (a `guardDisposition:` target, or a `guard:` entry inside a
+`reopenTask:` target) cannot be removed either, because Decisions are kept as
+history; such a guard needs a disposition, or the task is recreated.
+
 Operator procedures are in [Verification.md](docs/Verification.md), including
-[integrity and native User confirmation](docs/Verification.md#integrity-and-native-user-confirmation-disposable-only).
-Cleanup and archive authentication is summarized in [Cleaner.md](docs/Cleaner.md).
+[native User confirmation](docs/Verification.md#native-user-confirmation-disposable-only).
+Cleanup and archive behavior is summarized in [Cleaner.md](docs/Cleaner.md).
 These documents are instructions, not execution evidence or authorization to
 install or activate a producer.
 
@@ -334,8 +355,8 @@ independently.
 
 A governed verdict is certified when `add-evidence` of the mandate's kind passes
 its Clean gate and the producer is eligible: the producer writes the inseparable
-`certifiedBindingId` and `certifiedSnapshotId` onto that Evidence record under the
-existing integrity receipt. There is no public input for them. Ordinary Evidence
+`certifiedBindingId` and `certifiedSnapshotId` onto that Evidence record. There
+is no public input for them. Ordinary Evidence
 has none. A stamp matches the live coverage binding (contract, profile, mandate and
 guard policy) and snapshot; divergence stays a gate-only condition. Governed
 Evidence that is unstamped, or whose producer is no longer eligible, cannot fulfil
@@ -347,7 +368,7 @@ binding and snapshot, otherwise `COVERAGE_STALE`.
 ### Checkpoints
 
 Observation (before and after the decision, under the task lock, with one
-integrity-receipted write) applies to the gated commands, `record-coverage`,
+atomic write) applies to the gated commands, `record-coverage`,
 `resume`, and ordinary `complete-work` while tracking and an applicable coverage
 guard exist, even without verdict references. It applies to nothing else; there is
 no watcher or scheduled scan, and generic `start` and trusted-confirmation paths

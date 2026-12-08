@@ -4,15 +4,9 @@ These are operator instructions, not producer execution evidence. Use only a
 disposable project root and candidate build. Do not use an active consumer
 runtime, production task root, release output, or live credentials.
 
-The integrity-receipt authentication and protected native-confirmation
-qualification below is a separate operator gate. It does not authorize
-installation, cutover, or activation. Existing task records and installed
-runtimes remain untouched; there is no migration, recovery, rebinding, or
-compatibility alias.
-See [the current threat model](../README.md#current-threat-model). This narrower
-workflow check does not require OS-level key isolation; producer and
-installed-runtime qualification remain unverified, and removing that gate does
-not qualify either one.
+The native-confirmation qualification below is a separate operator gate. It does
+not authorize installation, cutover, or activation. Existing task records and
+installed runtimes remain untouched. See [the trust model](../README.md#trust-model).
 
 ## Isolated setup and recovery
 
@@ -81,8 +75,9 @@ validation plus a tree-order `pending` list. Each item contains `workItemId`,
 `startable`, and typed blockers; confirm dependencies, guards, open questions,
 lifecycle, and ancestor state/question cases as available in disposable
 fixtures. Missing, unknown, or drifted profiles must reject the read even when
-the task contract is Draft. A valid Draft task with a valid profile remains
-startable; contract fingerprint drift is meaningful only after baselining.
+the task contract is Draft. A valid Draft research task with a valid profile
+remains startable; a Draft execution task shows `planApprovalRequired` until
+`approve-plan`. Contract fingerprint drift is meaningful only after baselining.
 There is no Draft profile state. Add enough pending items to verify offset/limit pagination
 (default 0/25, maximum limit 100), `total`, `nextOffset`, revisions, and the
 20-blocker per-item cap with total/truncation indicators. A later valid
@@ -125,9 +120,9 @@ In `task_apply` arguments, wrap the command shown as
   child under eligible pending/active ancestry. Verify generated hierarchy,
   inherited acceptance references, pending state, and empty result/evidence/
   owner. For example: `{"type":"apply-contract-patch","patch":{"type":"addWorkItem","id":"W2","title":"Additional work","dependsOn":[]}}`, then add child `W1.1` with `parentId":"W1"`.
-- On a fresh Draft fixture, use the authorized Coordinator `start` command on
-  its pending work item; the first material start establishes the contract
-  baseline. Read with `task_get` to confirm Baselined state and current
+- On a fresh Draft execution fixture, approve the plan (see
+  [Plan approval](#plan-approval-disposable-only)), which establishes the
+  contract baseline. Read with `task_get` to confirm Baselined state and current
   revisions before patching.
   Apply `addWorkItem` without `decisionRef`; it should succeed as a
   Coordinator-authorized patch. A dependency-only strengthening should also
@@ -152,7 +147,7 @@ In `task_apply` arguments, wrap the command shown as
 ## Lifecycle, history, and authority
 
 Complete a disposable task through normal commands, retaining its terminal
-handoff and history. The first material start also establishes the contract
+handoff and history. Approve the plan first; approval establishes the contract
 baseline. Record actual evidence and verify the acceptance criterion before
 completion (`add-evidence` requires `id`, `kind`, `source`, and `summary`;
 `verify` takes the criterion ID and evidence refs). The command shapes are
@@ -188,88 +183,83 @@ is rejected structurally before authorization; targeted remediation followed
 by re-verification is the supported composition. Do not perform a live cutover
 or treat these instructions as executed verification evidence.
 
-## Integrity and native User confirmation (disposable only)
+## Native User confirmation (disposable only)
 
-This section qualifies the candidate only. Do not use a real project, task,
-account data, or installed runtime. Use separate disposable workspace,
-application-data, and profile-catalog paths outside real account data; OS-account
-isolation is not required for this narrower workflow check. Resolve the effective
-application-data directory without creating it; confirm it is exactly the
-intended disposable location. Stop before any create/persist call if that guard
-fails or is ambiguous. The key path name is
-`<resolved-LocalApplicationData>/mcp-store/workflow/integrity.key`; never open,
-print, copy, or otherwise inspect key bytes. Use the pinned profile catalog and
-digest, and attach only the isolated candidate server to the client.
-
-The narrower check does not require a separate key-exclusion gate. Harness
-permission activation and tests remain pending; do not treat application
-behavior as proof of tool exclusion or this procedure as evidence that those
-permissions are active.
-
-Using a newly created disposable task, verify routine Coordinator
-operations remain prompt-free and every persisted task operation
-(create/read/status/ready/validate/apply/clean/archive) authenticates before
-trusting or changing state. The native tool response omits the persistence
-receipt, so inspect the disposable `runtime.json` only to verify task state and
-receipt behavior; do not inspect any key material. Confirm the receipt is
-exactly `hmac-sha256:` followed by 64 lowercase hex characters. Its
-authenticated frame is UTF-8
-`Mcp.Workflow.TaskIntegrity\0` followed by four unsigned-32-bit
-big-endian-length-prefixed fields: platform (`windows` or `unix`), canonical
-project root, requested task ID, and canonical receipt-excluded task
-payload. Verify on restart that the receipt is accepted and state is unchanged.
+This section qualifies the candidate only. Do not use a real project, task or
+installed runtime. Use a disposable workspace, the pinned profile catalog and
+digest, and attach only the candidate server to the client.
 
 For the protected path, use the client's actual native `task_apply` confirmation
 flow with a canonical operation that requires User authority. An actual
 authorized operator must separately approve one request and decline another;
-do not synthesize a User Decision, pass a trust flag/tool argument, or use a
-generic signer/import API. On approval, verify exactly one User Decision,
-exactly one state-revision increment, the intended disposition/mutation, and a
-changed valid receipt are persisted atomically. On decline, verify signed
-runtime bytes are
-byte-identical, with no Decision/revision/disposition change. Perform a second,
-distinct protected User operation on the same task, then restart and verify the
-resulting receipt/state again; this checks continuation rather than first-sign
-only behavior. Human approval/rejection is later operator evidence, not
-established by these instructions. Key-exclusion evidence pertains only to the
-stronger same-account claim and is not established here. Do not report OS-key
-isolation as passed or infer an automatic qualification waiver from this
-narrower procedure.
+do not synthesize a User Decision or pass a trust flag/tool argument. On
+approval, verify exactly one User Decision, exactly one state-revision increment
+and the intended disposition/mutation are persisted atomically. On decline,
+verify `runtime.json` is byte-identical, with no Decision/revision/disposition
+change. Human approval/rejection is later operator evidence, not established by
+these instructions.
 
 On a disposable task, add a valid `beforeComplete` coverage guard with
 `"waiver":"waivableBy:user"`, using the profile's approved mandate and a
-configured `producerRole` with `"independent":true`. Call `waive-guard` for it,
-record the revision and `runtime.json` bytes, and read the native form: it must
-show the `Waive guard?` action, the guard id, target and checkpoint, the coverage
-mandate, producer role and independence criteria, and that the required coverage
-will be waived. Decline, then verify the same revision and bytes. This check does
-not approve the waiver or qualify approval behavior.
+configured `producerRole` with `"independent":true`. Call `waive-guard` for it
+and read the native form: it must show the `Waive guard?` action, the guard id,
+target and checkpoint, the coverage mandate, producer role and independence
+criteria, and that the required coverage will be waived. Decline, then verify
+the same revision and bytes.
 
 On a disposable copy of a task file that does not match the strict format,
-invoke a read and verify the `task schema is invalid` error and byte-for-byte
-no-write rejection.
-Do not migrate, rewrite, or adopt it. Copy a valid task/runtime to a different
-task ID and to a different project root in disposable locations; verify each
-destination mismatch fails closed without changing either copy. Do not attempt
-short-name, case, volume, or other identity rebinding.
+invoke a read and verify the `task schema is invalid` error and no write. Copy a
+valid task to a different task ID and verify the identity mismatch fails closed.
+A task file written by a 4.x producer (with `integrityReceipt`) fails with
+`task schema is invalid` and no write.
 
-Exercise a client without form elicitation and malformed native
-responses as distinct bounded fail-closed diagnostics, with unchanged state and
-no pending mutation. Workflow applies no confirmation timer. Leave one real form
-unanswered for more than 120 seconds and verify the call is still pending, then
-answer it: accepting the exact displayed operation must persist exactly one User
-Decision and one revision increment. Separately verify that decline, dismissal,
-client cancellation, closing stdin while the form is open, and a stale task
-state each fail closed with unchanged runtime bytes and no stranded waiter (the
-server exits at end of input and a later identical call prompts normally). Also
-close stdin right after an admitted mutation and verify it commits with no stray
-task-root entry (its response is not sent). The client's own tool execution limit is independent; record
-the observed limit. If the client disconnects after approval, the apply may
-commit without delivering its response; re-read the task rather than retrying.
-Do not expose a model-controlled timeout. Record each unrun case as unqualified. No lost-key recovery, key rotation/repair, migration, archive
-rebinding, release, install, live switch, or activation is part of this
-procedure. Any later installation/cutover requires separate exact operator
-authorization; these instructions are not that authorization.
+Exercise a client without form elicitation and malformed native responses as
+distinct bounded fail-closed diagnostics, with unchanged state and no pending
+mutation. Workflow applies no confirmation timer: leave one real form unanswered
+for more than 120 seconds and verify the call is still pending, then accept it.
+Separately verify that decline, dismissal, client cancellation, closing stdin
+while the form is open, and a stale task state each fail closed with unchanged
+runtime bytes and no stranded waiter. If the client disconnects after approval,
+the apply may commit without delivering its response; re-read the task rather
+than retrying. Record each unrun case as unqualified. Installation or cutover
+requires separate exact operator authorization.
+
+## Plan approval (disposable only)
+
+Use the isolated setup of the previous section. On a Draft execution task with
+two WorkItems (one depending on the other) and three task-design guards (one
+`explicitDecision:user`, one `waivableBy:user`, one `always`/`notWaivable`):
+
+- `task_ready` and `start` report `planApprovalRequired`; bytes and revision are
+  unchanged. A research task still starts and baselines without approval.
+- `{"type":"approve-plan","notApplicable":[{"guardId":"G3","reason":"..."}]}` for
+  the `always` guard, an unknown or repeated guard ID, a blank reason, or a waiver
+  of a `notWaivable` guard fails with no prompt and no write.
+- `{"type":"approve-plan","notApplicable":[{"guardId":"G1","reason":"..."}],"waive":[{"guardId":"G2","reason":"..."}]}`
+  shows the `Approve execution plan?` form with the contract, WorkItem tree with
+  dependencies, guards and both proposed exceptions with their reasons. Decline:
+  bytes unchanged. Change the task during an open form, then accept: stale
+  rejection, no write.
+- Accept on unchanged state: one revision increment, Baselined contract, a User
+  `userDecision` on `planApproval:<taskId>`, a User `applicabilityDecision` for
+  G1 and `waiverDecision` for G2 with the same `confirmationRef` and the given
+  reasons as rationale, and both dispositions set. `start` then succeeds; a
+  repeated `approve-plan` is refused, and `track-changes` without `baseRef` is
+  refused (`TRACKING_BASE_REQUIRED`).
+- On a Draft whose profile changed after creation, the form lists the guards the
+  apply will sync from the current profile.
+- On a Draft with a guard waived before approval, the form lists it under
+  `Already disposed` with its disposition and Decision rationale.
+- On another task, approve with an exception for an `explicitDecision:coordinator`
+  guard: the disposition counts as satisfied and the task stays readable.
+- After approval, `addWorkItem`, evidence, a failed and retried verification and
+  `complete-work` need no prompt; a weakening patch still asks its own
+  confirmation.
+- `add-guard` with `"target":"task"`, `"independent":true` and the default
+  evidence requirement is rejected; a coverage guard of that shape is accepted.
+- In a Draft, removing a guard that a Decision references, directly or inside a
+  `reopenTask:` target, is refused with no write; a baselined guard removal is
+  refused as before.
 
 ## Review coverage (disposable only)
 

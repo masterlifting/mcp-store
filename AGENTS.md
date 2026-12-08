@@ -38,4 +38,4 @@ The official GitHub MCP is an external dependency and is not produced or install
 
 - Never read, print, commit, or transmit `.env`, Telegram session files, tokens, credentials, or private keys. Use `.env.example` and dummy values for local validation.
 - The Telegram HTTP endpoint is unauthenticated; bind it to localhost unless an explicit security decision authorizes otherwise.
-- Workflow task persistence is forward-only: every persisted task requires a destination-bound integrity receipt; any other task format is rejected without migration or rewrite. Ordinary `add-decision` cannot manufacture User authority; trusted native confirmation remains a separate host-only path. Existing installed task state is not migrated by source changes.
+- Workflow task persistence is forward-only: a task that does not match the strict format (including 4.x files with `integrityReceipt`) is rejected without migration or rewrite. Ordinary `add-decision` cannot manufacture User authority; trusted native confirmation remains a separate host-only path. Existing installed task state is not migrated by source changes.

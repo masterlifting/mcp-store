@@ -1,6 +1,5 @@
 // role: entrypoint/command
 #load "../domain/Computation.fs"
-#load "../domain/Integrity.fs"
 #load "../domain/Workflow.fs"
 #load "../protocol/Git.fs"
 #load "../protocol/Adapter.fs"

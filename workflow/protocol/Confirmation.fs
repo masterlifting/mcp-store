@@ -26,7 +26,9 @@ let private oneLine (text: string) = (clean text).Replace('\n', ' ')
 let private indented (text: string) =
     (clean text).Split('\n') |> Array.map (fun line -> "  " + line) |> String.concat "\n"
 
-let private value (label: string) (text: string) = [ ""; label + ":"; indented text ]
+// A blank value takes one line so empty sections do not push the confirmation off screen.
+let private value (label: string) (text: string) =
+    if String.IsNullOrWhiteSpace(clean text) then [ ""; label + ": (none)" ] else [ ""; label + ":"; indented text ]
 
 let private change (label: string) (current: string) (next: string) =
     value ("Current " + label) current @ value ("New " + label) next
@@ -163,14 +165,84 @@ let private patchMessage (root: string) (task: TaskModel) (patch: ContractPatch)
              @ items "New dependencies" dependencies
              @ (if removed.IsEmpty then [] else warning ("removes dependencies: " + (removed |> List.map oneLine |> String.concat ", ") + ".")))
     // These patches never require trusted confirmation.
+    | ContractPatch.RemoveGuard _
     | ContractPatch.AddAcceptanceCriterion _
     | ContractPatch.AddGuard _
-    | ContractPatch.RemoveGuard _
     | ContractPatch.AddWorkItem _ -> render root task "Apply this contract change?" []
+
+let private stateName (state: WorkItemState) =
+    match state with
+    | PendingWork -> "pending"
+    | ActiveWork -> "active"
+    | WaitingWork _ -> "waiting"
+    | BlockedWork _ -> "blocked"
+    | DoneWork -> "done"
+    | SkippedWork _ -> "skipped"
+
+let rec private workItemLines (depth: int) (entries: WorkItem list) =
+    entries
+    |> List.collect (fun entry ->
+        let owner =
+            match entry.Owner with
+            | Some owner -> $"; owner {oneLine owner.Role}"
+            | None -> ""
+
+        let dependencies =
+            if entry.DependsOn.IsEmpty then "" else "; after " + (entry.DependsOn |> List.map oneLine |> String.concat ", ")
+
+        let indent = String.replicate depth "  "
+
+        $"{indent}- {oneLine entry.Id} - {oneLine entry.Title} [{stateName entry.State}{dependencies}{owner}]"
+        :: workItemLines (depth + 1) entry.Children)
+
+let private planMessage (root: string) (task: TaskModel) (notApplicableExceptions: PlanException list) (waivedExceptions: PlanException list) =
+    let entries (exceptions: PlanException list) =
+        exceptions |> List.map (fun item -> $"{oneLine item.GuardId} - reason: {oneLine item.Reason}")
+
+    let notApplicable = entries notApplicableExceptions
+    let waived = entries waivedExceptions
+
+    let applicable =
+        task.Guards
+        |> List.filter (fun guard -> guard.Disposition = GuardDisposition.Applicable)
+        |> List.collect (fun guard -> guardDetails task guard.Id |> List.map (fun line -> "  " + line))
+
+    // Guards disposed before approval stay visible with their current disposition
+    // and the recorded Decision rationale; the approval does not change them.
+    let disposed =
+        task.Guards
+        |> List.collect (fun guard ->
+            let shown (state: string) (reference: string) =
+                let rationale =
+                    match task.Decisions |> List.tryFind (fun decision -> decision.Id = reference) with
+                    | Some decision -> $" - reason: {oneLine decision.Rationale}"
+                    | None -> ""
+
+                (guardDetails task guard.Id |> List.map (fun line -> "  " + line))
+                @ [ $"  Disposition: {state} by {oneLine reference}{rationale}" ]
+
+            match guard.Disposition with
+            | GuardDisposition.Applicable -> []
+            | GuardDisposition.NotApplicable reference -> shown "not applicable" reference
+            | GuardDisposition.Waived reference -> shown "waived" reference)
+
+    render
+        root task
+        "Approve execution plan?"
+        (contractContent task
+         @ [ ""; "Work items:" ]
+         @ (workItemLines 1 task.WorkItems)
+         @ [ ""; "Guards:" ]
+         @ (if applicable.IsEmpty then [ "  (none)" ] else applicable)
+         @ (if disposed.IsEmpty then [] else [ ""; "Already disposed (not part of this approval):" ] @ disposed)
+         @ items "Proposed not applicable" notApplicable
+         @ items "Proposed waived" waived
+         @ (if notApplicable.IsEmpty && waived.IsEmpty then [] else warning "the proposed guards will no longer be required for this task."))
 
 // operation names a command that never requires trusted confirmation; it is only a diagnostic label.
 let message (root: string) (operation: string) (task: TaskModel) (command: TaskCommand) : string =
     match command with
+    | ApprovePlan exceptions -> planMessage root task exceptions.NotApplicable exceptions.Waived
     | ApplyContractPatch (patch, _) -> patchMessage root task patch
     | ReopenTask request ->
         render
