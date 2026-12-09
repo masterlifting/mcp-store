@@ -7,11 +7,11 @@ format. The DTO task ID must equal the requested task-directory ID. An identity
 mismatch or an invalid schema fails closed without mutation; such files are not
 migrated or rewritten.
 
-Cleanup is limited to complete or aborted tasks and removes only
+Cleanup requires a complete task with a current terminal handoff and removes only
 the contents of `temp/`, preserving the empty directory when present. Archive
 requires a complete task, removes `temp/`, then moves the whole remaining task
 directory to `.tasks/archives/<TASK-ID>` without replacing an existing entry.
-Neither operation changes runtime bytes, lifecycle, or revision; archive is not
+Neither operation changes runtime bytes, complete state, or revision; archive is not
 looked up by active task operations.
 
 Identity is checked against the original task directory before archive; the move
@@ -32,13 +32,12 @@ does not claim protection against unrelated hostile filesystem writers.
 
 Use an authorized disposable project root, never real task data. Create eligible
 fixtures through supported Workflow operations; do not edit runtime files to
-manufacture lifecycle state (see [manual verification](Verification.md#native-user-confirmation-disposable-only)).
+manufacture complete state (see [manual verification](Verification.md#native-user-confirmation-disposable-only)).
 Verify the requested identity is checked before cleanup and archive, and that
 unrecognized-format and wrong-task copies reject without any byte changes. Then verify cleanup and repeat cleanup preserve runtime, scripts,
 and docs bytes; verify absent `temp/` succeeds. Verify archive moves the complete
-durable tree without `temp/`, preserves file hashes, rejects non-complete lifecycle and any occupied
+durable tree without `temp/`, preserves file hashes, rejects tasks without a current handoff and any occupied
 destination, and reports filesystem/access failures. Exercise unsafe nested
 links and observed file-in-use errors only where they can be created safely.
 Record unrun cases as unqualified; this document is guidance, not execution
-evidence. Aborted-task fixture coverage remains blocked until an eligible
-fixture is available through authorized ingress.
+evidence.
