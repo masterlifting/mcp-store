@@ -331,15 +331,21 @@ current revision before each `task_apply`.
 6. Complete work with a missing result and verify `CHECKLIST_INCOMPLETE` lists
    its missing criterion ID. Record it, edit a declared file, and verify
    `CHECKLIST_STALE` lists that criterion as stale. A file edit must not stale
-   criteria that do not declare it.
+   criteria that do not declare it. Read `task_get` and verify its
+   `checklistStatus` reports the current round's completeness, outcome, missing
+   and stale IDs; unscoped criteria require no Git observation.
 7. Change the contract/profile binding and verify all results for that mandate
    are stale. Register an identical criterion on another WorkItem and verify
-   its prior result carries forward. Check that a different mandate does not
-   reuse it.
+   no result carries forward from the other WorkItem. Same-WorkItem successor
+   rounds carry forward unchanged criteria; a different mandate does not reuse
+   results.
 8. Record a failed result referencing valid finding Evidence. Verify
    `complete-work` accepts the completed discovery result, but `complete-task`
    reports `CHECKLIST_FINDINGS_OPEN` until `supersede-evidence` dispositions
-   the finding. Confirm failed refs also block coverage Clean.
+   the finding. Confirm failed refs also block coverage Clean. After all
+   findings are dispositioned, make the latest round stale and expect
+   `complete-task` to deny with `CHECKLIST_STALE`; record fresh results on
+   the done WorkItem's latest round and verify `complete-task` succeeds.
 9. Try `removeWorkItem` on an item with checklist rounds; expect refusal.
 10. For rejected calls above, compare `runtime.json` bytes and `stateRevision`
     with the prior values; both must remain unchanged.

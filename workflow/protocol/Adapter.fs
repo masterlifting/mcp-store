@@ -52,6 +52,9 @@ let execute operation : Async<Result<TaskModel, RuntimeError>> =
     | ApplyTask request -> applyObserved request
     | ValidateTask request -> validateTask request.Root request.TaskId
 
+let executeGet (request: GetOperation) =
+    getTaskWithChecklistStatus request.Root request.TaskId (Some (WorkflowGit.observer request.Root))
+
 // Limiting prompts to canonical denials avoids changing routine Coordinator applies.
 let internal executeApplyWithTrustedConfirmation
     (request: ApplyOperation)

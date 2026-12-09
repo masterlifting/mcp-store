@@ -850,6 +850,37 @@ let private invokeTool (request: RequestContext<CallToolRequestParams>) (cancell
                     match projected with
                     | Ok value -> return succeed "projection" value
                     | Error error -> return failure error
+            elif name = "task_get" then
+                match parseOperation name arguments with
+                | Error message -> return failure (InvalidInput message)
+                | Ok (GetTask parsed) ->
+                    let! result = executeGet parsed
+                    match result with
+                    | Error error -> return failure error
+                    | Ok (task, statuses) ->
+                        let payload = JsonObject()
+                        payload["ok"] <- node true
+                        payload["task"] <- JsonNode.Parse(serialize task)
+                        if not statuses.IsEmpty then
+                            payload["checklistStatus"] <-
+                                JsonSerializer.SerializeToNode(
+                                    statuses
+                                    |> List.map (fun status ->
+                                        {| workItemId = status.WorkItemId
+                                           mandate = evidenceKindToString status.Mandate
+                                           completeness =
+                                            if status.Assessed = 0 then "none"
+                                            elif status.Missing.IsEmpty && status.Stale.IsEmpty then "complete"
+                                            else "partial"
+                                           outcome =
+                                            if not status.Failed.IsEmpty then "defects"
+                                            elif status.Assessed > 0 && status.Missing.IsEmpty && status.Stale.IsEmpty then "noDefects"
+                                            else "notAssessed"
+                                           missing = status.Missing
+                                           stale = status.Stale |})
+                                )
+                        return McpAdapter.result false payload
+                | Ok _ -> return failure (InternalFailure "invalid task_get operation")
             else
                 match parseOperation name arguments with
                 | Error message -> return failure (InvalidInput message)

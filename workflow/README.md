@@ -467,8 +467,8 @@ Operator procedure:
   wait/block then resume, or be registered on another Pending WorkItem.
 - Record with `record-checklist-results
   {workItemId, mandate, producerRole?, producerId?, results:[{id, outcome,
-  evidenceRefs?, reason?}]}`. The WorkItem must be Active, Waiting or Blocked
-  and have a current round. Each result ID must be unique and in that round.
+  evidenceRefs?, reason?}]}`. The WorkItem must be Active, Waiting, Blocked
+  or Done (re-verification) and have a current round. Each result ID must be unique and in that round.
   `passed` and `failed` need 1–16 valid Evidence refs; `notApplicable` needs a
   nonblank reason and no refs. Producer fields are asserted correlation only;
   eligibility is not enforced.
@@ -478,27 +478,35 @@ Operator procedure:
   observer before and after recording and stamps their identities. The binding
   covers live contract content, profile fingerprint and mandate. A change
   between observations rejects the call with `CHECKLIST_STALE`; retry it.
-- Evaluation uses the latest result for the same criterion definition and
-  mandate, including across WorkItems. Identical criteria carry forward;
-  changed file identity stales only criteria declaring that file. Binding
-  changes stale results; passed refs must remain valid Evidence. Mandates do
-  not share results. Failed results count as complete for discovery.
+- Evaluation uses the latest result for the same criterion definition within
+  the same WorkItem and mandate, so a resumed successor round carries forward
+  identical criteria; other WorkItems never share results. A changed file
+  identity stales only criteria declaring that file. Binding changes stale
+  results; passed refs must remain valid Evidence. Mandates do not share
+  results. Failed results count as complete for discovery.
 - `complete-work` requires a round for each applicable checklist guard and
   fresh current results for every criterion in each current round. It reports
   `CHECKLIST_REQUIRED`, `CHECKLIST_INCOMPLETE` or `CHECKLIST_STALE`, with
-  missing and stale criterion IDs distinguished. `complete-task` reports
-  `CHECKLIST_FINDINGS_OPEN` while a failed result's finding Evidence remains
-  valid; use `supersede-evidence` to disposition it. Failed refs also count as
-  open findings for coverage Clean gates. `removeWorkItem` is refused when it
-  has checklist rounds.
-- `task_get` shows stored checklist rounds in registration order, without
-  derived status. Accepted limits: only declared files are tracked; R1 does
-  not auto-invalidate for newly relevant undeclared files. R2 checks freshness
-  at current-round `complete-work`; completed rounds are history and
-  `complete-task` checks only open findings. R3 keeps criterion identity
-  stable, allows files only to grow, retains earlier IDs and has no edit,
-  withdrawal or round-withdrawal command. R4 exposes stored rounds without
-  derived status; denials list exact IDs.
+  missing and stale criterion IDs distinguished. `complete-task` re-checks the
+  latest round per WorkItem and mandate the same way (earlier rounds are
+  history); to recover, record fresh results on that round (allowed while the
+  WorkItem is done and the task is open). It
+  also reports `CHECKLIST_FINDINGS_OPEN` while a failed result's finding
+  Evidence remains valid; use `supersede-evidence` to disposition it. Failed
+  refs also count as open findings for coverage Clean gates. `removeWorkItem`
+  is refused when it has checklist rounds.
+- `task_get` returns the task and, when it has rounds, a `checklistStatus`
+  array with one entry per latest WorkItem/mandate round: `{workItemId,
+  mandate, completeness, outcome, missing, stale}`. Completeness is `none`,
+  `partial` or `complete`; outcome is `notAssessed`, `defects` or `noDefects`.
+  Scoped criteria are identified once through Git and an observer error fails
+  the read; unscoped rounds need no Git.
+- Accepted limits: R1 tracks only declared files, so a newly relevant
+  undeclared file invalidates nothing. R3 keeps criterion identity stable,
+  allows files only to grow, retains earlier IDs of the mandate in later rounds
+  and has no edit, withdrawal or round-withdrawal command. Results are stamped
+  with the live identities at submission; Workflow cannot prove which bytes the
+  producer read.
 
 ## MCP host
 
