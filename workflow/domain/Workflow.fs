@@ -197,6 +197,14 @@ type ChecklistRound =
       Criteria: ChecklistCriterion list
       Results: ChecklistResult list }
 
+type ChecklistRoundStatus =
+    { WorkItemId: string
+      Mandate: EvidenceKind
+      Missing: string list
+      Stale: string list
+      Failed: string list
+      Assessed: int }
+
 type GuardRequirement =
     | EvidenceRequired of EvidenceRequirement
     | CoverageRequired of CoverageRequirement
@@ -5456,6 +5464,36 @@ module private Domain =
         |> List.filter (fun record -> record.Validity = Valid)
         |> List.map (fun record -> record.Evidence.Id)
 
+    let latestChecklistRounds (task: TaskModel) : ChecklistRound list =
+        task.Checklists
+        |> List.distinctBy (fun round -> round.WorkItemId, round.Mandate)
+        |> List.map (fun round ->
+            task.Checklists
+            |> List.filter (fun current -> current.WorkItemId = round.WorkItemId && current.Mandate = round.Mandate)
+            |> List.last)
+
+    let private currentChecklistResult (task: TaskModel) (workItemId: string) (mandate: EvidenceKind) (criterion: ChecklistCriterion) =
+        task.Checklists
+        |> List.filter (fun round -> round.WorkItemId = workItemId && round.Mandate = mandate)
+        |> List.collect (fun round ->
+            round.Criteria
+            |> List.tryFind (fun candidate ->
+                candidate.Id = criterion.Id && Set.ofList candidate.Files = Set.ofList criterion.Files)
+            |> Option.map (fun _ -> round.Results |> List.filter (fun result -> result.CriterionId = criterion.Id))
+            |> Option.defaultValue [])
+        |> List.tryLast
+
+    let private checklistEvidenceLapsed (task: TaskModel) =
+        let valid = validEvidenceIds task
+
+        latestChecklistRounds task
+        |> List.exists (fun round ->
+            round.Criteria
+            |> List.exists (fun criterion ->
+                match currentChecklistResult task round.WorkItemId round.Mandate criterion with
+                | Some { Outcome = Passed refs } -> refs |> List.exists (fun reference -> not (List.contains reference valid))
+                | _ -> false))
+
     let private governedMandates (task: TaskModel) =
         coverageRequirements task |> List.map (fun (_, requirement) -> requirement.Mandate) |> List.distinct
 
@@ -5956,7 +5994,7 @@ module private Domain =
 
         let next = { task with WorkItems = workItems }
 
-        if not (isTaskOpen next) && not (canCompleteTask next) then
+        if not (isTaskOpen next) && (not (canCompleteTask next) || checklistEvidenceLapsed next) then
             archiveHandoff next
         else
             next
@@ -6485,26 +6523,14 @@ module private Domain =
                 |> ordinalSorted)
             |> Option.defaultValue []
         | CompleteWorkItem (id, _) when isTaskOpen task ->
-            task.Checklists
+            latestChecklistRounds task
             |> List.filter (fun round -> round.WorkItemId = id)
-            |> List.distinctBy _.Mandate
-            |> List.collect (fun round ->
-                task.Checklists
-                |> List.filter (fun current -> current.WorkItemId = id && current.Mandate = round.Mandate)
-                |> List.tryLast
-                |> Option.map (fun current -> current.Criteria |> List.collect _.Files)
-                |> Option.defaultValue [])
+            |> List.collect (fun round -> round.Criteria |> List.collect _.Files)
             |> List.distinct
             |> ordinalSorted
         | CompleteTask _ when isTaskOpen task ->
-            task.Checklists
-            |> List.distinctBy (fun round -> round.WorkItemId, round.Mandate)
-            |> List.collect (fun round ->
-                task.Checklists
-                |> List.filter (fun current -> current.WorkItemId = round.WorkItemId && current.Mandate = round.Mandate)
-                |> List.tryLast
-                |> Option.map (fun current -> current.Criteria |> List.collect _.Files)
-                |> Option.defaultValue [])
+            latestChecklistRounds task
+            |> List.collect (fun round -> round.Criteria |> List.collect _.Files)
             |> List.distinct
             |> ordinalSorted
         | _ -> []
@@ -6966,19 +6992,8 @@ module private Domain =
         }
         |> Result.mapError List.singleton
 
-    type ChecklistRoundStatus =
-        { WorkItemId: string
-          Mandate: EvidenceKind
-          Missing: string list
-          Stale: string list
-          Failed: string list
-          Assessed: int }
-
     let checklistRoundStatus (task: TaskModel) (files: FileIdentity list option) (workItemId: string) (mandate: EvidenceKind) : ChecklistRoundStatus option =
-        let rounds =
-            task.Checklists
-            |> List.filter (fun round -> round.WorkItemId = workItemId && round.Mandate = mandate)
-        match List.tryLast rounds with
+        match latestChecklistRounds task |> List.tryFind (fun round -> round.WorkItemId = workItemId && round.Mandate = mandate) with
         | None -> None
         | Some currentRound ->
             let valid = validEvidenceIds task
@@ -7006,17 +7021,7 @@ module private Domain =
             let statuses =
                 currentRound.Criteria
                 |> List.map (fun criterion ->
-                    let candidateResults =
-                        rounds
-                        |> List.collect (fun round ->
-                            round.Criteria
-                            |> List.tryFind (fun candidate ->
-                                candidate.Id = criterion.Id
-                                && Set.ofList candidate.Files = Set.ofList criterion.Files)
-                            |> Option.map (fun _ -> round.Results |> List.filter (fun result -> result.CriterionId = criterion.Id))
-                            |> Option.defaultValue [])
-                        |> List.tryLast
-                    match candidateResults with
+                    match currentChecklistResult task workItemId mandate criterion with
                     | None -> criterion.Id, true, false, false, false
                     | Some result when not (isFresh criterion result) -> criterion.Id, false, true, false, false
                     | Some result ->
@@ -7034,7 +7039,7 @@ module private Domain =
         match checklistRoundStatus task files workItemId mandate with
         | None -> None
         | Some status ->
-            let currentRound = task.Checklists |> List.filter (fun round -> round.WorkItemId = workItemId && round.Mandate = mandate) |> List.last
+            let currentRound = latestChecklistRounds task |> List.find (fun round -> round.WorkItemId = workItemId && round.Mandate = mandate)
             let detail = $"WorkItem '{workItemId}' {evidenceKindToString mandate} checklist: missing [{String.Join(',', status.Missing)}]; stale [{String.Join(',', status.Stale)}]"
 
             if currentRound.Criteria |> List.exists (fun criterion -> not criterion.Files.IsEmpty) && Option.isNone files then
@@ -7080,8 +7085,7 @@ module private Domain =
 
     // Final acceptance re-checks only the latest round per WorkItem and mandate; earlier rounds are history.
     let private latestChecklistError (task: TaskModel) (files: FileIdentity list option) : RuntimeError option =
-        task.Checklists
-        |> List.distinctBy (fun round -> round.WorkItemId, round.Mandate)
+        latestChecklistRounds task
         |> List.tryPick (fun round -> checklistRoundError task files round.WorkItemId round.Mandate)
 
     let private decideUngated (now: DateTimeOffset) (trustedContext: TrustedDecisionContext option) (observed: Observed) (task: TaskModel) command =
@@ -9223,27 +9227,13 @@ type internal CoverageObserver =
       Observe: TrackingBaseline -> Async<Result<Observation, RuntimeError>>
       Identify: string list -> Async<Result<FileIdentity list, RuntimeError>> }
 
-type ChecklistStatus =
-    { WorkItemId: string
-      Mandate: EvidenceKind
-      Missing: string list
-      Stale: string list
-      Failed: string list
-      Assessed: int }
-
-let internal getTaskWithChecklistStatus root id (observer: CoverageObserver option) : Async<Result<TaskModel * ChecklistStatus list, RuntimeError>> =
+let internal getTaskWithChecklistStatus root id (observer: CoverageObserver option) : Async<Result<TaskModel * ChecklistRoundStatus list, RuntimeError>> =
     async {
         let! loaded = getTask root id
         match loaded with
         | Error error -> return Error error
         | Ok task ->
-            let currentRounds =
-                task.Checklists
-                |> List.distinctBy (fun round -> round.WorkItemId, round.Mandate)
-                |> List.map (fun round ->
-                    task.Checklists
-                    |> List.filter (fun current -> current.WorkItemId = round.WorkItemId && current.Mandate = round.Mandate)
-                    |> List.last)
+            let currentRounds = Domain.latestChecklistRounds task
             let paths = currentRounds |> List.collect (fun round -> round.Criteria |> List.collect _.Files) |> List.distinct |> ordinalSorted
             let filesResult =
                 if paths.IsEmpty then async.Return(Ok None)
@@ -9260,13 +9250,6 @@ let internal getTaskWithChecklistStatus root id (observer: CoverageObserver opti
                         task,
                         currentRounds
                         |> List.choose (fun round -> Domain.checklistRoundStatus task files round.WorkItemId round.Mandate)
-                        |> List.map (fun status ->
-                            { WorkItemId = status.WorkItemId
-                              Mandate = status.Mandate
-                              Missing = status.Missing
-                              Stale = status.Stale
-                              Failed = status.Failed
-                              Assessed = status.Assessed })
                     )
     }
 

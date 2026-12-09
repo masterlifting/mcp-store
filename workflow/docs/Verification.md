@@ -346,6 +346,10 @@ current revision before each `task_apply`.
    findings are dispositioned, make the latest round stale and expect
    `complete-task` to deny with `CHECKLIST_STALE`; record fresh results on
    the done WorkItem's latest round and verify `complete-task` succeeds.
+   Also use E1 only as a passed checklist ref and E2 for the acceptance
+   criterion, complete the WorkItem and task, then `supersede-evidence E1`:
+   expect the task open and the handoff archived once. Record a fresh result
+   with valid Evidence on the done WorkItem's latest round and complete again.
 9. Try `removeWorkItem` on an item with checklist rounds; expect refusal.
 10. For rejected calls above, compare `runtime.json` bytes and `stateRevision`
     with the prior values; both must remain unchanged.

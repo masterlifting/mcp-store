@@ -493,7 +493,9 @@ Operator procedure:
   WorkItem is done and the task is open). It
   also reports `CHECKLIST_FINDINGS_OPEN` while a failed result's finding
   Evidence remains valid; use `supersede-evidence` to disposition it. Failed
-  refs also count as open findings for coverage Clean gates. `removeWorkItem`
+  refs also count as open findings for coverage Clean gates. Superseding Evidence
+  referenced by a latest-round `passed` result reopens a completed task and
+  archives its handoff once; re-verify on the done WorkItem. `removeWorkItem`
   is refused when it has checklist rounds.
 - `task_get` returns the task and, when it has rounds, a `checklistStatus`
   array with one entry per latest WorkItem/mandate round: `{workItemId,
