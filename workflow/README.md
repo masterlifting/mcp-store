@@ -19,6 +19,11 @@ ordinary operations. Task files written by 4.x producers (they carry
 `integrityReceipt`) are rejected this way, and 4.x producers cannot read tasks
 written by 5.0.0; recreate such tasks.
 
+Since 6.0.0 the sidecar has no `lifecycle` or `contractState` keys. A task is
+complete while it has a terminal handoff and Draft while `contractFingerprint`
+is empty; sidecars containing either removed key (all 5.x task files) are
+rejected and the task must be recreated.
+
 The task root permits only four entries: a regular `runtime.json` file and
 optional `docs/`, `scripts/`, and `temp/` directories. Their nested contents
 are opaque to ordinary task operations.
@@ -92,14 +97,14 @@ Preserve real data and immutable published artifacts.
 `task_get` returns the full task.
 
 `task_status` returns a compact, lenient projection (`validation: notChecked`):
-task ID, state and contract revisions, kind, profile, lifecycle, contract state,
-and counts by WorkItem state. It returns no task prose, history, evidence,
-decisions, or tree.
+task ID, state and contract revisions, kind, profile, and counts by WorkItem
+state (`pending`, `active`, `waiting`, `blocked`, `done`, `skipped`). It returns
+no task prose, history, evidence, decisions, or tree.
 
 `task_ready` requires strict registry-backed profile and contract validation. A
-valid Draft task is accepted; a missing, unknown, or drifted profile is rejected
-regardless of contract state. Contract fingerprint drift matters only after the
-task is baselined. It returns `validation: valid`, task ID and revisions, and the
+valid Draft task is accepted; a missing, unknown, or drifted profile is rejected.
+Contract fingerprint drift matters only after the task is baselined (has a
+recorded fingerprint); Draft has no recorded fingerprint. It returns `validation: valid`, task ID and revisions, and the
 pending WorkItems in tree order with `startable` and typed blockers. Blocker
 fields by type:
 
@@ -112,7 +117,8 @@ fields by type:
 - `denial`: `type` only; used when a start denial has no typed readiness
   blocker.
 
-Ancestor eligibility adds no dependency or guard checks on ancestors.
+Ancestor eligibility checks pending ancestors' `checklistRequired` guards.
+Other ancestor guards and dependencies are not checked.
 Pagination defaults to offset 0 and limit 25, accepts limits 1–100, evaluates
 eligibility only for the selected page, and shows at most 20 blockers per item
 while reporting totals, truncation, and the next offset. A projection reads one
@@ -128,11 +134,15 @@ case-folding, or aliasing. Profiles own their evidence-kind vocabulary, such as
 `task_apply` supports the closed work-item patch operations `addWorkItem`,
 `updateWorkItem`, `removeWorkItem`, and `setDependencies`. IDs and references
 are validated, dependency cycles and no-op changes are rejected, and removal is
-limited to an unreferenced pending leaf. Baselined changes that weaken existing
-obligations need trusted User authority and fail closed without it. Reopen
+limited to an unreferenced pending leaf without checklist rounds. Baselined
+changes that weaken existing obligations need trusted User authority and fail
+closed without it. Reopen
 accepts only the singleton target `task` for completed tasks, is
 Coordinator-authorized, preserves records, and does not change
-`contractRevision`; aborted and nonterminal tasks cannot be reopened.
+`contractRevision`. Every reopen path (explicit reopen, profile-drift reopen,
+and evidence invalidation that makes a complete task incomplete) archives the
+current handoff once into `completionHistory`. Reopen is Coordinator-authorized
+and asks no native confirmation.
 
 ### Plan approval
 
@@ -147,11 +157,11 @@ lists of `{guardId, reason}` entries. Each named guard must exist, be
 applicable, appear once, have a nonblank reason, and allow that disposition by
 its own policy (`explicitDecision:*` or `waivableBy:*`); invalid input fails
 before any prompt.
-It then asks one native User confirmation showing the current contract,
-WorkItems with dependencies and owners, applicable guards, guards already
-disposed before approval (with their disposition and Decision rationale; the
-approval does not change them), and the proposed exceptions with their reasons. A Draft whose profile changed is shown with the
-profile guards the same apply syncs. On approval one atomic write records a User
+It then asks one native User confirmation showing only
+`Approve the execution plan for <TASK-ID>?`. Before invoking it, consumers must
+display the full effective plan: contract, WorkItems, guards, exceptions with
+reasons and effects, and profile-drift guard sync. Workflow does not verify what
+was displayed. On approval one atomic write records a User
 `userDecision` targeting `planApproval:<taskId>`, baselines a Draft contract,
 and per exception adds a User `applicabilityDecision` or `waiverDecision` with
 the same confirmation reference and the reason as rationale, and sets the
@@ -163,6 +173,13 @@ later plan version.
 
 A started research task that is reclassified to execution is already baselined:
 further starts need `approve-plan`, which then does not re-baseline.
+
+Accepting an externally edited contract shows only
+`Accept the externally edited contract for <TASK-ID>?`; consumers must display
+the drifted contract before invoking it. Other baselined confirmations show
+only changed words (removed/added, with invisible differences escaped),
+removed/added dependencies, or (for weakening reclassification) changed values,
+reason, warning and added guards. Warnings remain visible.
 
 A task-target `evidenceRequired` guard with `independent: true` can never be
 satisfied, because independence is proven against a WorkItem owner. Authoring
@@ -412,7 +429,7 @@ expected; it fails closed instead of guessing.
 - Base is write-once; there is no rebaseline.
 - Stale receipts are only reported and ignored; there is no refresh command.
   Certified verdicts lapse only at accepted observed checkpoints, and `reopen`
-  remains the lifecycle path.
+  reopens a completed task when invalidation makes it incomplete.
 - `task_ready` cannot show staleness that no accepted checkpoint has persisted.
 - Only a single repository whose top level is the project root is supported;
   there is no rename pairing or non-Git mode.
@@ -423,12 +440,83 @@ expected; it fails closed instead of guessing.
 - Unchanged pre-existing worktree content is exempt from divergence, and later
   index or `HEAD` changes to it are not detected.
 
+## Checklists
+
+A checklist records WorkItem-local criteria frozen before work starts, per
+mandate. It is evidence of submitted results, not proof that the work is correct.
+Operator procedure:
+[Verification.md](docs/Verification.md#frozen-checklists-disposable-only).
+
+- `add-guard` / `addGuard` accepts `requirement: "checklistRequired"` with the
+  mandate in `kind`. It targets `workItem:<id>` at `beforeStart`; applicability
+  is `always` or `explicitDecision:user`, and waiver is `notWaivable` or
+  `waivableBy:user`. Producer role and independence are not supported. An
+  applicable guard without a registered round gives `task_ready` a `guard`
+  blocker and denies `start` with a `CHECKLIST_REQUIRED` prefix, including for
+  pending ancestors implicitly activated by start.
+- Register with `register-checklist
+  {workItemId, mandate, criteria:[{id, text, files?}]}`. The task must be open
+  and the WorkItem Pending. Supply 1–100 criteria, unique `C`-number IDs,
+  nonblank text, and repository-relative safe paths; duplicates, rooted paths,
+  `..`, `.git` segments and `:` are rejected. At most 32 distinct files are
+  allowed per round. Registration does not observe Git.
+- Criterion identity is per task and mandate: an existing ID keeps its text
+  and files may only grow; later rounds must retain all earlier IDs. Retire a
+  criterion with a `notApplicable` result. Identical re-registration of the
+  latest round on that WorkItem is rejected. More rounds may follow
+  wait/block then resume, or be registered on another Pending WorkItem.
+- Record with `record-checklist-results
+  {workItemId, mandate, producerRole?, producerId?, results:[{id, outcome,
+  evidenceRefs?, reason?}]}`. The WorkItem must be Active, Waiting, Blocked
+  or Done (re-verification) and have a current round. Each result ID must be unique and in that round.
+  `passed` and `failed` need 1–16 valid Evidence refs; `notApplicable` needs a
+  nonblank reason and no refs. Producer fields are asserted correlation only;
+  eligibility is not enforced.
+  Each call accepts at most 100 results; a task holds at most 50 rounds and a
+  round at most 1000 results (`CHECKLIST_INVALID` beyond those limits).
+- For scoped criteria, Workflow identifies declared files through the Git
+  observer before and after recording and stamps their identities. The binding
+  covers live contract content, profile fingerprint and mandate. A change
+  between observations rejects the call with `CHECKLIST_STALE`; retry it.
+- Evaluation uses the latest result for the same criterion definition within
+  the same WorkItem and mandate, so a resumed successor round carries forward
+  identical criteria; other WorkItems never share results. A changed file
+  identity stales only criteria declaring that file. Binding changes stale
+  results; passed refs must remain valid Evidence. Mandates do not share
+  results. Failed results count as complete for discovery.
+- `complete-work` requires a round for each applicable checklist guard and
+  fresh current results for every criterion in each current round. It reports
+  `CHECKLIST_REQUIRED`, `CHECKLIST_INCOMPLETE` or `CHECKLIST_STALE`, with
+  missing and stale criterion IDs distinguished. `complete-task` re-checks the
+  latest round per WorkItem and mandate the same way (earlier rounds are
+  history); to recover, record fresh results on that round (allowed while the
+  WorkItem is done and the task is open). It
+  also reports `CHECKLIST_FINDINGS_OPEN` while a failed result's finding
+  Evidence remains valid; use `supersede-evidence` to disposition it. Failed
+  refs also count as open findings for coverage Clean gates. Superseding Evidence
+  referenced by a latest-round `passed` result reopens a completed task and
+  archives its handoff once; re-verify on the done WorkItem. `removeWorkItem`
+  is refused when it has checklist rounds.
+- `task_get` returns the task and, when it has rounds, a `checklistStatus`
+  array with one entry per latest WorkItem/mandate round: `{workItemId,
+  mandate, completeness, outcome, missing, stale}`. Completeness is `none`,
+  `partial` or `complete`; outcome is `notAssessed`, `defects` or `noDefects`.
+  Scoped criteria are identified once through Git and an observer error fails
+  the read; unscoped rounds need no Git.
+- Accepted limits: R1 tracks only declared files, so a newly relevant
+  undeclared file invalidates nothing. R3 keeps criterion identity stable,
+  allows files only to grow, retains earlier IDs of the mandate in later rounds
+  and has no edit, withdrawal or round-withdrawal command. Results are stamped
+  with the live identities at submission; Workflow cannot prove which bytes the
+  producer read.
+
 ## MCP host
 
 The eight tools are served over stdio by the official MCP SDK through the shared
 [`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter; schemas,
 validation and payloads are unchanged. The runtime closure adds
-`ModelContextProtocol.Core.dll` and `Microsoft.Extensions.AI.Abstractions.dll`.
+`DiffPlex.dll`, `ModelContextProtocol.Core.dll` and
+`Microsoft.Extensions.AI.Abstractions.dll`.
 The protocol is pinned to `2025-11-25` because OpenCode prefers `2026-07-28`,
 whose multi-round-trip elicitation is unqualified. Accepted SDK differences:
 `initialize` always answers `2025-11-25`; capabilities are `tools.listChanged`

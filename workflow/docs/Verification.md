@@ -66,14 +66,15 @@ test a selected profile, supply its exact ID from the pinned catalog.
 
 On the disposable task, call `task_status` and verify it returns only
 `validation: notChecked`, `taskId`, `stateRevision`, `contractRevision`, `kind`,
-`profile`, `lifecycle`, `contractState`, and fixed WorkItem progress counts.
+`profile`, and fixed WorkItem progress counts (`pending`, `active`, `waiting`,
+`blocked`, `done`, `skipped`).
 Confirm no title/prose, history, evidence, decisions, or WorkItem tree is
 included. This status read is lenient and must not mutate the task.
 
 Call `task_ready` with no pagination arguments and verify strict registry-backed
 validation plus a tree-order `pending` list. Each item contains `workItemId`,
 `startable`, and typed blockers; confirm dependencies, guards, open questions,
-lifecycle, and ancestor state/question cases as available in disposable
+        `lifecycle`, and ancestor state/question cases as available in disposable
 fixtures. Missing, unknown, or drifted profiles must reject the read even when
 the task contract is Draft. A valid Draft research task with a valid profile
 remains startable; a Draft execution task shows `planApprovalRequired` until
@@ -154,7 +155,7 @@ completion (`add-evidence` requires `id`, `kind`, `source`, and `summary`;
 `{"type":"start","workItemId":"W1"}`,
 `{"type":"complete-work","workItemId":"W1","result":"Done","evidenceRefs":[]}`,
 and `{"type":"complete-task","state":"complete","evidenceSummary":"Manual fixture complete","next":"None"}`;
-read current state between writes. Once task lifecycle is `complete`, apply the
+read current state between writes. Once the task has a terminal handoff, apply the
 singleton task reopen without `decisionRef` (it auto-mints the matching
 Coordinator decision):
 
@@ -162,7 +163,7 @@ Coordinator decision):
 {"projectRoot":"<root>","taskId":"DEMO-1","expectedStateRevision":<current-stateRevision>,"command":{"type":"reopen","reason":"Resume coordinator lifecycle","targets":["task"]}}
 ```
 
-Expect lifecycle `open`, previous handoff archived, all records/history
+Expect the task to be open, previous handoff archived, all records/history
 retained, `stateRevision` +1, and unchanged `contractRevision`. Then add
 remediation and re-verification work using two separate `addWorkItem` patches;
 make the verification item depend on the remediation item. Confirm both are
@@ -170,7 +171,7 @@ pending, completed evidence/ownership/history remain unchanged, and the
 `contractRevision` is +1 per successful patch while the profile fingerprint is
 unchanged. A task-only reopen does not invalidate a completion requirement;
 Baselined remains Baselined. Reject mixed, duplicate, empty, nonterminal,
-aborted-task, and repeated reopen requests without persistence. Targeted reopen
+and repeated reopen requests without persistence. Targeted reopen
 is still subject to its invalidation requirement and authorization. Read and
 validate the reopened record, including historical reopen decision target
 decoding.
@@ -178,9 +179,7 @@ decoding.
 Attempt an obligation/scope amendment and a Baselined WorkItem weakening without
 trusted User authority; expect a fail-closed structured authority error with
 required authority/remediation details. Test a mixed dependency add/drop to
-confirm it is weakening. On an aborted fixture, verify singleton `task` reopen
-is rejected structurally before authorization; targeted remediation followed
-by re-verification is the supported composition. Do not perform a live cutover
+confirm it is weakening. Do not perform a live cutover
 or treat these instructions as executed verification evidence.
 
 ## Native User confirmation (disposable only)
@@ -226,6 +225,11 @@ requires separate exact operator authorization.
 
 ## Plan approval (disposable only)
 
+The native form shows only `Approve the execution plan for <TASK-ID>?`.
+Before invoking approval, the consumer displays the full effective plan:
+contract, WorkItems, guards, exceptions with reasons and effects, and any
+profile-drift guard sync. Workflow does not verify what was displayed.
+
 Use the isolated setup of the previous section. On a Draft execution task with
 two WorkItems (one depending on the other) and three task-design guards (one
 `explicitDecision:user`, one `waivableBy:user`, one `always`/`notWaivable`):
@@ -236,8 +240,7 @@ two WorkItems (one depending on the other) and three task-design guards (one
   the `always` guard, an unknown or repeated guard ID, a blank reason, or a waiver
   of a `notWaivable` guard fails with no prompt and no write.
 - `{"type":"approve-plan","notApplicable":[{"guardId":"G1","reason":"..."}],"waive":[{"guardId":"G2","reason":"..."}]}`
-  shows the `Approve execution plan?` form with the contract, WorkItem tree with
-  dependencies, guards and both proposed exceptions with their reasons. Decline:
+  shows the question-only form. Decline:
   bytes unchanged. Change the task during an open form, then accept: stale
   rejection, no write.
 - Accept on unchanged state: one revision increment, Baselined contract, a User
@@ -246,10 +249,6 @@ two WorkItems (one depending on the other) and three task-design guards (one
   reasons as rationale, and both dispositions set. `start` then succeeds; a
   repeated `approve-plan` is refused, and `track-changes` without `baseRef` is
   refused (`TRACKING_BASE_REQUIRED`).
-- On a Draft whose profile changed after creation, the form lists the guards the
-  apply will sync from the current profile.
-- On a Draft with a guard waived before approval, the form lists it under
-  `Already disposed` with its disposition and Decision rationale.
 - On another task, approve with an exception for an `explicitDecision:coordinator`
   guard: the disposition counts as satisfied and the task stays readable.
 - After approval, `addWorkItem`, evidence, a failed and retried verification and
@@ -260,6 +259,12 @@ two WorkItems (one depending on the other) and three task-design guards (one
 - In a Draft, removing a guard that a Decision references, directly or inside a
   `reopenTask:` target, is refused with no write; a baselined guard removal is
   refused as before.
+
+## Compact confirmations (disposable only)
+
+- Objective, scope, non-goal, criterion-text and WorkItem-title changes show only changed words (removed/added); invisible characters are escaped as `\uXXXX`.
+- Dependency changes show only removed and added dependencies; removal shows the removed member. Warnings are retained.
+- Weakening reclassification shows only changed values, reason, warning and added guards.
 
 ## Review coverage (disposable only)
 
@@ -298,5 +303,55 @@ record any mismatch as a producer finding rather than adjusting the expectation.
 19. Independence (AC-005): with distinct engineer `E` and reviewer `R` owners, expect `record-coverage` and the verdict from `R` to be accepted and the same from `E` to fail with `COVERAGE_PRODUCER_MISMATCH`. Give `R` an additional implementation WorkItem and expect `R` to be rejected. With two guards for the mandate, expect a producer to be accepted only when every guard accepts it.
 20. Empty scope (AC-006): with an empty inventory (baseline taken and no change), expect `task_coverage` `complete: false`, `complete-task` or a Clean `add-evidence` to fail with `COVERAGE_INCOMPLETE`, a single empty `record-coverage` to succeed, `complete: true` thereafter, and a second empty submission to fail with `COVERAGE_DUPLICATE_RECEIPT`. After a later content change, expect the old record to be reported stale and an empty submission with items present to fail with `COVERAGE_EMPTY_BATCH`.
 21. Deletion and recreation (AC-007): remove a file that exists at Base from the index (`git rm --cached`), recreate it in the working tree as an untracked file, and record complete coverage. Expect `COVERAGE_DIVERGENT` naming the path on the clean gate. Repeat with the deletion committed instead of staged. Expect `record-coverage` and a finding-only `complete-work` to still succeed. If the result differs, record the precise behavior as a known limit and regression evidence. Also verify that an unchanged pre-existing worktree file is not reported, and note that this does not prove its index or `HEAD` state.
+
+## Frozen checklists (disposable only)
+
+Use a disposable project root and candidate build. These are candidate
+instructions, not execution evidence. Start from a fresh task and read the
+current revision before each `task_apply`.
+
+1. Add a WorkItem checklist guard with `requirement: "checklistRequired"`,
+   `kind: "review"`, target `workItem:W1`, checkpoint `beforeStart`. Verify
+   `task_ready` shows a `guard` blocker and `start` is denied with
+   `CHECKLIST_REQUIRED`. Repeat when starting a child whose pending ancestor
+   has the unsatisfied guard.
+2. Verify guard validation rejects a task target, wrong checkpoint,
+   `minimumCount` other than 1, producer role or independence, coordinator
+   applicability/waiver policy. Confirm user-level allowed policies are
+   accepted.
+3. Try registration with a malformed criterion ID, duplicate ID, blank text,
+   rooted path, `..`, `.git` segment or `:`. Expect rejection and no write.
+4. Register criteria, then test changed text, dropped earlier criterion and
+   files that do not retain the earlier set. Each must fail. Identical
+   re-registration of the latest round on the same WorkItem must fail; adding
+   files while preserving identity must succeed.
+5. Try recording results before start; expect refusal. After start, verify
+   malformed `passed`/`failed` refs (empty, too many, or invalid Evidence),
+   and `notApplicable` with blank reason or any refs, are rejected.
+6. Complete work with a missing result and verify `CHECKLIST_INCOMPLETE` lists
+   its missing criterion ID. Record it, edit a declared file, and verify
+   `CHECKLIST_STALE` lists that criterion as stale. A file edit must not stale
+   criteria that do not declare it. Read `task_get` and verify its
+   `checklistStatus` reports the current round's completeness, outcome, missing
+   and stale IDs; unscoped criteria require no Git observation.
+7. Change the contract/profile binding and verify all results for that mandate
+   are stale. Register an identical criterion on another WorkItem and verify
+   no result carries forward from the other WorkItem. Same-WorkItem successor
+   rounds carry forward unchanged criteria; a different mandate does not reuse
+   results.
+8. Record a failed result referencing valid finding Evidence. Verify
+   `complete-work` accepts the completed discovery result, but `complete-task`
+   reports `CHECKLIST_FINDINGS_OPEN` until `supersede-evidence` dispositions
+   the finding. Confirm failed refs also block coverage Clean. After all
+   findings are dispositioned, make the latest round stale and expect
+   `complete-task` to deny with `CHECKLIST_STALE`; record fresh results on
+   the done WorkItem's latest round and verify `complete-task` succeeds.
+   Also use E1 only as a passed checklist ref and E2 for the acceptance
+   criterion, complete the WorkItem and task, then `supersede-evidence E1`:
+   expect the task open and the handoff archived once. Record a fresh result
+   with valid Evidence on the done WorkItem's latest round and complete again.
+9. Try `removeWorkItem` on an item with checklist rounds; expect refusal.
+10. For rejected calls above, compare `runtime.json` bytes and `stateRevision`
+    with the prior values; both must remain unchanged.
 
 Record each unrun case as unqualified.

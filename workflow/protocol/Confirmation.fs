@@ -3,6 +3,7 @@ module internal WorkflowConfirmation
 open System
 open System.Globalization
 open System.IO
+open DiffPlex
 open Workflow
 
 // Model-authored text must not forge prompt structure or hide content with control, format or separator characters.
@@ -39,6 +40,53 @@ let private items (label: string) (entries: string list) =
 
 let private warning (text: string) = [ ""; "Warning: " + text ]
 
+let private visible (fragment: string) =
+    if String.IsNullOrWhiteSpace fragment || clean fragment <> fragment then
+        fragment
+        |> Seq.map (fun character ->
+            let category = Char.GetUnicodeCategory character
+
+            if Char.IsWhiteSpace character
+               || category = UnicodeCategory.Control
+               || category = UnicodeCategory.Format
+               || category = UnicodeCategory.LineSeparator
+               || category = UnicodeCategory.ParagraphSeparator then
+                $"\\u{int character:X4}"
+            else
+                string character)
+        |> String.concat ""
+    else
+        oneLine fragment
+
+let private textDelta (label: string) (current: string) (next: string) : string list =
+    let differ = Differ()
+    let result = differ.CreateWordDiffs(current, next, false, [| ' '; '\n'; '\t' |])
+    let blocks = result.DiffBlocks
+
+    if blocks.Count = 0 then
+        [ ""; $"{label}: no textual change" ]
+    else
+        let removed (block: DiffPlex.Model.DiffBlock) =
+            if block.DeleteCountA > 0 then
+                Array.init block.DeleteCountA (fun index -> result.PiecesOld[block.DeleteStartA + index])
+                |> String.concat ""
+            else
+                ""
+
+        let added (block: DiffPlex.Model.DiffBlock) =
+            if block.InsertCountB > 0 then
+                Array.init block.InsertCountB (fun index -> result.PiecesNew[block.InsertStartB + index])
+                |> String.concat ""
+            else
+                ""
+
+        [ ""; $"{label} changes:" ]
+        @ (blocks
+           |> Seq.collect (fun block ->
+               [ if block.DeleteCountA > 0 then $"  - removed: \"{visible (removed block)}\""
+                 if block.InsertCountB > 0 then $"  + added: \"{visible (added block)}\"" ])
+           |> Seq.toList)
+
 let private producerDetails producerRole independent =
     let role =
         match producerRole with
@@ -65,10 +113,7 @@ let private criterionText (task: TaskModel) (id: string) =
     | Some criterion -> criterion.Text
     | None -> "(not found)"
 
-let private guardDetails (task: TaskModel) (id: string) =
-    match task.Guards |> List.tryFind (fun guard -> guard.Id = id) with
-    | None -> [ $"Guard: {oneLine id}" ]
-    | Some guard ->
+let private guardLines (task: TaskModel) (guard: Guard) =
         let target =
             match guard.Target with
             | GuardTarget.TaskTarget -> "the task"
@@ -85,21 +130,17 @@ let private guardDetails (task: TaskModel) (id: string) =
                 $"Requires: {requirement.MinimumCount} evidence of kind {oneLine (evidenceKindToString requirement.Kind)}{producerDetails requirement.ProducerRole requirement.RequireIndependentProducer}"
             | CoverageRequired requirement ->
                 $"Requires: a complete {oneLine (evidenceKindToString requirement.Mandate)} review of the tracked changes{producerDetails requirement.ProducerRole requirement.RequireIndependentProducer}"
+            | ChecklistRequired mandate ->
+                $"Requires a registered checklist of mandate {oneLine (evidenceKindToString mandate)} before start and current results before completion"
 
-        [ $"Guard: {oneLine id}"; $"Applies to: {oneLine target}, {checkpoint}"; requires ]
+        [ $"Guard: {oneLine guard.Id}"; $"Applies to: {oneLine target}, {checkpoint}"; requires ]
 
-let private reopenTarget (task: TaskModel) (target: ReopenTarget) =
-    match target with
-    | ReopenTarget.AcceptanceCriterionTarget id -> $"acceptance criterion {id}"
-    | ReopenTarget.WorkItemTarget id -> $"work item {workItemLabel task id}"
-    | ReopenTarget.GuardTarget id -> $"guard {id}"
-    | ReopenTarget.TaskTarget -> "the task itself"
+let private guardDetails (task: TaskModel) (id: string) =
+    match task.Guards |> List.tryFind (fun guard -> guard.Id = id) with
+    | None -> [ $"Guard: {oneLine id}" ]
+    | Some guard -> guardLines task guard
 
-let private contractContent (task: TaskModel) =
-    value "Objective" task.Objective
-    @ value "Scope" task.Scope
-    @ value "Non-goals" task.NonGoals
-    @ items "Acceptance criteria" (task.AcceptanceCriteria |> List.map (fun c -> $"{c.Id}: {c.Text}"))
+let private addedGuardLines (task: TaskModel) (guard: Guard) = guardLines task guard
 
 // Question, task, then the operation-specific body; warnings are separate lines before the closing question.
 let private render (root: string) (task: TaskModel) (question: string) (body: string list) =
@@ -110,9 +151,9 @@ let private render (root: string) (task: TaskModel) (question: string) (body: st
 
 let private patchMessage (root: string) (task: TaskModel) (patch: ContractPatch) =
     match patch with
-    | ContractPatch.SetObjective text -> render root task "Update task objective?" (change "objective" task.Objective text)
-    | ContractPatch.SetScope text -> render root task "Update task scope?" (change "scope" task.Scope text)
-    | ContractPatch.SetNonGoals text -> render root task "Update task non-goals?" (change "non-goals" task.NonGoals text)
+    | ContractPatch.SetObjective text -> render root task "Update task objective?" (textDelta "Objective" task.Objective text)
+    | ContractPatch.SetScope text -> render root task "Update task scope?" (textDelta "Scope" task.Scope text)
+    | ContractPatch.SetNonGoals text -> render root task "Update task non-goals?" (textDelta "Non-goals" task.NonGoals text)
     | ContractPatch.UpdateAcceptanceCriterion (id, text) ->
         let verified =
             task.AcceptanceCriteria
@@ -127,7 +168,7 @@ let private patchMessage (root: string) (task: TaskModel) (patch: ContractPatch)
             root task
             "Update acceptance criterion?"
             ([ $"Criterion: {oneLine id}" ]
-             @ change "text" (criterionText task id) text
+              @ textDelta "Text" (criterionText task id) text
              @ (if verified then warning "the criterion is verified; changing its text returns it to pending." else []))
     | ContractPatch.RemoveAcceptanceCriterion id ->
         render
@@ -142,7 +183,7 @@ let private patchMessage (root: string) (task: TaskModel) (patch: ContractPatch)
             | Some entry -> entry.Title
             | None -> "(not found)"
 
-        render root task "Update work item title?" ([ $"Work item: {oneLine id}" ] @ change "title" current title)
+        render root task "Update work item title?" ([ $"Work item: {oneLine id}" ] @ textDelta "Title" current title)
     | ContractPatch.RemoveWorkItem id ->
         render
             root task
@@ -156,13 +197,15 @@ let private patchMessage (root: string) (task: TaskModel) (patch: ContractPatch)
             | None -> []
 
         let removed = current |> List.filter (fun dependency -> not (List.contains dependency dependencies))
+        let added = dependencies |> List.filter (fun dependency -> not (List.contains dependency current))
+        let ordinal = List.sortWith (fun a b -> String.CompareOrdinal(a, b))
 
         render
             root task
             "Change work item dependencies?"
             ([ $"Work item: {workItemLabel task id |> oneLine}" ]
-             @ items "Current dependencies" current
-             @ items "New dependencies" dependencies
+             @ (if removed.IsEmpty then [] else items "Removed dependencies" (removed |> ordinal))
+             @ (if added.IsEmpty then [] else items "Added dependencies" (added |> ordinal))
              @ (if removed.IsEmpty then [] else warning ("removes dependencies: " + (removed |> List.map oneLine |> String.concat ", ") + ".")))
     // These patches never require trusted confirmation.
     | ContractPatch.RemoveGuard _
@@ -170,98 +213,17 @@ let private patchMessage (root: string) (task: TaskModel) (patch: ContractPatch)
     | ContractPatch.AddGuard _
     | ContractPatch.AddWorkItem _ -> render root task "Apply this contract change?" []
 
-let private stateName (state: WorkItemState) =
-    match state with
-    | PendingWork -> "pending"
-    | ActiveWork -> "active"
-    | WaitingWork _ -> "waiting"
-    | BlockedWork _ -> "blocked"
-    | DoneWork -> "done"
-    | SkippedWork _ -> "skipped"
-
-let rec private workItemLines (depth: int) (entries: WorkItem list) =
-    entries
-    |> List.collect (fun entry ->
-        let owner =
-            match entry.Owner with
-            | Some owner -> $"; owner {oneLine owner.Role}"
-            | None -> ""
-
-        let dependencies =
-            if entry.DependsOn.IsEmpty then "" else "; after " + (entry.DependsOn |> List.map oneLine |> String.concat ", ")
-
-        let indent = String.replicate depth "  "
-
-        $"{indent}- {oneLine entry.Id} - {oneLine entry.Title} [{stateName entry.State}{dependencies}{owner}]"
-        :: workItemLines (depth + 1) entry.Children)
-
-let private planMessage (root: string) (task: TaskModel) (notApplicableExceptions: PlanException list) (waivedExceptions: PlanException list) =
-    let entries (exceptions: PlanException list) =
-        exceptions |> List.map (fun item -> $"{oneLine item.GuardId} - reason: {oneLine item.Reason}")
-
-    let notApplicable = entries notApplicableExceptions
-    let waived = entries waivedExceptions
-
-    let applicable =
-        task.Guards
-        |> List.filter (fun guard -> guard.Disposition = GuardDisposition.Applicable)
-        |> List.collect (fun guard -> guardDetails task guard.Id |> List.map (fun line -> "  " + line))
-
-    // Guards disposed before approval stay visible with their current disposition
-    // and the recorded Decision rationale; the approval does not change them.
-    let disposed =
-        task.Guards
-        |> List.collect (fun guard ->
-            let shown (state: string) (reference: string) =
-                let rationale =
-                    match task.Decisions |> List.tryFind (fun decision -> decision.Id = reference) with
-                    | Some decision -> $" - reason: {oneLine decision.Rationale}"
-                    | None -> ""
-
-                (guardDetails task guard.Id |> List.map (fun line -> "  " + line))
-                @ [ $"  Disposition: {state} by {oneLine reference}{rationale}" ]
-
-            match guard.Disposition with
-            | GuardDisposition.Applicable -> []
-            | GuardDisposition.NotApplicable reference -> shown "not applicable" reference
-            | GuardDisposition.Waived reference -> shown "waived" reference)
-
-    render
-        root task
-        "Approve execution plan?"
-        (contractContent task
-         @ [ ""; "Work items:" ]
-         @ (workItemLines 1 task.WorkItems)
-         @ [ ""; "Guards:" ]
-         @ (if applicable.IsEmpty then [ "  (none)" ] else applicable)
-         @ (if disposed.IsEmpty then [] else [ ""; "Already disposed (not part of this approval):" ] @ disposed)
-         @ items "Proposed not applicable" notApplicable
-         @ items "Proposed waived" waived
-         @ (if notApplicable.IsEmpty && waived.IsEmpty then [] else warning "the proposed guards will no longer be required for this task."))
-
 // operation names a command that never requires trusted confirmation; it is only a diagnostic label.
-let message (root: string) (operation: string) (task: TaskModel) (command: TaskCommand) : string =
+let message (root: string) (operation: string) (task: TaskModel) (guardAdditions: Guard list) (command: TaskCommand) : string =
     match command with
-    | ApprovePlan exceptions -> planMessage root task exceptions.NotApplicable exceptions.Waived
+    | RegisterChecklist _
+    | RecordChecklistResults _
+    | ChecklistRegistered _
+    | ChecklistResultsRecorded _ -> operation
+    | ApprovePlan _ -> $"Approve the execution plan for {oneLine task.Id}?"
     | ApplyContractPatch (patch, _) -> patchMessage root task patch
-    | ReopenTask request ->
-        render
-            root task
-            "Reopen task?"
-            ([ $"Current state: {oneLine task.Lifecycle}" ]
-             @ items "Reopen" (request.Targets |> List.map (reopenTarget task))
-             @ value "Reason" request.Reason
-             @ (if task.Lifecycle = "aborted" then
-                    warning "the task was aborted; reopening reverses that terminal decision."
-                else
-                    []))
     | ReconcileContractDrift ReconciliationPlan.AcceptExternalContract ->
-        render
-            root task
-            "Accept externally changed task contract?"
-            ([ "The task contract differs from its recorded fingerprint. Current content:" ]
-             @ contractContent task
-             @ warning "approving makes this content the canonical contract.")
+        $"Accept the externally edited contract for {oneLine task.Id}?"
     | ReclassifyTask request ->
         let kind (candidate: Kind) =
             match candidate with
@@ -271,9 +233,10 @@ let message (root: string) (operation: string) (task: TaskModel) (command: TaskC
         render
             root task
             "Reclassify task?"
-            (change "kind" (kind task.Kind) (request.Kind |> Option.defaultValue task.Kind |> kind)
-             @ change "profile" task.Profile (request.Profile |> Option.defaultValue task.Profile)
+            ((if request.Kind |> Option.exists ((<>) task.Kind) then change "kind" (kind task.Kind) (request.Kind |> Option.defaultValue task.Kind |> kind) else [])
+             @ (if request.Profile |> Option.exists ((<>) task.Profile) then change "profile" task.Profile (request.Profile |> Option.defaultValue task.Profile) else [])
              @ value "Reason" request.Reason
+             @ (if guardAdditions.IsEmpty then [] else [ ""; "Guards added:" ] @ (guardAdditions |> List.collect (addedGuardLines task)))
              @ warning "this reclassification weakens the task's requirements.")
     | MarkGuardNotApplicable (id, _) ->
         render
@@ -284,6 +247,7 @@ let message (root: string) (operation: string) (task: TaskModel) (command: TaskC
         render root task "Waive guard?" (guardDetails task id @ warning "the guard's required evidence or coverage will be waived.")
     // Commands below never require trusted confirmation.
     | ReconcileContractDrift (ReconciliationPlan.RestoreCanonicalContract _)
+    | ReopenTask _
     | StartWorkItem _
     | CompleteWorkItem _
     | WaitWorkItem _

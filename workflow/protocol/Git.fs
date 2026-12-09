@@ -475,6 +475,15 @@ let private identify
         return Map.ofList (regularIdentities @ linkIdentities @ missing)
     }
 
+let private identifyPaths (repository: Repository) (paths: string list) : Async<Result<FileIdentity list, RuntimeError>> =
+    asyncResult {
+        let! identities = identify repository (paths |> List.map (fun path -> path, ""))
+
+        return
+            paths
+            |> List.map (fun path -> ({ Path = path; ContentId = identities[path] }: FileIdentity))
+    }
+
 // Assume-unchanged, skip-worktree and unmerged entries hide or confuse edits, so they fail closed.
 let private rejectAmbiguousIndex (repository: Repository) : Async<Result<unit, RuntimeError>> =
     asyncResult {
@@ -765,4 +774,5 @@ let observer (root: string) : CoverageObserver =
         }
 
     { Capture = fun baseRef includes -> inRepository (fun repository -> capture repository baseRef includes)
-      Observe = fun baseline -> inRepository (fun repository -> observe repository baseline) }
+      Observe = fun baseline -> inRepository (fun repository -> observe repository baseline)
+      Identify = fun paths -> inRepository (fun repository -> identifyPaths repository paths) }

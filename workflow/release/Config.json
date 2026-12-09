@@ -1,8 +1,9 @@
 {
   "componentId": "workflow",
-  "version": "5.0.0",
+  "version": "6.0.0",
   "entryDll": "Mcp.Workflow.dll",
   "publishedFiles": [
+    "DiffPlex.dll",
     "FSharp.Core.dll",
     "Mcp.Workflow.deps.json",
     "Mcp.Workflow.dll",

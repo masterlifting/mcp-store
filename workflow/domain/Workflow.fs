@@ -172,9 +172,43 @@ type CoverageRequirement =
       ProducerRole: string option
       RequireIndependentProducer: bool }
 
+type ChecklistCriterion =
+    { Id: string
+      Text: string
+      Files: string list }
+
+type ChecklistOutcome =
+    | Passed of evidenceRefs: string list
+    | Failed of findingRefs: string list
+    | NotApplicableCriterion of reason: string
+
+type ChecklistResult =
+    { CriterionId: string
+      Outcome: ChecklistOutcome
+      Files: FileIdentity list
+      BindingId: string
+      ProducerRole: string option
+      ProducerId: string option
+      RecordedAt: DateTimeOffset }
+
+type ChecklistRound =
+    { WorkItemId: string
+      Mandate: EvidenceKind
+      Criteria: ChecklistCriterion list
+      Results: ChecklistResult list }
+
+type ChecklistRoundStatus =
+    { WorkItemId: string
+      Mandate: EvidenceKind
+      Missing: string list
+      Stale: string list
+      Failed: string list
+      Assessed: int }
+
 type GuardRequirement =
     | EvidenceRequired of EvidenceRequirement
     | CoverageRequired of CoverageRequirement
+    | ChecklistRequired of mandate: EvidenceKind
 
 type GuardTarget =
     | TaskTarget
@@ -436,9 +470,7 @@ type AuthorityMetadata =
       Target: DecisionTarget option
       DecisionRefStatus: DecisionRefStatus }
 
-// reopening request. Targets are non-empty and validated against the
-// task; authority follows the source lifecycle (Complete -> Coordinator/User,
-// Aborted -> User).
+// Reopen applies to a complete task and is Coordinator-authorized.
 type ReopenRequest =
     { Reason: string
       DecisionRef: DecisionRef option
@@ -537,11 +569,9 @@ type TaskModel =
       Objective: string
       Scope: string
       NonGoals: string
-      ContractState: ContractState
       ContractFingerprint: string
       ContractRevision: int
       StateRevision: int
-      Lifecycle: string
       Evidence: EvidenceRecord list
       AcceptanceCriteria: Acceptance list
       Guards: Guard list
@@ -558,7 +588,8 @@ type TaskModel =
       TerminalHandoff: TerminalHandoff option
       CompletionHistory: TerminalHandoff list
       Tracking: TrackingBaseline option
-      Coverage: CoverageRecord list }
+      Coverage: CoverageRecord list
+      Checklists: ChecklistRound list }
 
 type WorkItemCompletion =
     { Result: string
@@ -576,6 +607,18 @@ type CoverageSubmission =
       ProducerRole: string option
       ProducerId: string option
       Receipts: CoverageReceipt list }
+
+type ChecklistRegistration =
+    { WorkItemId: string
+      Mandate: EvidenceKind
+      Criteria: ChecklistCriterion list }
+
+type ChecklistSubmission =
+    { WorkItemId: string
+      Mandate: EvidenceKind
+      ProducerRole: string option
+      ProducerId: string option
+      Results: (string * ChecklistOutcome) list }
 
 // One guard exception proposed with the plan approval and the reason shown to the User.
 type PlanException = { GuardId: string; Reason: string }
@@ -647,9 +690,13 @@ type TaskCommand =
     // which turns them into the decide-produced events below.
     | TrackChanges of TrackChangesRequest
     | RecordCoverage of CoverageSubmission
+    | RegisterChecklist of ChecklistRegistration
+    | RecordChecklistResults of ChecklistSubmission
     | TrackingEstablished of TrackingBaseline
     | TrackingIncluded of string list
     | CoverageRecorded of CoverageRecord
+    | ChecklistRegistered of ChecklistRound
+    | ChecklistResultsRecorded of workItemId: string * mandate: EvidenceKind * results: ChecklistResult list
     // Decide-produced forms: a verdict stamped at its Clean gate, and the lapse of certified
     // verdicts whose binding or snapshot is no longer live.
     | EvidenceCertified of Evidence * VerdictStamp
@@ -675,7 +722,9 @@ type internal TrustedDecisionRequest =
       Target: DecisionTarget
       // The effective task (a drifted Draft already carries the profile guards the
       // apply will sync) lets the host render the confirmation; binding ignores it.
-      Task: TaskModel }
+      Task: TaskModel
+      // Profile guards the same apply adds; shown in the confirmation; binding ignores it.
+      GuardAdditions: Guard list }
 
 // Matching task state and command prevents stale confirmation reuse.
 let internal bindTrustedDecisionRequest
@@ -824,6 +873,25 @@ type CoverageRecordDto =
       Receipts: ReceiptDto list
       CreatedAt: string }
 
+type ChecklistCriterionDto = { Id: string; Text: string; Files: string list }
+
+type ChecklistResultDto =
+    { Id: string
+      Outcome: string
+      EvidenceRefs: string list
+      Reason: string
+      Files: FileIdentityDto list
+      BindingId: string
+      ProducerRole: string
+      ProducerId: string
+      RecordedAt: string }
+
+type ChecklistRoundDto =
+    { WorkItemId: string
+      Mandate: string
+      Criteria: ChecklistCriterionDto list
+      Results: ChecklistResultDto list }
+
 type TaskDto =
     { Id: string
       Title: string
@@ -834,11 +902,9 @@ type TaskDto =
       Objective: string
       Scope: string
       NonGoals: string
-      ContractState: string
       ContractFingerprint: string
       ContractRevision: int
       StateRevision: int
-      Lifecycle: string
       Evidence: EvidenceDto list
       AcceptanceCriteria: AcceptanceDto list
       Guards: GuardDto list
@@ -849,7 +915,8 @@ type TaskDto =
       TerminalHandoff: TerminalHandoffDto option
       CompletionHistory: TerminalHandoffDto list
       Tracking: TrackingDto option
-      Coverage: CoverageRecordDto list }
+      Coverage: CoverageRecordDto list
+      Checklists: ChecklistRoundDto list }
 
 type CreateRequest =
     { Id: string
@@ -869,6 +936,7 @@ let private decisionIdRegex = Regex("^D[0-9]+$", RegexOptions.CultureInvariant)
 let private questionIdRegex = Regex("^Q[0-9]+$", RegexOptions.CultureInvariant)
 let private profileIdRegex = Regex("^[a-z][a-z0-9-]*$", RegexOptions.CultureInvariant)
 let private capabilityIdRegex = Regex("^[A-Za-z][A-Za-z0-9_-]*$", RegexOptions.CultureInvariant)
+let private criterionIdRegex = Regex("^C[0-9]+$", RegexOptions.CultureInvariant)
 
 let private errorMessage error =
     match error with
@@ -902,17 +970,6 @@ let private parseKind (value: string) : Result<Kind, RuntimeError> =
     | "execution" -> Ok Execution
     | "research" -> Ok Research
     | _ -> Error (InvalidInput $"kind must be 'execution' or 'research'")
-
-let private contractStateToString state =
-    match state with
-    | Draft -> "draft"
-    | Baselined -> "baselined"
-
-let private parseContractState (value: string) : Result<ContractState, RuntimeError> =
-    match value with
-    | "draft" -> Ok Draft
-    | "baselined" -> Ok Baselined
-    | _ -> Error (InvalidInput "contract state must be 'draft' or 'baselined'")
 
 let internal evidenceKindToString (kind: EvidenceKind) =
     let (EvidenceKind.EvidenceKind value) = kind
@@ -963,8 +1020,6 @@ let private parseSkipDisposition value =
     | "notApplicable" -> Ok NotApplicable
     | "waived" -> Ok Waived
     | _ -> Error (InvalidInput "work item skip disposition is not recognized")
-
-let private lifecycleToString lifecycle = lifecycle
 
 let private taskId value = validateId "task id" idRegex value
 let private acceptanceId value = validateId "acceptance id" acceptanceIdRegex value
@@ -1294,6 +1349,22 @@ let private sha256Hex (value: string) =
 // out-of-band rewrite of prose or AC text changes it while AC state does not.
 let contractFingerprintOf (content: ContractContent) = sha256Hex (canonicalContract content)
 
+let isTaskOpen (task: TaskModel) = task.TerminalHandoff.IsNone
+
+// The fingerprint is the only phase record.
+let contractStateOf (task: TaskModel) = if task.ContractFingerprint = "" then Draft else Baselined
+
+let lifecycleName (task: TaskModel) = if isTaskOpen task then "open" else "complete"
+
+// Every reopen path archives the current handoff exactly once.
+let archiveHandoff (task: TaskModel) : TaskModel =
+    match task.TerminalHandoff with
+    | Some handoff ->
+        { task with
+            TerminalHandoff = None
+            CompletionHistory = task.CompletionHistory @ [ handoff ] }
+    | None -> task
+
 [<RequireQualifiedAccess>]
 module internal CoverageCodes =
     let observerUnavailable = "COVERAGE_OBSERVER_UNAVAILABLE"
@@ -1333,6 +1404,24 @@ module internal CoverageRules =
     let reviewObligationKey = "review"
 
 [<RequireQualifiedAccess>]
+module internal ChecklistCodes =
+    let required = "CHECKLIST_REQUIRED"
+    let invalid = "CHECKLIST_INVALID"
+    let incomplete = "CHECKLIST_INCOMPLETE"
+    let stale = "CHECKLIST_STALE"
+    let findingsOpen = "CHECKLIST_FINDINGS_OPEN"
+
+[<RequireQualifiedAccess>]
+module internal ChecklistRules =
+    let maxCriteria = 100
+    let maxFiles = 32
+    let maxRefs = 16
+    let maxText = 1000
+    let maxRounds = 50
+    let maxResults = 1000
+    let maxBatch = 100
+
+[<RequireQualifiedAccess>]
 module internal CoverageWire =
     let Path = "path"
     let ContentId = "contentId"
@@ -1361,6 +1450,16 @@ module internal CoverageWire =
     let Receipts = "receipts"
     let Tracking = "tracking"
     let Coverage = "coverage"
+    let Checklists = "checklists"
+    let WorkItemId = "workItemId"
+    let Criteria = "criteria"
+    let Results = "results"
+    let CriterionText = "text"
+    let Files = "files"
+    let Outcome = "outcome"
+    let EvidenceRefs = "evidenceRefs"
+    let RecordedAt = "recordedAt"
+    let CriterionId = "id"
     let Requirement = "requirement"
 
     [<Literal>]
@@ -1370,10 +1469,19 @@ module internal CoverageWire =
     let CoverageRequired = "coverageRequired"
 
     [<Literal>]
+    let ChecklistRequired = "checklistRequired"
+
+    [<Literal>]
     let Reviewed = "reviewed"
 
     [<Literal>]
     let NotApplicable = "notApplicable"
+
+    [<Literal>]
+    let Passed = "passed"
+
+    [<Literal>]
+    let Failed = "failed"
 
     [<Literal>]
     let Remaining = "remaining"
@@ -1447,10 +1555,12 @@ let private requirementParts (requirement: GuardRequirement) =
         1,
         value.ProducerRole |> Option.defaultValue "",
         value.RequireIndependentProducer
+    | ChecklistRequired mandate ->
+        CoverageWire.ChecklistRequired, evidenceKindToString mandate, 1, "", false
 
-// Evidence guards keep their historical canonical form; only coverage guards append the requirement name.
+// Evidence guards keep their historical canonical form; coverage and checklist guards append the requirement name.
 let private requirementTag (name: string) =
-    if name = CoverageWire.CoverageRequired then [ name ] else []
+    if name = CoverageWire.CoverageRequired || name = CoverageWire.ChecklistRequired then [ name ] else []
 
 let contractContentOf (task: TaskModel) : ContractContent =
     { Objective = task.Objective
@@ -1489,9 +1599,17 @@ let coverageBindingId (task: TaskModel) (mandate: EvidenceKind) (baselineId: str
         @ counted producers
     )
 
+// Results lapse when the contract, profile or mandate changes.
+let checklistBindingId (task: TaskModel) (mandate: EvidenceKind) =
+    canonicalHash
+        [ "checklist"
+          contractFingerprintOf (contractContentOf task)
+          task.ProfileFingerprint
+          evidenceKindToString mandate ]
+
 // drift is only meaningful once a baseline fingerprint is recorded.
 let contractDrift (task: TaskModel) : bool =
-    match task.ContractState with
+    match (contractStateOf task) with
     | Draft -> false
     | Baselined -> contractFingerprintOf (contractContentOf task) <> task.ContractFingerprint
 
@@ -2798,6 +2916,41 @@ module private Dto =
           Receipts = record.Receipts |> List.map receiptDto
           CreatedAt = record.CreatedAt.ToString("O") }
 
+    let private checklistDto (round: ChecklistRound) : ChecklistRoundDto =
+        let criteria =
+            round.Criteria
+            |> List.map (fun criterion ->
+                ({ Id = criterion.Id
+                   Text = criterion.Text
+                   Files = criterion.Files }: ChecklistCriterionDto))
+
+        let results =
+            round.Results
+            |> List.map (fun result ->
+                let outcome, evidenceRefs, reason =
+                    match result.Outcome with
+                    | Passed refs -> "passed", refs, ""
+                    | Failed refs -> "failed", refs, ""
+                    | NotApplicableCriterion text -> "notApplicable", [], text
+
+                ({ Id = result.CriterionId
+                   Outcome = outcome
+                   EvidenceRefs = evidenceRefs
+                   Reason = reason
+                   Files =
+                     result.Files
+                     |> List.map (fun (identity: FileIdentity) ->
+                         ({ Path = identity.Path; ContentId = identity.ContentId }: FileIdentityDto))
+                   BindingId = result.BindingId
+                   ProducerRole = result.ProducerRole |> Option.defaultValue ""
+                   ProducerId = result.ProducerId |> Option.defaultValue ""
+                   RecordedAt = result.RecordedAt.ToString("O") }: ChecklistResultDto))
+
+        ({ WorkItemId = round.WorkItemId
+           Mandate = evidenceKindToString round.Mandate
+           Criteria = criteria
+           Results = results }: ChecklistRoundDto)
+
     let fromDomain (task: TaskModel) =
         { Id = task.Id
           Title = task.Title
@@ -2808,11 +2961,9 @@ module private Dto =
           Objective = task.Objective
           Scope = task.Scope
           NonGoals = task.NonGoals
-          ContractState = contractStateToString task.ContractState
           ContractFingerprint = task.ContractFingerprint
           ContractRevision = task.ContractRevision
           StateRevision = task.StateRevision
-          Lifecycle = lifecycleToString task.Lifecycle
           Evidence = task.Evidence |> List.map evidenceDto
           AcceptanceCriteria = task.AcceptanceCriteria |> List.map acceptanceDto
           Guards = task.Guards |> List.map guardDto
@@ -2823,7 +2974,8 @@ module private Dto =
           TerminalHandoff = task.TerminalHandoff |> Option.map handoffDto
           CompletionHistory = task.CompletionHistory |> List.map handoffDto
           Tracking = task.Tracking |> Option.map trackingDto
-          Coverage = task.Coverage |> List.map coverageDto }
+          Coverage = task.Coverage |> List.map coverageDto
+          Checklists = task.Checklists |> List.map checklistDto }
 
     let private writeString (writer: Utf8JsonWriter) (name: string) (value: string) =
         writer.WriteString(name, value)
@@ -2877,11 +3029,9 @@ module private Dto =
         writeString writer "objective" dto.Objective
         writeString writer "scope" dto.Scope
         writeString writer "nonGoals" dto.NonGoals
-        writeString writer "contractState" dto.ContractState
         writeString writer "contractFingerprint" dto.ContractFingerprint
         writer.WriteNumber("contractRevision", dto.ContractRevision)
         writer.WriteNumber("stateRevision", dto.StateRevision)
-        writeString writer "lifecycle" dto.Lifecycle
         writer.WriteStartArray "evidence"
         for record in dto.Evidence do
             writer.WriteStartObject()
@@ -3031,6 +3181,51 @@ module private Dto =
                     writeString writer CoverageWire.Disposition receipt.Disposition
                     writeIfPresent CoverageWire.Reason receipt.Reason
                     writeStrings CoverageWire.Findings receipt.Findings
+                    writer.WriteEndObject()
+
+                writer.WriteEndArray()
+                writer.WriteEndObject()
+
+            writer.WriteEndArray()
+
+        if not dto.Checklists.IsEmpty then
+            writer.WriteStartArray CoverageWire.Checklists
+
+            for round in dto.Checklists do
+                writer.WriteStartObject()
+                writeString writer CoverageWire.WorkItemId round.WorkItemId
+                writeString writer CoverageWire.Mandate round.Mandate
+                writer.WriteStartArray CoverageWire.Criteria
+
+                for criterion in round.Criteria do
+                    writer.WriteStartObject()
+                    writeString writer CoverageWire.CriterionId criterion.Id
+                    writeString writer CoverageWire.CriterionText criterion.Text
+                    writeStrings CoverageWire.Files criterion.Files
+                    writer.WriteEndObject()
+
+                writer.WriteEndArray()
+                writer.WriteStartArray CoverageWire.Results
+
+                for result in round.Results do
+                    writer.WriteStartObject()
+                    writeString writer CoverageWire.CriterionId result.Id
+                    writeString writer CoverageWire.Outcome result.Outcome
+                    writeStrings CoverageWire.EvidenceRefs result.EvidenceRefs
+                    writeIfPresent CoverageWire.Reason result.Reason
+                    writer.WriteStartArray CoverageWire.Files
+
+                    for identity in result.Files do
+                        writer.WriteStartObject()
+                        writeString writer CoverageWire.Path identity.Path
+                        writeString writer CoverageWire.ContentId identity.ContentId
+                        writer.WriteEndObject()
+
+                    writer.WriteEndArray()
+                    writeString writer CoverageWire.BindingId result.BindingId
+                    writeIfPresent CoverageWire.ProducerRole result.ProducerRole
+                    writeIfPresent CoverageWire.ProducerId result.ProducerId
+                    writeString writer CoverageWire.RecordedAt result.RecordedAt
                     writer.WriteEndObject()
 
                 writer.WriteEndArray()
@@ -3481,6 +3676,63 @@ module private Dto =
                   CreatedAt = createdAt }
         }
 
+    let private parseChecklistCriterion element : Result<ChecklistCriterionDto, RuntimeError> =
+        result {
+            let! props = objectValue "checklist criterion" element
+            do! propertiesWithin "checklist criterion" [ CoverageWire.CriterionId; CoverageWire.CriterionText; CoverageWire.Files ] [] props
+            let! id = stringProperty CoverageWire.CriterionId props
+            let! text = stringProperty CoverageWire.CriterionText props
+            let! files = stringsProperty CoverageWire.Files props
+            return ({ Id = id; Text = text; Files = files }: ChecklistCriterionDto)
+        }
+
+    let private parseChecklistResult element : Result<ChecklistResultDto, RuntimeError> =
+        result {
+            let! props = objectValue "checklist result" element
+
+            do!
+                propertiesWithin
+                    "checklist result"
+                    [ CoverageWire.CriterionId; CoverageWire.Outcome; CoverageWire.EvidenceRefs; CoverageWire.Files; CoverageWire.BindingId; CoverageWire.RecordedAt ]
+                    [ CoverageWire.Reason; CoverageWire.ProducerRole; CoverageWire.ProducerId ]
+                    props
+
+            let! id = stringProperty CoverageWire.CriterionId props
+            let! outcome = stringProperty CoverageWire.Outcome props
+            let! evidenceRefs = stringsProperty CoverageWire.EvidenceRefs props
+            let! reason = optionalStringProperty CoverageWire.Reason props
+            let! filesJson = arrayProperty CoverageWire.Files props
+            let! files = filesJson |> List.map parseFileIdentity |> collectResults
+            let! bindingId = stringProperty CoverageWire.BindingId props
+            let! producerRole = optionalStringProperty CoverageWire.ProducerRole props
+            let! producerId = optionalStringProperty CoverageWire.ProducerId props
+            let! recordedAt = stringProperty CoverageWire.RecordedAt props
+
+            return
+                ({ Id = id
+                   Outcome = outcome
+                   EvidenceRefs = evidenceRefs
+                   Reason = reason
+                   Files = files
+                   BindingId = bindingId
+                   ProducerRole = producerRole
+                   ProducerId = producerId
+                   RecordedAt = recordedAt }: ChecklistResultDto)
+        }
+
+    let private parseChecklistRound element : Result<ChecklistRoundDto, RuntimeError> =
+        result {
+            let! props = objectValue "checklist round" element
+            do! propertiesWithin "checklist round" [ CoverageWire.WorkItemId; CoverageWire.Mandate; CoverageWire.Criteria; CoverageWire.Results ] [] props
+            let! workItemId = stringProperty CoverageWire.WorkItemId props
+            let! mandate = stringProperty CoverageWire.Mandate props
+            let! criteriaJson = arrayProperty CoverageWire.Criteria props
+            let! criteria = criteriaJson |> List.map parseChecklistCriterion |> collectResults
+            let! resultsJson = arrayProperty CoverageWire.Results props
+            let! results = resultsJson |> List.map parseChecklistResult |> collectResults
+            return ({ WorkItemId = workItemId; Mandate = mandate; Criteria = criteria; Results = results }: ChecklistRoundDto)
+        }
+
     let private parseTask (json: string) =
         try
             use document = JsonDocument.Parse(json, JsonDocumentOptions(CommentHandling = JsonCommentHandling.Disallow, AllowTrailingCommas = false))
@@ -3490,10 +3742,10 @@ module private Dto =
                     propertiesWithin
                         "task"
                         [ "id"; "title"; "created"; "kind"; "profile"; "profileFingerprint";
-                          "objective"; "scope"; "nonGoals"; "contractState"; "contractFingerprint";
-                          "contractRevision"; "stateRevision"; "lifecycle"; "evidence"; "acceptanceCriteria";
+                          "objective"; "scope"; "nonGoals"; "contractFingerprint";
+                          "contractRevision"; "stateRevision"; "evidence"; "acceptanceCriteria";
                           "guards"; "profileGuardKeys"; "decisions"; "questions"; "workItems"; "completionHistory" ]
-                        [ "terminalHandoff"; CoverageWire.Tracking; CoverageWire.Coverage ]
+                        [ "terminalHandoff"; CoverageWire.Tracking; CoverageWire.Coverage; CoverageWire.Checklists ]
                         props
                 let! id = stringProperty "id" props
                 let! title = stringProperty "title" props
@@ -3504,11 +3756,9 @@ module private Dto =
                 let! objective = stringProperty "objective" props
                 let! scope = stringProperty "scope" props
                 let! nonGoals = stringProperty "nonGoals" props
-                let! contractState = stringProperty "contractState" props
                 let! contractFingerprint = stringProperty "contractFingerprint" props
                 let! contractRevision = intProperty "contractRevision" props
                 let! stateRevision = intProperty "stateRevision" props
-                let! lifecycle = stringProperty "lifecycle" props
                 let! evidenceJson = arrayProperty "evidence" props
                 let! acceptanceJson = arrayProperty "acceptanceCriteria" props
                 let! workItemsJson = arrayProperty "workItems" props
@@ -3533,6 +3783,12 @@ module private Dto =
                     | Some value when value.ValueKind <> JsonValueKind.Array ->
                         Error (InvalidInput $"property '{CoverageWire.Coverage}' must be an array")
                     | Some value -> value.EnumerateArray() |> Seq.toList |> List.map parseCoverageRecord |> collectResults
+                let! checklists =
+                    match tryProperty CoverageWire.Checklists props with
+                    | None -> Ok []
+                    | Some value when value.ValueKind <> JsonValueKind.Array ->
+                        Error (InvalidInput $"property '{CoverageWire.Checklists}' must be an array")
+                    | Some value -> value.EnumerateArray() |> Seq.toList |> List.map parseChecklistRound |> collectResults
                 let! evidence = evidenceJson |> List.map parseEvidence |> collectResults
                 let! acceptanceCriteria = acceptanceJson |> List.map parseAcceptance |> collectResults
                 let! guards = guardsJson |> List.map parseGuard |> collectResults
@@ -3549,11 +3805,9 @@ module private Dto =
                       Objective = objective
                       Scope = scope
                       NonGoals = nonGoals
-                      ContractState = contractState
                       ContractFingerprint = contractFingerprint
                       ContractRevision = contractRevision
                       StateRevision = stateRevision
-                      Lifecycle = lifecycle
                       Evidence = evidence
                       AcceptanceCriteria = acceptanceCriteria
                       Guards = guards
@@ -3564,7 +3818,8 @@ module private Dto =
                       TerminalHandoff = terminalHandoff
                       CompletionHistory = completionHistory
                       Tracking = tracking
-                      Coverage = coverage }
+                      Coverage = coverage
+                      Checklists = checklists }
             }
         with
         | :? JsonException as error -> Error (InvalidInput $"invalid JSON: {error.Message}")
@@ -4487,7 +4742,26 @@ module private Domain =
             let! checkpoint = parseGuardCheckpoint dto.Checkpoint
             let! origin = parseGuardOrigin dto.Origin
             let! requirement =
-                if dto.Requirement <> CoverageWire.EvidenceRequired && dto.Requirement <> CoverageWire.CoverageRequired then
+                if dto.Requirement = CoverageWire.ChecklistRequired then
+                    result {
+                        let! mandate = parseEvidenceKind dto.EvidenceKind
+
+                        match target with
+                        | WorkItemTarget _ when
+                            checkpoint = BeforeStart
+                            && dto.MinimumCount = 1
+                            && String.IsNullOrEmpty dto.ProducerRole
+                            && not dto.RequireIndependentProducer
+                            ->
+                            return ChecklistRequired mandate
+                        | _ ->
+                            return!
+                                Error (
+                                    InvalidInput
+                                        $"checklist guard '{dto.Id}' must target a WorkItem before start with minimumCount 1 and no producer constraints"
+                                )
+                    }
+                elif dto.Requirement <> CoverageWire.EvidenceRequired && dto.Requirement <> CoverageWire.CoverageRequired then
                     Error (InvalidInput $"guard '{dto.Id}' has an unsupported requirement")
                 else
                     result {
@@ -4782,6 +5056,88 @@ module private Domain =
                    CreatedAt = createdAt }: CoverageRecord)
         }
 
+    let private checklistFromDto (taskIdText: string) (dto: ChecklistRoundDto) : Result<ChecklistRound, RuntimeError> =
+        result {
+            let! mandate = parseEvidenceKind dto.Mandate
+            let! workItemId = nonEmpty "checklist WorkItem" dto.WorkItemId
+            if dto.Criteria.IsEmpty || dto.Criteria.Length > ChecklistRules.maxCriteria then
+                return! Error(InvalidInput $"checklist WorkItem '{workItemId}' must have 1..{ChecklistRules.maxCriteria} criteria")
+
+            let! criteria =
+                dto.Criteria
+                |> List.map (fun criterion ->
+                    result {
+                        if not (criterionIdRegex.IsMatch criterion.Id) then
+                            return! Error(InvalidInput $"checklist WorkItem '{workItemId}' has invalid criterion '{criterion.Id}'")
+
+                        let! text = nonEmpty $"checklist criterion '{criterion.Id}' text" criterion.Text
+                        if text.Length > ChecklistRules.maxText then
+                            return! Error(InvalidInput $"checklist criterion '{criterion.Id}' text exceeds {ChecklistRules.maxText} characters")
+
+                        let! files = criterion.Files |> List.map (normalizeIncludePath taskIdText) |> collectResults
+                        if files <> criterion.Files || not (allDistinct files) then
+                            return! Error(InvalidInput $"checklist criterion '{criterion.Id}' files must be normalized and unique")
+
+                        return ({ Id = criterion.Id; Text = text; Files = files }: ChecklistCriterion)
+                    })
+                |> collectResults
+
+            if not (allDistinct (criteria |> List.map _.Id)) then
+                return! Error(InvalidInput $"checklist WorkItem '{workItemId}' has duplicate criterion IDs")
+
+            if (criteria |> List.collect _.Files |> Set.ofList |> Set.count) > ChecklistRules.maxFiles then
+                return! Error(InvalidInput $"checklist WorkItem '{workItemId}' exceeds {ChecklistRules.maxFiles} distinct files")
+
+            if dto.Results.Length > ChecklistRules.maxResults then
+                return! Error(InvalidInput $"checklist WorkItem '{workItemId}' exceeds {ChecklistRules.maxResults} results")
+
+            let! results =
+                dto.Results
+                |> List.map (fun item ->
+                    result {
+                        if not (criteria |> List.exists (fun criterion -> criterion.Id = item.Id)) then
+                            return! Error(InvalidInput $"checklist WorkItem '{workItemId}' result names unknown criterion '{item.Id}'")
+
+                        let! outcome =
+                            match item.Outcome with
+                            | CoverageWire.Passed
+                            | CoverageWire.Failed ->
+                                result {
+                                    if item.EvidenceRefs.IsEmpty || item.EvidenceRefs.Length > ChecklistRules.maxRefs then
+                                        return! Error(InvalidInput $"checklist criterion '{item.Id}' requires 1..{ChecklistRules.maxRefs} evidence refs")
+                                    let! refs = item.EvidenceRefs |> List.map evidenceId |> collectResults
+                                    return if item.Outcome = CoverageWire.Passed then Passed refs else Failed refs
+                                }
+                            | CoverageWire.NotApplicable when not (String.IsNullOrWhiteSpace item.Reason) && item.Reason.Length <= ChecklistRules.maxText && item.EvidenceRefs.IsEmpty ->
+                                Ok(NotApplicableCriterion item.Reason)
+                            | _ -> Error(InvalidInput $"checklist criterion '{item.Id}' has an invalid outcome")
+
+                        let! files = item.Files |> List.map fileIdentityFromDto |> collectResults
+                        let! producerRole = optionalNonEmpty "checklist producerRole" (presentOrNone item.ProducerRole)
+                        let! producerId = optionalNonEmpty "checklist producerId" (presentOrNone item.ProducerId)
+
+                        if not (bindingIdRegex.IsMatch item.BindingId) then
+                            return! Error(InvalidInput $"checklist criterion '{item.Id}' has malformed bindingId")
+
+                        let! recordedAt =
+                            match DateTimeOffset.TryParse(item.RecordedAt, Globalization.CultureInfo.InvariantCulture, Globalization.DateTimeStyles.RoundtripKind) with
+                            | true, value -> Ok value
+                            | false, _ -> Error(InvalidInput $"checklist criterion '{item.Id}' recordedAt must be an ISO-8601 timestamp")
+
+                        return
+                            ({ CriterionId = item.Id
+                               Outcome = outcome
+                               Files = files
+                               BindingId = item.BindingId
+                               ProducerRole = producerRole
+                               ProducerId = producerId
+                               RecordedAt = recordedAt }: ChecklistResult)
+                    })
+                |> collectResults
+
+            return ({ WorkItemId = workItemId; Mandate = mandate; Criteria = criteria; Results = results }: ChecklistRound)
+        }
+
     let private fromDtoCore (allowStoredUser: bool) (profiles: Map<string, EffectiveProfile>) (strictProfile: bool) (dto: TaskDto) =
         result {
             let! id = taskId dto.Id
@@ -4809,17 +5165,15 @@ module private Domain =
                 else
                     Ok()
 
-            let! contractState = parseContractState dto.ContractState
             let! contractFingerprint =
-                match contractState, dto.ContractFingerprint with
-                | Draft, "" -> Ok ""
-                | Draft, _ -> Error (InvalidInput "a draft contract cannot carry a recorded fingerprint")
-                | Baselined, value when not (String.IsNullOrWhiteSpace value) -> Ok value
-                | Baselined, _ -> Error (InvalidInput "a baselined contract requires a recorded fingerprint")
+                if dto.ContractFingerprint = "" then
+                    Ok ""
+                elif String.IsNullOrWhiteSpace dto.ContractFingerprint then
+                    Error (InvalidInput "a recorded contract fingerprint cannot be blank")
+                else
+                    Ok dto.ContractFingerprint
             if dto.ContractRevision < 1 || dto.StateRevision < 0 then
                 return! Error (InvalidInput "revision values are out of range")
-            if dto.Lifecycle <> "open" && dto.Lifecycle <> "complete" && dto.Lifecycle <> "aborted" then
-                return! Error (InvalidInput "lifecycle must be 'open', 'complete', or 'aborted'")
             let! evidence = dto.Evidence |> List.map evidenceFromDto |> collectResults
             let! acceptanceCriteria = dto.AcceptanceCriteria |> List.map acceptanceFromDto |> collectResults
             let! guards = dto.Guards |> List.map guardFromDto |> collectResults
@@ -4836,6 +5190,7 @@ module private Domain =
                 | None -> Ok None
                 | Some value -> trackingFromDto id value |> Result.map Some
             let! coverage = dto.Coverage |> List.map coverageFromDto |> collectResults
+            let! checklists = dto.Checklists |> List.map (checklistFromDto id) |> collectResults
             if acceptanceCriteria.IsEmpty then
                 return! Error (InvalidInput "a task requires at least one Acceptance Criterion")
             if workItems.IsEmpty then
@@ -4843,6 +5198,10 @@ module private Domain =
             let allItems = flattenItems workItems
             let allAcceptanceIds = acceptanceCriteria |> List.map _.Id
             let allWorkItemIds = allItems |> List.map _.Id
+            if checklists.Length > ChecklistRules.maxRounds then
+                return! Error(InvalidInput $"checklists must not exceed {ChecklistRules.maxRounds} rounds")
+            if checklists |> List.exists (fun round -> not (List.contains round.WorkItemId allWorkItemIds)) then
+                return! Error(InvalidInput "checklist references an unknown WorkItem")
             let allEvidenceIds = evidence |> List.map _.Evidence.Id
             let allGuardIds = guards |> List.map _.Id
             if (Set.ofList allAcceptanceIds).Count <> allAcceptanceIds.Length then
@@ -4930,11 +5289,9 @@ module private Domain =
                   Objective = dto.Objective
                   Scope = dto.Scope
                   NonGoals = dto.NonGoals
-                  ContractState = contractState
                   ContractFingerprint = contractFingerprint
                   ContractRevision = dto.ContractRevision
                   StateRevision = dto.StateRevision
-                  Lifecycle = dto.Lifecycle
                   Evidence = evidence
                   AcceptanceCriteria = acceptanceCriteria
                   Guards = guards
@@ -4945,7 +5302,8 @@ module private Domain =
                   TerminalHandoff = terminalHandoff
                   CompletionHistory = completionHistory
                   Tracking = tracking
-                  Coverage = coverage }
+                  Coverage = coverage
+                  Checklists = checklists }
 
             do! validateDecisionGraph task
             return task
@@ -5020,11 +5378,9 @@ module private Domain =
                   Objective = ""
                   Scope = ""
                   NonGoals = ""
-                  ContractState = Draft
                   ContractFingerprint = ""
                   ContractRevision = 1
                   StateRevision = 0
-                  Lifecycle = "open"
                   Evidence = []
                   AcceptanceCriteria = acceptanceCriteria
                   Guards = materialized |> List.map _.Guard
@@ -5038,7 +5394,8 @@ module private Domain =
                   TerminalHandoff = None
                   CompletionHistory = []
                   Tracking = None
-                  Coverage = [] }
+                  Coverage = []
+                  Checklists = [] }
 
             do! validateDecisionGraph task
             return task
@@ -5107,14 +5464,67 @@ module private Domain =
         |> List.filter (fun record -> record.Validity = Valid)
         |> List.map (fun record -> record.Evidence.Id)
 
+    let latestChecklistRounds (task: TaskModel) : ChecklistRound list =
+        task.Checklists
+        |> List.distinctBy (fun round -> round.WorkItemId, round.Mandate)
+        |> List.map (fun round ->
+            task.Checklists
+            |> List.filter (fun current -> current.WorkItemId = round.WorkItemId && current.Mandate = round.Mandate)
+            |> List.last)
+
+    let private currentChecklistResult (task: TaskModel) (workItemId: string) (mandate: EvidenceKind) (criterion: ChecklistCriterion) =
+        task.Checklists
+        |> List.filter (fun round -> round.WorkItemId = workItemId && round.Mandate = mandate)
+        |> List.collect (fun round ->
+            round.Criteria
+            |> List.tryFind (fun candidate ->
+                candidate.Id = criterion.Id && Set.ofList candidate.Files = Set.ofList criterion.Files)
+            |> Option.map (fun _ -> round.Results |> List.filter (fun result -> result.CriterionId = criterion.Id))
+            |> Option.defaultValue [])
+        |> List.tryLast
+
+    let private checklistEvidenceLapsed (task: TaskModel) =
+        let valid = validEvidenceIds task
+
+        latestChecklistRounds task
+        |> List.exists (fun round ->
+            round.Criteria
+            |> List.exists (fun criterion ->
+                match currentChecklistResult task round.WorkItemId round.Mandate criterion with
+                | Some { Outcome = Passed refs } -> refs |> List.exists (fun reference -> not (List.contains reference valid))
+                | _ -> false))
+
     let private governedMandates (task: TaskModel) =
         coverageRequirements task |> List.map (fun (_, requirement) -> requirement.Mandate) |> List.distinct
 
     let private findingIdsOf (task: TaskModel) (mandate: EvidenceKind) =
-        task.Coverage
-        |> List.filter (fun record -> record.Mandate = mandate)
-        |> List.collect (fun record -> record.Receipts |> List.collect (fun receipt -> receipt.Findings))
+        let coverageFindings =
+            task.Coverage
+            |> List.filter (fun record -> record.Mandate = mandate)
+            |> List.collect (fun record -> record.Receipts |> List.collect (fun receipt -> receipt.Findings))
+
+        let checklistFindings =
+            task.Checklists
+            |> List.filter (fun round -> round.Mandate = mandate)
+            |> List.collect _.Results
+            |> List.collect (fun result ->
+                match result.Outcome with
+                | Failed refs -> refs
+                | _ -> [])
+
+        coverageFindings @ checklistFindings |> List.distinct
+
+    let private openChecklistFindings (task: TaskModel) =
+        let valid = validEvidenceIds task
+
+        task.Checklists
+        |> List.collect _.Results
+        |> List.collect (fun result ->
+            match result.Outcome with
+            | Failed refs -> refs
+            | _ -> [])
         |> List.distinct
+        |> List.filter (fun reference -> List.contains reference valid)
 
     let private attachedRecords (task: TaskModel) (references: string list) =
         references
@@ -5238,6 +5648,11 @@ module private Domain =
                             && record.Mandate = requirement.Mandate
                             && record.BindingId = bindingId
                             && producerEligible task requirement.Mandate record.ProducerRole record.ProducerId))
+            | ChecklistRequired mandate ->
+                match guard.Target with
+                | WorkItemTarget targetId ->
+                    task.Checklists |> List.exists (fun round -> round.WorkItemId = targetId && round.Mandate = mandate)
+                | TaskTarget -> false
 
     let private beforeStartGuards (task: TaskModel) (workItem: WorkItem) =
         task.Guards
@@ -5272,8 +5687,20 @@ module private Domain =
                     | Some target -> not (isTerminalState target.State)
                     | None -> true)
 
+            let ancestorChecklistGuards =
+                ancestorItems workItem.Id task.WorkItems
+                |> List.filter (fun ancestor -> ancestor.State = PendingWork)
+                |> List.collect (fun ancestor ->
+                    task.Guards
+                    |> List.filter (fun guard ->
+                        guard.Checkpoint = BeforeStart
+                        && guard.Target = WorkItemTarget ancestor.Id
+                        && (match guard.Requirement with
+                            | ChecklistRequired _ -> true
+                            | _ -> false)))
+
             let unmetGuards =
-                beforeStartGuards task workItem
+                (beforeStartGuards task workItem @ ancestorChecklistGuards)
                 |> List.filter (fun guard -> not (guardSatisfied task guard))
                 |> List.map (fun guard -> UnmetGuard guard.Id)
 
@@ -5301,14 +5728,20 @@ module private Domain =
             if reasons.IsEmpty then Ready else NotReady reasons
         | _ -> NotReady [ WorkItemNotPending ]
 
-    let private describeReadiness reasons =
+    let private describeReadiness (task: TaskModel) reasons =
         reasons
         |> List.map (fun reason ->
             match reason with
             | PlanApprovalRequired -> "planApprovalRequired: the execution plan needs approve-plan before work starts"
             | WorkItemNotPending -> "work item is not pending"
             | UnmetDependency id -> $"dependency '{id}' is not satisfied"
-            | UnmetGuard id -> $"guard '{id}' is not satisfied"
+            | UnmetGuard id ->
+                match task.Guards |> List.tryFind (fun guard -> guard.Id = id) with
+                | Some guard ->
+                    match guard.Requirement with
+                    | ChecklistRequired _ -> $"{ChecklistCodes.required}: guard '{id}' needs a registered checklist"
+                    | _ -> $"guard '{id}' is not satisfied"
+                | None -> $"guard '{id}' is not satisfied"
             | TrackingRequired id -> $"{CoverageCodes.trackingRequired}: coverage guard '{id}' needs track-changes before work starts"
             | MandateRequired id ->
                 $"{CoverageCodes.noGuard}: review obligation '{id}' needs an applicable beforeComplete coverage guard on a review WorkItem"
@@ -5318,13 +5751,13 @@ module private Domain =
     let private startEligibility (task: TaskModel) (id: string) =
         match findWorkItem id task.WorkItems with
         | None -> Error(NotFound $"WorkItem '{id}' was not found")
-        | Some _ when task.Lifecycle <> "open" -> Error(InvalidTransition "a complete task cannot start work")
+        | Some _ when not (isTaskOpen task) -> Error(InvalidTransition "a complete task cannot start work")
         | Some item when item.State <> PendingWork ->
             Error(InvalidTransition $"WorkItem '{id}' must be pending before it starts")
         | Some item ->
             match readiness task item with
             | NotReady reasons ->
-                Error(InvalidTransition $"WorkItem '{id}' is not ready: {describeReadiness reasons}")
+                Error(InvalidTransition $"WorkItem '{id}' is not ready: {describeReadiness task reasons}")
             | Ready ->
                 match
                     ancestorItems id task.WorkItems
@@ -5408,6 +5841,16 @@ module private Domain =
 
                         let! producerRole = optionalNonEmpty "guard producerRole" value.ProducerRole
                         return CoverageRequired { value with ProducerRole = producerRole }
+                    }
+                | ChecklistRequired mandate ->
+                    result {
+                        if target = TaskTarget || spec.Checkpoint <> BeforeStart then
+                            return! Error(InvalidInput "a checklistRequired guard must target a WorkItem before start")
+                        if spec.Applicability <> Always && spec.Applicability <> ExplicitDecision MinimumAuthority.UserAuthority then
+                            return! Error(InvalidInput "a checklistRequired guard applicability must be always or explicitDecision:user")
+                        if spec.Waiver <> NotWaivable && spec.Waiver <> WaivableBy MinimumAuthority.UserAuthority then
+                            return! Error(InvalidInput "a checklistRequired guard waiver must be notWaivable or waivableBy:user")
+                        return ChecklistRequired mandate
                     }
             return { spec with Id = id; Target = target; Requirement = requirement }
         }
@@ -5496,18 +5939,11 @@ module private Domain =
                 else
                     guard)
 
-        let completionHistory =
-            match task.TerminalHandoff with
-            | Some handoff -> task.CompletionHistory @ [ handoff ]
-            | None -> task.CompletionHistory
-
-        { task with
-            Lifecycle = "open"
-            AcceptanceCriteria = acceptanceCriteria
-            WorkItems = applyItems task.WorkItems
-            Guards = guards
-            TerminalHandoff = None
-            CompletionHistory = completionHistory }
+        archiveHandoff
+            { task with
+                AcceptanceCriteria = acceptanceCriteria
+                WorkItems = applyItems task.WorkItems
+                Guards = guards }
 
     let private reopenInvalidWorkItems (task: TaskModel) =
         let rec apply (items: WorkItem list) =
@@ -5558,8 +5994,8 @@ module private Domain =
 
         let next = { task with WorkItems = workItems }
 
-        if next.Lifecycle = "complete" && not (canCompleteTask next) then
-            { next with Lifecycle = "open" }
+        if not (isTaskOpen next) && (not (canCompleteTask next) || checklistEvidenceLapsed next) then
+            archiveHandoff next
         else
             next
 
@@ -5787,9 +6223,13 @@ module private Domain =
                     let hasIncomingDependency =
                         flattenItems task.WorkItems
                         |> List.exists (fun candidate -> candidate.Id <> validId && List.contains validId candidate.DependsOn)
+                    let hasChecklistRounds =
+                        task.Checklists
+                        |> List.exists (fun round -> round.WorkItemId = validId)
                     if referencedByHistory then return! Error (InvalidTransition "a WorkItem referenced by historical decision targets cannot be removed")
                     elif referencedByPolicy then return! Error (InvalidTransition "a WorkItem referenced by a guard or question cannot be removed")
                     elif hasIncomingDependency then return! Error (InvalidTransition "a WorkItem with dependent WorkItems cannot be removed")
+                    elif hasChecklistRounds then return! Error (InvalidTransition "a WorkItem with registered checklist rounds cannot be removed")
                     else return ContractPatch.RemoveWorkItem validId
                 | _ -> return! Error (InvalidTransition "only a non-last, unowned, evidence-free pending leaf may be removed")
             }
@@ -5956,9 +6396,10 @@ module private Domain =
     // Adapter-captured facts are supplied beside the command, never inside it.
     type Observed =
         { Captured: TrackingBaseline option
-          Live: Observation option }
+          Live: Observation option
+          Files: FileIdentity list option }
 
-    let unobserved = { Captured = None; Live = None }
+    let unobserved = { Captured = None; Live = None; Files = None }
 
     let observerRequired =
         codedTransition CoverageCodes.observerUnavailable "this command needs a repository observation that was not provided"
@@ -5970,12 +6411,12 @@ module private Domain =
     // plan approval or a pre-5.0.0 baseline), so an implicit tracking base is
     // refused once the contract is baselined.
     let private workStarted (task: TaskModel) =
-        task.ContractState = Baselined || (flattenItems task.WorkItems |> List.exists (fun item -> item.State <> PendingWork))
+        (contractStateOf task) = Baselined || (flattenItems task.WorkItems |> List.exists (fun item -> item.State <> PendingWork))
 
     // Validates a track-changes request and returns the includes it contributes.
     let planTracking (task: TaskModel) (request: TrackChangesRequest) : Result<string list, RuntimeError> =
         result {
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 return! Error(InvalidTransition "a terminal task cannot change tracking")
 
             let! includes = request.Includes |> List.map (normalizeIncludePath task.Id) |> collectResults
@@ -6040,7 +6481,7 @@ module private Domain =
             |> List.filter (fun mandate -> findingIdsOf task mandate |> List.exists (fun finding -> List.contains finding references))
             |> List.map (fun mandate -> mandate, Discovery)
 
-        if task.Lifecycle <> "open" then
+        if not (isTaskOpen task) then
             []
         else
             match command with
@@ -6060,13 +6501,39 @@ module private Domain =
     // Resuming or completing work is observed once coverage is tracked, because a lapsed
     // certification must retire the work that relied on it at the same accepted write.
     let coverageObservationNeeded (task: TaskModel) command =
-        let tracked = task.Lifecycle = "open" && task.Tracking.IsSome && not (coverageRequirements task).IsEmpty
+        let tracked = isTaskOpen task && task.Tracking.IsSome && not (coverageRequirements task).IsEmpty
 
         match command with
         | RecordCoverage _ -> true
         | ResumeWorkItem _ -> tracked
         | CompleteWorkItem _ -> tracked || not (coverageGates task command).IsEmpty
         | _ -> not (coverageGates task command).IsEmpty
+
+    let checklistPathsNeeded (task: TaskModel) (command: TaskCommand) : string list =
+        match command with
+        | RecordChecklistResults submission ->
+            task.Checklists
+            |> List.filter (fun round -> round.WorkItemId = submission.WorkItemId && round.Mandate = submission.Mandate)
+            |> List.tryLast
+            |> Option.map (fun round ->
+                let ids = submission.Results |> List.map fst |> Set.ofList
+                round.Criteria
+                |> List.filter (fun criterion -> ids.Contains criterion.Id)
+                |> List.collect _.Files
+                |> ordinalSorted)
+            |> Option.defaultValue []
+        | CompleteWorkItem (id, _) when isTaskOpen task ->
+            latestChecklistRounds task
+            |> List.filter (fun round -> round.WorkItemId = id)
+            |> List.collect (fun round -> round.Criteria |> List.collect _.Files)
+            |> List.distinct
+            |> ordinalSorted
+        | CompleteTask _ when isTaskOpen task ->
+            latestChecklistRounds task
+            |> List.collect (fun round -> round.Criteria |> List.collect _.Files)
+            |> List.distinct
+            |> ordinalSorted
+        | _ -> []
 
     type CoverageView =
         { BindingId: string
@@ -6234,7 +6701,7 @@ module private Domain =
         (submission: CoverageSubmission)
         : Result<TaskCommand list, RuntimeError list> =
         result {
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 return! Error(InvalidTransition "a terminal task cannot record coverage")
 
             let name = evidenceKindToString submission.Mandate
@@ -6347,6 +6814,96 @@ module private Domain =
         }
         |> Result.mapError List.singleton
 
+    let private decideRegisterChecklist (task: TaskModel) (registration: ChecklistRegistration) =
+        result {
+            let name = evidenceKindToString registration.Mandate
+            let invalid message = codedInput ChecklistCodes.invalid $"WorkItem '{registration.WorkItemId}', mandate '{name}': {message}"
+            if not (isTaskOpen task) then return! Error(codedTransition ChecklistCodes.invalid "task is not open")
+            match findWorkItem registration.WorkItemId task.WorkItems with
+            | None -> return! Error(invalid "WorkItem does not exist")
+            | Some item when item.State <> PendingWork -> return! Error(invalid "WorkItem must be pending")
+            | Some _ -> ()
+            if registration.Criteria.IsEmpty || registration.Criteria.Length > ChecklistRules.maxCriteria then
+                return! Error(invalid $"criteria count must be 1..{ChecklistRules.maxCriteria}")
+            let! criteria =
+                registration.Criteria
+                |> List.map (fun criterion ->
+                    result {
+                        if not (criterionIdRegex.IsMatch criterion.Id) then return! Error(invalid $"criterion '{criterion.Id}' has an invalid ID")
+                        if String.IsNullOrWhiteSpace criterion.Text || criterion.Text.Length > ChecklistRules.maxText then return! Error(invalid $"criterion '{criterion.Id}' text is blank or too long")
+                        let! files =
+                            criterion.Files
+                            |> List.map (fun path ->
+                                normalizeIncludePath task.Id path
+                                |> Result.mapError (fun _ -> invalid $"criterion '{criterion.Id}' file '{path}' is not a safe repository-relative path"))
+                            |> collectResults
+                        if files.Length <> (List.distinct files).Length then return! Error(invalid $"criterion '{criterion.Id}' has duplicate files")
+                        return { criterion with Text = criterion.Text.Trim(); Files = files }
+                    })
+                |> collectResults
+            if (criteria |> List.map _.Id |> List.distinct).Length <> criteria.Length then return! Error(invalid "criterion IDs must be unique")
+            if (criteria |> List.collect _.Files |> List.distinct).Length > ChecklistRules.maxFiles then return! Error(invalid $"at most {ChecklistRules.maxFiles} distinct files are allowed")
+            let earlier = task.Checklists |> List.filter (fun round -> round.Mandate = registration.Mandate)
+            let dropped =
+                earlier
+                |> List.collect _.Criteria
+                |> List.tryFind (fun old ->
+                    match criteria |> List.tryFind (fun item -> item.Id = old.Id) with
+                    | Some item -> item.Text <> old.Text || not (Set.isSubset (Set.ofList old.Files) (Set.ofList item.Files))
+                    | None -> true)
+            match dropped with
+            | Some old -> return! Error(invalid $"criterion '{old.Id}' must retain its text and files")
+            | None -> ()
+            let previous = earlier |> List.filter (fun round -> round.WorkItemId = registration.WorkItemId) |> List.tryLast
+            if previous |> Option.exists (fun round -> round.Criteria = criteria) then return! Error(invalid "criteria are identical to the latest round")
+            if task.Checklists.Length >= ChecklistRules.maxRounds then return! Error(invalid $"round limit {ChecklistRules.maxRounds} reached")
+            return [ ChecklistRegistered { WorkItemId = registration.WorkItemId; Mandate = registration.Mandate; Criteria = criteria; Results = [] } ]
+        }
+        |> Result.mapError List.singleton
+
+    let private decideRecordChecklistResults (now: DateTimeOffset) (task: TaskModel) (observed: Observed) (submission: ChecklistSubmission) =
+        result {
+            let name = evidenceKindToString submission.Mandate
+            let invalid message = codedInput ChecklistCodes.invalid $"WorkItem '{submission.WorkItemId}', mandate '{name}': {message}"
+            if not (isTaskOpen task) then return! Error(codedTransition ChecklistCodes.invalid "task is not open")
+            match findWorkItem submission.WorkItemId task.WorkItems with
+            // A done WorkItem accepts re-verification of its latest round so final acceptance can recover from staleness.
+            | Some { State = ActiveWork | WaitingWork _ | BlockedWork _ | DoneWork } -> ()
+            | _ -> return! Error(codedTransition ChecklistCodes.invalid $"WorkItem '{submission.WorkItemId}' must be active, waiting, blocked or done")
+            let round = task.Checklists |> List.filter (fun item -> item.WorkItemId = submission.WorkItemId && item.Mandate = submission.Mandate) |> List.tryLast
+            let! round = round |> Option.map Ok |> Option.defaultValue (Error(codedInput ChecklistCodes.required $"WorkItem '{submission.WorkItemId}', mandate '{name}' has no registered round"))
+            if submission.Results.IsEmpty || submission.Results.Length > ChecklistRules.maxBatch then return! Error(invalid "result batch size is invalid")
+            if submission.Results |> List.map fst |> List.distinct |> List.length <> submission.Results.Length then return! Error(invalid "result IDs must be unique")
+            let valid = validEvidenceIds task |> Set.ofList
+            let! role = optionalNonEmpty "checklist producerRole" submission.ProducerRole
+            let! producer = optionalNonEmpty "checklist producerId" submission.ProducerId
+            let! results =
+                submission.Results
+                |> List.map (fun (id, outcome) ->
+                    result {
+                        let! criterion = round.Criteria |> List.tryFind (fun item -> item.Id = id) |> Option.map Ok |> Option.defaultValue (Error(invalid $"criterion '{id}' is not in the current round"))
+                        let! outcome =
+                            match outcome with
+                            | Passed refs | Failed refs ->
+                                if refs.IsEmpty || refs.Length > ChecklistRules.maxRefs then Error(invalid $"criterion '{id}' requires 1..{ChecklistRules.maxRefs} evidence refs")
+                                elif refs |> List.exists (valid.Contains >> not) then Error(invalid $"criterion '{id}' references invalid Evidence")
+                                else Ok outcome
+                            | NotApplicableCriterion reason when String.IsNullOrWhiteSpace reason || reason.Length > ChecklistRules.maxText -> Error(invalid $"criterion '{id}' requires a valid not-applicable reason")
+                            | NotApplicableCriterion reason -> Ok(NotApplicableCriterion(reason.Trim()))
+                        let! files =
+                            if criterion.Files.IsEmpty then Ok []
+                            else
+                                match observed.Files with
+                                | None -> Error observerRequired
+                                | Some identities -> Ok(identities |> List.filter (fun file -> List.contains file.Path criterion.Files))
+                        return { CriterionId = id; Outcome = outcome; Files = files; BindingId = checklistBindingId task submission.Mandate; ProducerRole = role; ProducerId = producer; RecordedAt = now }
+                    })
+                |> collectResults
+            if round.Results.Length + results.Length > ChecklistRules.maxResults then return! Error(invalid "result count limit exceeded")
+            return [ ChecklistResultsRecorded(submission.WorkItemId, submission.Mandate, results) ]
+        }
+        |> Result.mapError List.singleton
+
     // One trusted User confirmation approves the current plan and its named guard exceptions.
     // Each exception gets its own User Decision of the disposition's kind, so existing disposition rules apply unchanged.
     let private decidePlanApproval
@@ -6356,7 +6913,7 @@ module private Domain =
         (proposed: PlanExceptions)
         =
         result {
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 return! Error(InvalidTransition "only an open task can approve its plan")
 
             if task.Kind <> Execution then
@@ -6404,7 +6961,7 @@ module private Domain =
             match outcome with
             | NewDecision approval when approval.Authority = User ->
                 let baseline =
-                    match task.ContractState with
+                    match (contractStateOf task) with
                     | Draft -> [ ContractBaselined(contractFingerprintOf (contractContentOf task)) ]
                     // A started research task reclassified to execution is already baselined.
                     | Baselined -> []
@@ -6435,6 +6992,102 @@ module private Domain =
         }
         |> Result.mapError List.singleton
 
+    let checklistRoundStatus (task: TaskModel) (files: FileIdentity list option) (workItemId: string) (mandate: EvidenceKind) : ChecklistRoundStatus option =
+        match latestChecklistRounds task |> List.tryFind (fun round -> round.WorkItemId = workItemId && round.Mandate = mandate) with
+        | None -> None
+        | Some currentRound ->
+            let valid = validEvidenceIds task
+            let liveBinding = checklistBindingId task mandate
+            let isFresh (criterion: ChecklistCriterion) (result: ChecklistResult) =
+                let identitiesMatch =
+                    if criterion.Files.IsEmpty then true
+                    else
+                        match files with
+                        | None -> false
+                        | Some live ->
+                            criterion.Files
+                            |> List.forall (fun path ->
+                                let recorded = result.Files |> List.tryFind (fun identity -> identity.Path = path)
+                                let current = live |> List.tryFind (fun identity -> identity.Path = path)
+                                match recorded, current with
+                                | Some recorded, Some current -> recorded.ContentId = current.ContentId
+                                | _ -> false)
+                let refsValid =
+                    match result.Outcome with
+                    | Passed refs -> refs |> List.forall (fun reference -> List.contains reference valid)
+                    | Failed _
+                    | NotApplicableCriterion _ -> true
+                result.BindingId = liveBinding && identitiesMatch && refsValid
+            let statuses =
+                currentRound.Criteria
+                |> List.map (fun criterion ->
+                    match currentChecklistResult task workItemId mandate criterion with
+                    | None -> criterion.Id, true, false, false, false
+                    | Some result when not (isFresh criterion result) -> criterion.Id, false, true, false, false
+                    | Some result ->
+                        let failed = match result.Outcome with Failed _ -> true | _ -> false
+                        criterion.Id, false, false, failed, true)
+            Some
+                { WorkItemId = workItemId
+                  Mandate = mandate
+                  Missing = statuses |> List.choose (fun (id, missing, _, _, _) -> if missing then Some id else None)
+                  Stale = statuses |> List.choose (fun (id, _, stale, _, _) -> if stale then Some id else None)
+                  Failed = statuses |> List.choose (fun (id, _, _, failed, _) -> if failed then Some id else None)
+                  Assessed = statuses |> List.sumBy (fun (_, _, _, _, assessed) -> if assessed then 1 else 0) }
+
+    let private checklistRoundError (task: TaskModel) (files: FileIdentity list option) (workItemId: string) (mandate: EvidenceKind) : RuntimeError option =
+        match checklistRoundStatus task files workItemId mandate with
+        | None -> None
+        | Some status ->
+            let currentRound = latestChecklistRounds task |> List.find (fun round -> round.WorkItemId = workItemId && round.Mandate = mandate)
+            let detail = $"WorkItem '{workItemId}' {evidenceKindToString mandate} checklist: missing [{String.Join(',', status.Missing)}]; stale [{String.Join(',', status.Stale)}]"
+
+            if currentRound.Criteria |> List.exists (fun criterion -> not criterion.Files.IsEmpty) && Option.isNone files then
+                Some observerRequired
+            elif not status.Missing.IsEmpty then
+                Some(codedTransition ChecklistCodes.incomplete detail)
+            elif not status.Stale.IsEmpty then
+                Some(codedTransition ChecklistCodes.stale detail)
+            else
+                None
+
+    let private checklistGate (task: TaskModel) (files: FileIdentity list option) (item: WorkItem) : RuntimeError option =
+        let registeredMandates =
+            task.Checklists
+            |> List.filter (fun round -> round.WorkItemId = item.Id)
+            |> List.map _.Mandate
+            |> Set.ofList
+
+        let requiredError =
+            task.Guards
+            |> List.tryPick (fun guard ->
+                match guard.Requirement, guard.Disposition, guard.Target with
+                | ChecklistRequired mandate, GuardDisposition.Applicable, WorkItemTarget target
+                    when target = item.Id && not (registeredMandates.Contains mandate) ->
+                    Some(
+                        codedTransition
+                            ChecklistCodes.required
+                            $"WorkItem '{item.Id}' needs a registered {evidenceKindToString mandate} checklist (guard '{guard.Id}')"
+                    )
+                | _ -> None)
+
+        match requiredError with
+        | Some error -> Some error
+        | None ->
+            let mandates =
+                task.Checklists
+                |> List.filter (fun round -> round.WorkItemId = item.Id)
+                |> List.map _.Mandate
+                |> List.distinct
+
+            mandates
+            |> List.tryPick (checklistRoundError task files item.Id)
+
+    // Final acceptance re-checks only the latest round per WorkItem and mandate; earlier rounds are history.
+    let private latestChecklistError (task: TaskModel) (files: FileIdentity list option) : RuntimeError option =
+        latestChecklistRounds task
+        |> List.tryPick (fun round -> checklistRoundError task files round.WorkItemId round.Mandate)
+
     let private decideUngated (now: DateTimeOffset) (trustedContext: TrustedDecisionContext option) (observed: Observed) (task: TaskModel) command =
         match command with
         | ApprovePlan exceptions -> decidePlanApproval now trustedContext task exceptions
@@ -6443,7 +7096,7 @@ module private Domain =
             | Error error -> Error [ error ]
             | Ok() ->
                 // A research task records its baseline at the first start; an approved execution plan is already baselined.
-                match task.ContractState with
+                match (contractStateOf task) with
                 | Draft ->
                     Ok
                         [ ContractBaselined(contractFingerprintOf (contractContentOf task))
@@ -6452,7 +7105,7 @@ module private Domain =
         | CompleteWorkItem (id, completion) ->
             match findWorkItem id task.WorkItems with
             | None -> Error [ NotFound $"WorkItem '{id}' was not found" ]
-            | Some _ when task.Lifecycle <> "open" -> Error [ InvalidTransition "a complete task cannot complete work" ]
+            | Some _ when not (isTaskOpen task) -> Error [ InvalidTransition "a complete task cannot complete work" ]
             | Some item when item.State <> ActiveWork -> Error [ InvalidTransition $"WorkItem '{id}' must be active before completion" ]
             | Some item ->
                 // a parent is never implicitly Done; it may complete only
@@ -6494,11 +7147,19 @@ module private Domain =
                                     Error
                                         [ InvalidTransition
                                               $"WorkItem '{id}' cannot complete while guard '{guard.Id}' is not satisfied" ]
-                            | [] -> Ok [ CompleteWorkItem(id, { Result = result; EvidenceRefs = evidenceRefs }) ]
+                                | ChecklistRequired mandate ->
+                                    Error
+                                        [ codedTransition
+                                              ChecklistCodes.required
+                                              $"WorkItem '{id}' requires a registered checklist of mandate {evidenceKindToString mandate} before start and current results before completion (guard '{guard.Id}')" ]
+                            | [] ->
+                                match checklistGate task observed.Files item with
+                                | Some error -> Error [ error ]
+                                | None -> Ok [ CompleteWorkItem(id, { Result = result; EvidenceRefs = evidenceRefs }) ]
         | WaitWorkItem (id, condition) ->
             match findWorkItem id task.WorkItems with
             | None -> Error [ NotFound $"WorkItem '{id}' was not found" ]
-            | Some _ when task.Lifecycle <> "open" -> Error [ InvalidTransition "a complete task cannot wait work" ]
+            | Some _ when not (isTaskOpen task) -> Error [ InvalidTransition "a complete task cannot wait work" ]
             | Some item when item.State <> ActiveWork ->
                 Error [ InvalidTransition $"WorkItem '{id}' must be active before it waits" ]
             | Some _ ->
@@ -6508,7 +7169,7 @@ module private Domain =
         | BlockWorkItem (id, blocker) ->
             match findWorkItem id task.WorkItems with
             | None -> Error [ NotFound $"WorkItem '{id}' was not found" ]
-            | Some _ when task.Lifecycle <> "open" -> Error [ InvalidTransition "a complete task cannot block work" ]
+            | Some _ when not (isTaskOpen task) -> Error [ InvalidTransition "a complete task cannot block work" ]
             | Some item ->
                 match item.State with
                 | PendingWork
@@ -6521,7 +7182,7 @@ module private Domain =
         | ResumeWorkItem (id, observation) ->
             match findWorkItem id task.WorkItems with
             | None -> Error [ NotFound $"WorkItem '{id}' was not found" ]
-            | Some _ when task.Lifecycle <> "open" -> Error [ InvalidTransition "a complete task cannot resume work" ]
+            | Some _ when not (isTaskOpen task) -> Error [ InvalidTransition "a complete task cannot resume work" ]
             | Some item ->
                 match item.State with
                 | WaitingWork _
@@ -6537,7 +7198,7 @@ module private Domain =
                         [ InvalidTransition
                               $"WorkItem '{id}' must be waiting or blocked before it resumes" ]
         | RebindOwner (id, owner, reason) ->
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 Error [ InvalidTransition "a terminal task cannot rebind a WorkItem owner" ]
             else
                 match findWorkItem id task.WorkItems with
@@ -6550,20 +7211,14 @@ module private Domain =
         | OwnerRebound _ ->
             Error [ InvalidInput "owner rebind events are produced by decide and cannot be applied as commands" ]
         | ReopenTask request ->
-            match task.Lifecycle with
-            | ("complete" | "aborted") as lifecycle ->
+            if isTaskOpen task then
+                Error [ InvalidTransition "only a terminal task can be reopened" ]
+            else
                 match validateReopenRequest task request with
                 | Error error -> Error [ error ]
-                | Ok validRequest when lifecycle = "aborted" && List.contains ReopenTarget.TaskTarget validRequest.Targets ->
-                    Error [ InvalidTransition "an aborted task cannot be reopened structurally; apply targeted remediation instead" ]
                 | Ok validRequest ->
                     let target = ReopenTaskTarget(task.Id, validRequest.Targets)
-
-                    let minimumAuthority =
-                        if lifecycle = "aborted" then
-                            MinimumAuthority.UserAuthority
-                        else
-                            MinimumAuthority.CoordinatorAuthority
+                    let minimumAuthority = MinimumAuthority.CoordinatorAuthority
 
                     let taskLifecycleReopen = validRequest.Targets = [ ReopenTarget.TaskTarget ]
 
@@ -6591,13 +7246,12 @@ module private Domain =
                             Ok [ DecisionAdded decision; TaskReopened authorizedRequest ]
                     else
                         Error [ InvalidTransition "reopening must invalidate at least one completion requirement" ]
-            | _ -> Error [ InvalidTransition "only a terminal task can be reopened" ]
         | TaskReopened _ ->
             Error [ InvalidInput "task reopen events are produced by decide and cannot be applied as commands" ]
         | ContractBaselined _ ->
             Error [ InvalidInput "contract baseline events are produced by decide and cannot be applied as commands" ]
         | ApplyContractPatch (patch, decisionRef) ->
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 Error [ InvalidTransition "a terminal task cannot apply a contract patch" ]
             else
                 match validateContractPatch task patch with
@@ -6606,7 +7260,7 @@ module private Domain =
                     match validateWorkTreeDependencies (applyContractPatch task validPatch).WorkItems with
                     | Error error -> Error [ error ]
                     | Ok() ->
-                        match task.ContractState with
+                        match (contractStateOf task) with
                         | Draft ->
                             // Draft edits precede baseline history, so Coordinator authority suffices.
                             match validateDraftGuardRemoval task validPatch with
@@ -6662,7 +7316,7 @@ module private Domain =
             Error
                 [ InvalidInput "contract patch events are produced by decide and cannot be applied as commands" ]
         | ReconcileContractDrift plan ->
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 Error [ InvalidTransition "a terminal task cannot reconcile contract drift" ]
             elif not (contractDrift task) then
                 Error [ InvalidTransition "contract reconciliation requires unresolved contract drift" ]
@@ -6715,7 +7369,7 @@ module private Domain =
             Error
                 [ InvalidInput "contract reconciliation events are produced by decide and cannot be applied as commands" ]
         | AddEvidence evidence ->
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 Error [ InvalidTransition "a complete task cannot add evidence" ]
             else
                 match validateEvidence evidence with
@@ -6736,7 +7390,7 @@ module private Domain =
         | VerifyAcceptanceCriterion (id, evidenceRefs) ->
             match findAcceptance id task.AcceptanceCriteria with
             | None -> Error [ NotFound $"Acceptance Criterion '{id}' was not found" ]
-            | Some _ when task.Lifecycle <> "open" -> Error [ InvalidTransition "a complete task cannot verify acceptance" ]
+            | Some _ when not (isTaskOpen task) -> Error [ InvalidTransition "a complete task cannot verify acceptance" ]
             | Some { State = Verified _ } -> Error [ InvalidTransition $"Acceptance Criterion '{id}' is already verified" ]
             | Some _ ->
                 match validateEvidenceRefs evidenceRefs with
@@ -6752,7 +7406,7 @@ module private Domain =
                     else
                         Ok [ VerifyAcceptanceCriterion(id, refs) ]
         | AddGuard spec ->
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 Error [ InvalidTransition "a complete task cannot add a guard" ]
             else
                 match validateGuardSpec task spec with
@@ -6766,7 +7420,7 @@ module private Domain =
             Error
                 [ InvalidInput "guard disposition events are produced by decide and cannot be applied as commands" ]
         | MarkGuardNotApplicable (id, decisionRef) ->
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 Error [ InvalidTransition "a complete task cannot dispose a guard" ]
             else
                 match task.Guards |> List.tryFind (fun guard -> guard.Id = id) with
@@ -6799,7 +7453,7 @@ module private Domain =
                                 [ DecisionAdded decision
                                   GuardDispositionSet(id, GuardDisposition.NotApplicable decision.Id) ]
         | WaiveGuard (id, decisionRef) ->
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 Error [ InvalidTransition "a complete task cannot dispose a guard" ]
             else
                 match task.Guards |> List.tryFind (fun guard -> guard.Id = id) with
@@ -6829,7 +7483,7 @@ module private Domain =
                                 [ DecisionAdded decision
                                   GuardDispositionSet(id, GuardDisposition.Waived decision.Id) ]
         | AddDecision draft ->
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 Error [ InvalidTransition "a complete task cannot add a decision" ]
             else
                 // ordinary input is Coordinator-only; the runtime assigns
@@ -6840,7 +7494,7 @@ module private Domain =
         | DecisionAdded _ ->
             Error [ InvalidInput "decision addition events are produced by decide and cannot be applied as commands" ]
         | AddQuestion draft ->
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 Error [ InvalidTransition "a complete task cannot add a question" ]
             else
                 match validateQuestionDraft task draft with
@@ -6849,7 +7503,7 @@ module private Domain =
         | QuestionOpened _ ->
             Error [ InvalidInput "question opening events are produced by decide and cannot be applied as commands" ]
         | ResolveQuestion (id, reference) ->
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 Error [ InvalidTransition "a complete task cannot resolve a question" ]
             else
                 match task.Questions |> List.tryFind (fun question -> question.Id = id) with
@@ -6877,7 +7531,7 @@ module private Domain =
         | ProfileGuardsSynced _ ->
             Error [ InvalidInput "profile guard sync events are produced by decide and cannot be applied as commands" ]
         | CompleteTask handoff ->
-            if task.Lifecycle <> "open" then
+            if not (isTaskOpen task) then
                 Error [ InvalidTransition "only an open task can complete" ]
             else
                 match validateTerminalHandoff handoff with
@@ -6889,6 +7543,12 @@ module private Domain =
                         Error [ InvalidTransition "all Acceptance Criteria must be verified before task completion" ]
                     elif hasOpenTaskWideQuestion task then
                         Error [ InvalidTransition "task cannot complete while a TaskWide question is open" ]
+                    elif not (openChecklistFindings task).IsEmpty then
+                        Error
+                            [ codedTransition ChecklistCodes.findingsOpen
+                                  $"checklist findings are still valid Evidence: {String.Join(',', openChecklistFindings task)}; supersede them first" ]
+                    elif Option.isSome (latestChecklistError task observed.Files) then
+                        Error [ Option.get (latestChecklistError task observed.Files) ]
                     elif not (canCompleteTask task) then
                         let unsatisfied =
                             taskCompletionGuards task
@@ -6905,12 +7565,16 @@ module private Domain =
             | None, _ -> Error [ trackingRequired ]
             | Some _, None -> Error [ observerRequired ]
             | Some _, Some live -> decideRecordCoverage now task live submission
+        | RegisterChecklist registration -> decideRegisterChecklist task registration
+        | RecordChecklistResults submission -> decideRecordChecklistResults now task observed submission
         | TrackingEstablished _
         | TrackingIncluded _
         | CoverageRecorded _
+        | ChecklistRegistered _
+        | ChecklistResultsRecorded _
         | EvidenceCertified _
         | VerdictsLapsed _ ->
-            Error [ InvalidInput "tracking, coverage and certification events are produced by decide and cannot be applied as commands" ]
+            Error [ InvalidInput "tracking, coverage, checklist and certification events are produced by decide and cannot be applied as commands" ]
 
     // the registry is required for reclassification and profile
     // reconciliation; a task whose profile is no longer registered cannot mutate.
@@ -6946,6 +7610,28 @@ module private Domain =
     let private reclassificationTarget (kind: Kind) (profileIdText: string) =
         ReclassificationTarget($"{kindToString kind}|{profileIdText}")
 
+    let internal reclassificationGuardAdditions
+        (profiles: Map<string, EffectiveProfile>)
+        (task: TaskModel)
+        (request: ReclassificationRequest)
+        : Guard list =
+        let kind = request.Kind |> Option.defaultValue task.Kind
+        let targetProfileId = request.Profile |> Option.defaultValue task.Profile
+
+        match Map.tryFind targetProfileId profiles with
+        | None -> []
+        | Some targetProfile ->
+            let existingIds = task.Guards |> List.map _.Id
+
+            syncProfileGuards
+                task.Guards
+                task.ProfileGuardKeys
+                targetProfile
+                kind
+                ((contractStateOf task) = Baselined)
+            |> List.map _.Guard
+            |> List.filter (fun guard -> not (List.contains guard.Id existingIds))
+
     // Baselined weakening requires User authority through the trusted context path.
     let private decideReclassification
         (profiles: Map<string, EffectiveProfile>)
@@ -6975,10 +7661,10 @@ module private Domain =
                           task.ProfileGuardKeys
                           targetProfile
                           kind
-                          (task.ContractState = Baselined)
+                          ((contractStateOf task) = Baselined)
                   ) ]
 
-            match task.ContractState with
+            match (contractStateOf task) with
             | Draft -> return syncEvents
             | Baselined ->
                 let weakening =
@@ -7079,7 +7765,7 @@ module private Domain =
                             | Error error -> Error [ error ]
                             | Ok certified ->
                                 match lapsedVerdictIds task live with
-                                | lapsed when task.Lifecycle = "open" && not lapsed.IsEmpty ->
+                                | lapsed when isTaskOpen task && not lapsed.IsEmpty ->
                                     Ok(certified @ [ VerdictsLapsed lapsed ])
                                 | _ -> Ok certified
 
@@ -7091,7 +7777,7 @@ module private Domain =
         (trustedContext: TrustedDecisionContext option)
         (task: TaskModel)
         =
-        if task.Lifecycle <> "open" then
+        if not (isTaskOpen task) then
             Error [ InvalidTransition "a terminal task cannot reconcile profile drift; reopen it instead" ]
         else
             match Map.tryFind task.Profile profiles with
@@ -7148,7 +7834,7 @@ module private Domain =
     // the guards it commits.
     let internal effectiveTask (profiles: Map<string, EffectiveProfile>) (task: TaskModel) =
         match Map.tryFind task.Profile profiles with
-        | Some profile when profile.Fingerprint <> task.ProfileFingerprint && task.ContractState = Draft ->
+        | Some profile when profile.Fingerprint <> task.ProfileFingerprint && (contractStateOf task) = Draft ->
             snd (draftProfileSync profile task)
         | _ -> task
 
@@ -7187,7 +7873,7 @@ module private Domain =
                                 )
                                 ProfileDriftReconciled profile.Fingerprint ]
                         )
-                | _ when drift && task.ContractState = Baselined ->
+                | _ when drift && (contractStateOf task) = Baselined ->
                     Error [ profileDriftError task ]
                 | _ when drift ->
                     // a Draft contract absorbs the current
@@ -7325,7 +8011,6 @@ module private Domain =
                     // canonical contract; the initial revision established at create
                     // is retained, so no revision bump occurs here.
                     { current with
-                        ContractState = Baselined
                         ContractFingerprint = fingerprint }
                 | CompleteWorkItem (id, completion) ->
                     { current with
@@ -7498,20 +8183,34 @@ module private Domain =
                         ProfileGuardKeys = keys }
                 | CompleteTask handoff ->
                     { current with
-                        Lifecycle = "complete"
                         TerminalHandoff = Some handoff
-                        CompletionHistory =
-                            match current.TerminalHandoff with
-                            | Some previous -> current.CompletionHistory @ [ previous ]
-                            | None -> current.CompletionHistory }
+                        }
                 | TrackChanges _
-                | RecordCoverage _ ->
+                | RecordCoverage _
+                | RegisterChecklist _
+                | RecordChecklistResults _ ->
                     // Command-only forms; decide always normalizes them into events.
                     current
                 | TrackingEstablished baseline -> { current with Tracking = Some baseline }
                 | TrackingIncluded includes ->
                     { current with Tracking = current.Tracking |> Option.map (fun tracking -> { tracking with Includes = includes }) }
-                | CoverageRecorded record -> { current with Coverage = current.Coverage @ [ record ] })
+                | CoverageRecorded record -> { current with Coverage = current.Coverage @ [ record ] }
+                | ChecklistRegistered round -> { current with Checklists = current.Checklists @ [ round ] }
+                | ChecklistResultsRecorded (workItemId, mandate, results) ->
+                    let target =
+                        current.Checklists
+                        |> List.mapi (fun index round -> index, round)
+                        |> List.filter (fun (_, round) -> round.WorkItemId = workItemId && round.Mandate = mandate)
+                        |> List.tryLast
+                        |> Option.map fst
+                    match target with
+                    | None -> current
+                    | Some targetIndex ->
+                        { current with
+                            Checklists =
+                                current.Checklists
+                                |> List.mapi (fun index round ->
+                                    if index = targetIndex then { round with Results = round.Results @ results } else round) })
             task
 
 // Pure decide receives the decision instant explicitly. This public variant is
@@ -7545,7 +8244,11 @@ let internal prepareTrustedDecision
                       Operation = metadata.Operation
                       Kind = kind
                       Target = target
-                      Task = Domain.effectiveTask profiles task }
+                      Task = Domain.effectiveTask profiles task
+                      GuardAdditions =
+                        (match command with
+                         | ReclassifyTask request -> Domain.reclassificationGuardAdditions profiles task request
+                         | _ -> []) }
             | _ -> Error errors
         | _ -> Error errors
 
@@ -8517,10 +9220,38 @@ let getTask root id : Async<Result<TaskModel, RuntimeError>> =
     }
 
 // Adapter-side repository facts. Capture runs once for the first track-changes;
-// Observe derives the live inventory for a recorded baseline.
+// Observe derives the live inventory for a recorded baseline; Identify returns
+// current identities of declared paths without a baseline.
 type internal CoverageObserver =
     { Capture: string option -> string list -> Async<Result<TrackingBaseline, RuntimeError>>
-      Observe: TrackingBaseline -> Async<Result<Observation, RuntimeError>> }
+      Observe: TrackingBaseline -> Async<Result<Observation, RuntimeError>>
+      Identify: string list -> Async<Result<FileIdentity list, RuntimeError>> }
+
+let internal getTaskWithChecklistStatus root id (observer: CoverageObserver option) : Async<Result<TaskModel * ChecklistRoundStatus list, RuntimeError>> =
+    async {
+        let! loaded = getTask root id
+        match loaded with
+        | Error error -> return Error error
+        | Ok task ->
+            let currentRounds = Domain.latestChecklistRounds task
+            let paths = currentRounds |> List.collect (fun round -> round.Criteria |> List.collect _.Files) |> List.distinct |> ordinalSorted
+            let filesResult =
+                if paths.IsEmpty then async.Return(Ok None)
+                else
+                    match observer with
+                    | None -> async.Return(Error Domain.observerRequired)
+                    | Some active -> active.Identify paths |> Async.map (Result.map Some)
+            let! files = filesResult
+            match files with
+            | Error error -> return Error error
+            | Ok files ->
+                return
+                    Ok(
+                        task,
+                        currentRounds
+                        |> List.choose (fun round -> Domain.checklistRoundStatus task files round.WorkItemId round.Mandate)
+                    )
+    }
 
 // Freshness-dependent commands observe before and after decide so an edit racing
 // the decision cannot be certified; a missing observer is an error, never a skip.
@@ -8549,26 +9280,44 @@ let private decideWithObservation
         | TrackChanges request, None -> Domain.planTracking task request |> Result.toOption
         | _ -> None
 
-    match command, task.Tracking, plannedIncludes with
-    | TrackChanges request, None, Some includes ->
-        withObserver (fun active ->
-            asyncResult {
-                let! baseline = lifted (active.Capture request.BaseRef includes)
-                return! decide { Domain.unobserved with Captured = Some baseline }
-            })
-    | _, Some tracking, _ when Domain.coverageObservationNeeded task command ->
-        withObserver (fun active ->
-            asyncResult {
-                let! before = lifted (active.Observe tracking)
-                let! events = decide { Domain.unobserved with Live = Some before }
-                let! after = lifted (active.Observe tracking)
+    let decideCoverage files =
+        match command, task.Tracking, plannedIncludes with
+        | TrackChanges request, None, Some includes ->
+            withObserver (fun active ->
+                asyncResult {
+                    let! baseline = lifted (active.Capture request.BaseRef includes)
+                    return! decide { Domain.unobserved with Captured = Some baseline; Files = files }
+                })
+        | _, Some tracking, _ when Domain.coverageObservationNeeded task command ->
+            withObserver (fun active ->
+                asyncResult {
+                    let! before = lifted (active.Observe tracking)
+                    let! events = decide { Domain.unobserved with Live = Some before; Files = files }
+                    let! after = lifted (active.Observe tracking)
 
-                if after.SnapshotId <> before.SnapshotId || after.Divergent <> before.Divergent then
-                    return! Error [ codedTransition CoverageCodes.stale "the working tree changed while the command ran; retry" ]
+                    if after.SnapshotId <> before.SnapshotId || after.Divergent <> before.Divergent then
+                        return! Error [ codedTransition CoverageCodes.stale "the working tree changed while the command ran; retry" ]
+                    else
+                        return events
+                })
+        | _ -> async { return decide { Domain.unobserved with Files = files } }
+
+    let paths = Domain.checklistPathsNeeded task command
+
+    if paths.IsEmpty then
+        decideCoverage None
+    else
+        withObserver (fun active ->
+            asyncResult {
+                let! before = lifted (active.Identify paths)
+                let! events = decideCoverage (Some before)
+                let! after = lifted (active.Identify paths)
+
+                if after <> before then
+                    return! Error [ codedTransition ChecklistCodes.stale "a declared checklist file changed while the command ran; retry" ]
                 else
                     return events
             })
-    | _ -> async { return decide Domain.unobserved }
 
 let private applyCore root id expectedRevision command (observer: CoverageObserver option) : Async<Result<TaskModel, RuntimeError>> =
     async {
@@ -8783,8 +9532,6 @@ let private statusProjection (task: TaskModel) =
     result["contractRevision"] <- projectionNode task.ContractRevision
     result["kind"] <- projectionNode (kindToString task.Kind)
     result["profile"] <- projectionNode task.Profile
-    result["lifecycle"] <- projectionNode task.Lifecycle
-    result["contractState"] <- projectionNode (contractStateToString task.ContractState)
     result["workItemProgress"] <- counts
     result
 
@@ -8815,7 +9562,7 @@ let private readyProjection (task: TaskModel) (offset: int) (limit: int) =
             let blockers = JsonArray()
             let add kind id state ancestorId = blockers.Add(projectionBlocker kind id state ancestorId)
 
-            if task.Lifecycle <> "open" then add "lifecycle" None (Some task.Lifecycle) None
+            if not (isTaskOpen task) then add "lifecycle" None (Some (lifecycleName task)) None
             let startability = Domain.canStartWorkItem task item.Id
             let startable =
                 match startability with
@@ -9145,10 +9892,8 @@ let cleanTask root requestedTaskId operation : Async<Result<CleanResult, Runtime
                     | Error error -> return Error error
                     | Ok task when task.Id <> requestedTaskId -> return Error(InvalidInput "runtime task identity does not match requested task")
                     | Ok task ->
-                        let eligible = task.Lifecycle = "complete" || task.Lifecycle = "aborted"
-                        if not eligible then return Error(InvalidTransition "cleanup requires a complete or aborted task")
-                        elif operation = CleanOperation.Archive && task.Lifecycle <> "complete" then
-                            return Error(InvalidTransition "archive requires a complete task")
+                        let eligible = not (isTaskOpen task)
+                        if not eligible then return Error(InvalidTransition "cleanup requires a complete task")
                         else
                             try
                                 validateTaskRoot false taskDirectory
@@ -9191,3 +9936,4 @@ let cleanTask root requestedTaskId operation : Async<Result<CleanResult, Runtime
     }
 
 let renderError error = errorMessage error
+
