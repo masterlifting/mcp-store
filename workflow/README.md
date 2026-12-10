@@ -185,7 +185,10 @@ Guard evidence scope: a task-target `evidenceRequired` guard counts task Evidenc
 a WorkItem-target guard counts the Evidence the WorkItem references from its own
 completion. A WorkItem-target `beforeStart` guard also counts the references of
 its completed (`done`) direct dependencies, so attach the required Evidence when
-completing a prerequisite WorkItem that the guarded WorkItem depends on.
+completing a prerequisite WorkItem that the guarded WorkItem depends on. A
+`beforeStart` guard is checked only at `start`: later supersession does not stop
+active work, but a WorkItem that returns to `pending` (`resume`, `reopen`) must
+pass it again.
 
 A task-target `evidenceRequired` guard with `independent: true` can never be
 satisfied, because independence is proven against a WorkItem owner. Authoring
