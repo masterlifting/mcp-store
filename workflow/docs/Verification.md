@@ -373,6 +373,14 @@ current revision before each `task_apply`.
 9. Try `removeWorkItem` on an item with checklist rounds; expect refusal.
 10. For rejected calls above, compare `runtime.json` bytes and `stateRevision`
     with the prior values; both must remain unchanged.
+11. On a disposable latest round at 1000 results, record fresh results and verify
+    compaction retains each criterion's latest result and every older failed result
+    with any valid finding, in order, without changing earlier rounds. Confirm
+    unchanged criteria carry forward, a newer stale or failed result never falls
+    back to an older pass, and open findings still block checklist and coverage
+    Clean. Supersede findings and retry. Separately fill the round with retained
+    open findings so an append cannot fit: expect `CHECKLIST_INVALID` and unchanged
+    bytes and revision. Check a below-limit append leaves all history intact.
 
 Record each unrun case as unqualified.
 

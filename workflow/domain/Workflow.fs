@@ -5512,6 +5512,22 @@ module private Domain =
         |> List.filter (fun record -> record.Validity = Valid)
         |> List.map (fun record -> record.Evidence.Id)
 
+    let private retainedChecklistResults (task: TaskModel) (existing: ChecklistResult list) (added: ChecklistResult list) =
+        let combined = existing @ added
+        if combined.Length <= ChecklistRules.maxResults then combined
+        else
+            let valid = validEvidenceIds task |> Set.ofList
+            combined
+            |> List.rev
+            |> List.fold (fun (seen, retained) item ->
+                let latest = not (Set.contains item.CriterionId seen)
+                let openFinding =
+                    match item.Outcome with
+                    | Failed refs -> refs |> List.exists valid.Contains
+                    | _ -> false
+                Set.add item.CriterionId seen, if latest || openFinding then item :: retained else retained) (Set.empty, [])
+            |> snd
+
     let latestChecklistRounds (task: TaskModel) : ChecklistRound list =
         task.Checklists
         |> List.distinctBy (fun round -> round.WorkItemId, round.Mandate)
@@ -6928,7 +6944,7 @@ module private Domain =
                         return { CriterionId = id; Outcome = outcome; Files = files; BindingId = checklistBindingId task submission.Mandate; ProducerRole = role; ProducerId = producer; RecordedAt = now }
                     })
                 |> collectResults
-            if round.Results.Length + results.Length > ChecklistRules.maxResults then return! Error(invalid "result count limit exceeded")
+            if (retainedChecklistResults task round.Results results).Length > ChecklistRules.maxResults then return! Error(invalid "result count limit exceeded")
             return [ ChecklistResultsRecorded(submission.WorkItemId, submission.Mandate, results) ]
         }
         |> Result.mapError List.singleton
@@ -8291,7 +8307,7 @@ module private Domain =
                             Checklists =
                                 current.Checklists
                                 |> List.mapi (fun index round ->
-                                    if index = targetIndex then { round with Results = round.Results @ results } else round) })
+                                    if index = targetIndex then { round with Results = retainedChecklistResults current round.Results results } else round) })
             task
 
 // Pure decide receives the decision instant explicitly. This public variant is

@@ -495,7 +495,11 @@ Operator procedure:
   nonblank reason and no refs. Producer fields are asserted correlation only;
   eligibility is not enforced.
   Each call accepts at most 100 results; a task holds at most 50 rounds and a
-  round at most 1000 results (`CHECKLIST_INVALID` beyond those limits).
+  round at most 1000 results. On overflow, the latest result per criterion and
+  older failed results with still-valid finding Evidence are retained in order;
+  other results in that round are discarded. Earlier rounds are unchanged.
+  If the retained results still exceed the limit, the call fails with
+  `CHECKLIST_INVALID` and persists nothing.
 - For scoped criteria, Workflow identifies declared files through the Git
   observer before and after recording and stamps their identities. The binding
   covers live contract content, profile fingerprint and mandate. A change
