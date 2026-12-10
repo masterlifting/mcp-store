@@ -5868,6 +5868,13 @@ module private Domain =
                     result {
                         if target = TaskTarget || spec.Checkpoint <> BeforeStart then
                             return! Error(InvalidInput "a checklistRequired guard must target a WorkItem before start")
+                        match target with
+                        | WorkItemTarget targetId ->
+                            match findWorkItem targetId task.WorkItems with
+                            | Some item when item.State <> PendingWork ->
+                                return! Error(InvalidTransition $"checklistRequired guard '{id}' requires Pending WorkItem '{targetId}'")
+                            | _ -> ()
+                        | TaskTarget -> ()
                         if spec.Applicability <> Always && spec.Applicability <> ExplicitDecision MinimumAuthority.UserAuthority then
                             return! Error(InvalidInput "a checklistRequired guard applicability must be always or explicitDecision:user")
                         if spec.Waiver <> NotWaivable && spec.Waiver <> WaivableBy MinimumAuthority.UserAuthority then

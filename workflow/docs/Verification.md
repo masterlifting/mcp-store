@@ -335,7 +335,10 @@ current revision before each `task_apply`.
 2. Verify guard validation rejects a task target, wrong checkpoint,
    `minimumCount` other than 1, producer role or independence, coordinator
    applicability/waiver policy. Confirm user-level allowed policies are
-   accepted.
+   accepted. Through both `add-guard` and `addGuard`, reject Active and Done
+   targets without changing bytes or revision. For Active work, block, resume,
+   add the guard, register a checklist and start again. Confirm existing records
+   remain readable.
 3. Try registration with a malformed criterion ID, duplicate ID, blank text,
    rooted path, `..`, `.git` segment or `:`. Expect rejection and no write.
 4. Register criteria, then test changed text, dropped earlier criterion and

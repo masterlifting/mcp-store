@@ -471,7 +471,9 @@ Operator procedure:
 - `add-guard` / `addGuard` accepts `requirement: "checklistRequired"` with the
   mandate in `kind`. It targets `workItem:<id>` at `beforeStart`; applicability
   is `always` or `explicitDecision:user`, and waiver is `notWaivable` or
-  `waivableBy:user`. Producer role and independence are not supported. An
+  `waivableBy:user`. The target must be Pending when the guard is added.
+  For Active work, block, resume, add the guard, register the checklist, then
+  start again. Producer role and independence are not supported. An
   applicable guard without a registered round gives `task_ready` a `guard`
   blocker and denies `start` with a `CHECKLIST_REQUIRED` prefix.
 - Register with `register-checklist
