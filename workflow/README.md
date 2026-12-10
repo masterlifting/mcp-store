@@ -181,6 +181,12 @@ only changed words (removed/added, with invisible differences escaped),
 removed/added dependencies, or (for weakening reclassification) changed values,
 reason, warning and added guards. Warnings remain visible.
 
+Guard evidence scope: a task-target `evidenceRequired` guard counts task Evidence;
+a WorkItem-target guard counts the Evidence the WorkItem references from its own
+completion. A WorkItem-target `beforeStart` guard also counts the references of
+its completed (`done`) direct dependencies, so attach the required Evidence when
+completing a prerequisite WorkItem that the guarded WorkItem depends on.
+
 A task-target `evidenceRequired` guard with `independent: true` can never be
 satisfied, because independence is proven against a WorkItem owner. Authoring
 (`add-guard`, `addGuard`, profile guards) rejects it; coverage guards are

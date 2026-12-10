@@ -355,3 +355,23 @@ current revision before each `task_apply`.
     with the prior values; both must remain unchanged.
 
 Record each unrun case as unqualified.
+
+## Before-start evidence guards (disposable only)
+
+Use a disposable project root and candidate build. These are candidate
+instructions, not execution evidence.
+
+1. Add `evidenceRequired` guard G1 (kind `verify`, `minimumCount` 1) on
+   `workItem:W2` at `beforeStart`, where W2 depends on W1. Add the Evidence and
+   complete W1 with it in `evidenceRefs`. Verify `task_ready` shows no guard
+   blocker for W2 and `start` of W2 succeeds.
+2. Negatives, each on a fresh task with `start` of W2 denied by the guard and
+   `runtime.json` bytes and `stateRevision` unchanged: Evidence recorded but not
+   attached to W1; W1 not yet `done`; the Evidence superseded after W1
+   completed; wrong `kind` or `producerRole`; the same Evidence attached twice
+   (or to W1 and W2) with `minimumCount` 2; `independent: true` where the
+   producer equals W2's effective owner.
+3. Verify a `beforeComplete` guard and a task-target guard are unchanged: they
+   do not count dependency Evidence.
+
+Record each unrun case as unqualified.
