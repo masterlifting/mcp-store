@@ -7970,25 +7970,45 @@ module private Domain =
                           | _ -> () ]
         |> List.distinct
 
-    let private prospectiveGuards (task: TaskModel) events =
-        events
-        |> List.fold (fun (current: TaskModel) event ->
-            match event with
-            | GuardAdded guard -> { current with Guards = current.Guards @ [ guard ] }
-            | ContractPatchApplied (patch, _) -> applyContractPatch current patch
-            | TaskReopened request -> applyReopen current request
-            | GuardDispositionSet (id, disposition) ->
-                { current with Guards = current.Guards |> List.map (fun guard -> if guard.Id = id then { guard with Disposition = disposition } else guard) }
-            | ProfileGuardsSynced synced ->
-                { current with Guards = (current.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized)) @ (synced |> List.map _.Guard) }
-            | _ -> current) task
+    let private guardTransition (current: TaskModel) event =
+        match event with
+        | GuardAdded guard -> Some { current with Guards = current.Guards @ [ guard ] }
+        | ContractPatchApplied (patch, baselined) ->
+            let next = applyContractPatch current patch
+            Some (
+                if baselined then
+                    { next with
+                        ContractRevision = current.ContractRevision + 1
+                        ContractFingerprint = contractFingerprintOf (contractContentOf next) }
+                else next)
+        | TaskReopened request -> Some (applyReopen current request)
+        | GuardDispositionSet (id, disposition) ->
+            Some { current with Guards = current.Guards |> List.map (fun guard -> if guard.Id = id then { guard with Disposition = disposition } else guard) }
+        | ProfileGuardsSynced synced ->
+            let keys =
+                synced
+                |> List.choose (fun item -> item.Key |> Option.map (fun key -> item.Guard.Id, key))
+                |> Map.ofList
+            Some { current with
+                       Guards = (current.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized)) @ (synced |> List.map _.Guard)
+                       ProfileGuardKeys = keys }
+        | _ -> None
 
     let private rejectNewRoleConflicts task events =
-        let previous = roleConflicts task
-        match roleConflicts (prospectiveGuards task events) |> List.tryFind (fun conflict -> not (List.contains conflict previous)) with
+        let prospective =
+            events
+            |> List.fold (fun state event ->
+                match guardTransition (Option.defaultValue task state) event with
+                | Some next -> Some next
+                | None -> state) None
+        match prospective with
         | None -> Ok events
-        | Some (mandate, (firstId, firstRole), (secondId, secondRole)) ->
-            Error [ InvalidTransition $"coverage mandate '{evidenceKindToString mandate}' has conflicting producer roles: guard '{firstId}' requires '{firstRole}' and guard '{secondId}' requires '{secondRole}'" ]
+        | Some next ->
+            let previous = roleConflicts task
+            match roleConflicts next |> List.tryFind (fun conflict -> not (List.contains conflict previous)) with
+            | None -> Ok events
+            | Some (mandate, (firstId, firstRole), (secondId, secondRole)) ->
+                Error [ InvalidTransition $"coverage mandate '{evidenceKindToString mandate}' has conflicting producer roles: guard '{firstId}' requires '{firstRole}' and guard '{secondId}' requires '{secondRole}'" ]
 
     // while the persisted contract no longer matches its recorded
     // fingerprint, material mutations are rejected; only reconciliation may
@@ -8169,22 +8189,17 @@ module private Domain =
                 | AddGuard _ ->
                     // Command-only form; decide always normalizes it into GuardAdded.
                     current
-                | GuardAdded guard -> { current with Guards = current.Guards @ [ guard ] }
+                | GuardAdded _
+                | GuardDispositionSet _
+                | TaskReopened _
+                | ContractPatchApplied _
+                | ProfileGuardsSynced _ -> guardTransition current event |> Option.get
                 | ApprovePlan _
                 | MarkGuardNotApplicable _
                 | WaiveGuard _ ->
                     // Command-only forms; decide always normalizes them into
                     // DecisionAdded, GuardDispositionSet and, for a draft plan, ContractBaselined.
                     current
-                | GuardDispositionSet (id, disposition) ->
-                    { current with
-                        Guards =
-                            current.Guards
-                            |> List.map (fun guard ->
-                                if guard.Id = id then
-                                    { guard with Disposition = disposition }
-                                else
-                                    guard) }
                 | AddDecision _ ->
                     // Command-only form; decide always normalizes it into DecisionAdded.
                     current
@@ -8208,21 +8223,9 @@ module private Domain =
                 | ReopenTask _ ->
                     // Command-only form; decide always normalizes it into TaskReopened.
                     current
-                | TaskReopened request -> applyReopen current request
                 | ApplyContractPatch _ ->
                     // Command-only form; decide always normalizes it into ContractPatchApplied.
                     current
-                | ContractPatchApplied (patch, baselined) ->
-                    let next = applyContractPatch current patch
-
-                    if baselined then
-                        // an accepted post-baseline patch creates a new
-                        // contractRevision and refreshes the fingerprint.
-                        { next with
-                            ContractRevision = current.ContractRevision + 1
-                            ContractFingerprint = contractFingerprintOf (contractContentOf next) }
-                    else
-                        next
                 | ReconcileContractDrift _ ->
                     // Command-only form; decide always normalizes it into ContractDriftReconciled.
                     current
@@ -8262,22 +8265,6 @@ module private Domain =
                     // Command-only form; decide always normalizes it into ProfileDriftReconciled.
                     current
                 | ProfileDriftReconciled fingerprint -> { current with ProfileFingerprint = fingerprint }
-                | ProfileGuardsSynced synced ->
-                    // replace only profile-materialized guards so
-                    // task-design guards and their dispositions survive, and
-                    // persist the stable key provenance that sync correlated on.
-                    let guards = synced |> List.map _.Guard
-
-                    let keys =
-                        synced
-                        |> List.choose (fun item -> item.Key |> Option.map (fun key -> item.Guard.Id, key))
-                        |> Map.ofList
-
-                    { current with
-                        Guards =
-                            (current.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized))
-                            @ guards
-                        ProfileGuardKeys = keys }
                 | CompleteTask handoff ->
                     { current with
                         TerminalHandoff = Some handoff
