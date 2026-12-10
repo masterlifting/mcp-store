@@ -220,6 +220,11 @@ A task can bind review to the files it changes. Operator procedure:
   the verdict producer.
 - `task_apply` `track-changes` (`baseRef?`, `includes?`) captures the baseline
   once.
+- Authoring, profile guard sync and targeted restoration reject newly introduced
+  conflicts between applicable producer roles for a mandate. An applicable
+  evidence guard of the governed kind also constrains its certified verdict.
+  Omitted roles are unconstrained. Existing conflicts remain readable and are
+  not repaired automatically; dispositions remain available under their policies.
 - `task_apply` `record-coverage` (`mandate`, `bindingId`, `snapshotId`, `receipts`,
   optional `producerRole`, `producerId`) records receipts
   `{item, contentId, disposition: reviewed|notApplicable, reason?, findings?}`.

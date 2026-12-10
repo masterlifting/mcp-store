@@ -7905,17 +7905,61 @@ module private Domain =
                     | Error errors -> Error errors
                     | Ok events -> Ok events
 
+    let private roleConflicts (task: TaskModel) =
+        let coverage = coverageRequirements task
+        [ for guard, requirement in coverage do
+              match requirement.ProducerRole with
+              | None -> ()
+              | Some role ->
+                  for other in task.Guards do
+                      if other.Disposition = GuardDisposition.Applicable && guard.Id <> other.Id then
+                          let otherRole =
+                              match other.Requirement with
+                              | CoverageRequired value when value.Mandate = requirement.Mandate -> value.ProducerRole
+                              | EvidenceRequired value when value.Kind = requirement.Mandate -> value.ProducerRole
+                              | _ -> None
+                          match otherRole with
+                          | Some otherRole when role <> otherRole ->
+                              let first, second =
+                                  if guard.Id < other.Id then (guard.Id, role), (other.Id, otherRole)
+                                  else (other.Id, otherRole), (guard.Id, role)
+                              yield requirement.Mandate, first, second
+                          | _ -> () ]
+        |> List.distinct
+
+    let private prospectiveGuards (task: TaskModel) events =
+        events
+        |> List.fold (fun (current: TaskModel) event ->
+            match event with
+            | GuardAdded guard -> { current with Guards = current.Guards @ [ guard ] }
+            | ContractPatchApplied (patch, _) -> applyContractPatch current patch
+            | TaskReopened request -> applyReopen current request
+            | GuardDispositionSet (id, disposition) ->
+                { current with Guards = current.Guards |> List.map (fun guard -> if guard.Id = id then { guard with Disposition = disposition } else guard) }
+            | ProfileGuardsSynced synced ->
+                { current with Guards = (current.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized)) @ (synced |> List.map _.Guard) }
+            | _ -> current) task
+
+    let private rejectNewRoleConflicts task events =
+        let previous = roleConflicts task
+        match roleConflicts (prospectiveGuards task events) |> List.tryFind (fun conflict -> not (List.contains conflict previous)) with
+        | None -> Ok events
+        | Some (mandate, (firstId, firstRole), (secondId, secondRole)) ->
+            Error [ InvalidTransition $"coverage mandate '{evidenceKindToString mandate}' has conflicting producer roles: guard '{firstId}' requires '{firstRole}' and guard '{secondId}' requires '{secondRole}'" ]
+
     // while the persisted contract no longer matches its recorded
     // fingerprint, material mutations are rejected; only reconciliation may
     // proceed. Read-only analysis uses getTask/validateTask, not decide. The
     // decision instant is an explicit input so decide stays pure and
     // deterministic; the imperative apply boundary supplies it.
     let private decideWithTrustedContext (profiles: Map<string, EffectiveProfile>) (now: DateTimeOffset) trustedContext (observed: Observed) (task: TaskModel) command =
-        match command with
-        | ReconcileContractDrift _ -> decideCore profiles now trustedContext observed task command
-        | _ when contractDrift task ->
-            Error [ InvalidTransition (contractDriftMessage + "; reconcile before mutating state") ]
-        | _ -> decideCore profiles now trustedContext observed task command
+        let decision =
+            match command with
+            | ReconcileContractDrift _ -> decideCore profiles now trustedContext observed task command
+            | _ when contractDrift task ->
+                Error [ InvalidTransition (contractDriftMessage + "; reconcile before mutating state") ]
+            | _ -> decideCore profiles now trustedContext observed task command
+        decision |> Result.bind (rejectNewRoleConflicts task)
 
     let decideObserved (profiles: Map<string, EffectiveProfile>) (now: DateTimeOffset) (observed: Observed) (task: TaskModel) command =
         decideWithTrustedContext profiles now None observed task command
