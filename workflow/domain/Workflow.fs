@@ -4686,6 +4686,43 @@ module private Domain =
                 Error(InvalidInput $"WorkItem dependency cycle detected: {path}")
             | None -> Ok()
 
+    let private lifecycleEdges (items: WorkItem list) =
+        let rec edges (item: WorkItem) =
+            [ yield ((item.Id, false), (item.Id, true))
+              for dependency in item.DependsOn do
+                  yield ((dependency, true), (item.Id, false))
+              for child in item.Children do
+                  yield ((item.Id, false), (child.Id, false))
+                  yield ((child.Id, true), (item.Id, true))
+                  yield! edges child ]
+        items |> List.collect edges |> Set.ofList
+
+    let private validateNewLifecycleCycles before after =
+        let oldEdges = lifecycleEdges before
+        let newEdges = lifecycleEdges after
+        let added = Set.difference newEdges oldEdges
+        if Set.isEmpty added then
+            Ok()
+        else
+            let outgoing =
+                newEdges
+                |> Set.fold (fun adjacency (source, destination) ->
+                    let destinations = Map.tryFind source adjacency |> Option.defaultValue []
+                    Map.add source (destination :: destinations) adjacency) Map.empty
+            let reaches target start =
+                let rec visit visited pending =
+                    match pending with
+                    | [] -> false
+                    | node :: rest when node = target -> true
+                    | node :: rest when Set.contains node visited -> visit visited rest
+                    | node :: rest ->
+                        let destinations = Map.tryFind node outgoing |> Option.defaultValue []
+                        visit (Set.add node visited) (List.fold (fun work next -> next :: work) rest destinations)
+                visit Set.empty [ start ]
+            if added |> Set.exists (fun (source, destination) -> reaches source destination) then
+                Error(InvalidInput "WorkItem lifecycle cycle detected")
+            else Ok()
+
     let private validatedResumeCondition (ResumeCondition value) =
         nonEmpty "resume condition" value |> Result.map ResumeCondition
 
@@ -5367,6 +5404,7 @@ module private Domain =
             if Set.ofList workIds |> Set.count <> workIds.Length then
                 return! Error (InvalidInput "WorkItem IDs must be unique")
             do! validateWorkTreeDependencies workItems
+            do! validateNewLifecycleCycles [] workItems
             let materialized = syncProfileGuards [] Map.empty profile request.Kind false
             let task: TaskModel =
                 { Id = id
@@ -5697,20 +5735,8 @@ module private Domain =
                     | Some target -> not (isTerminalState target.State)
                     | None -> true)
 
-            let ancestorChecklistGuards =
-                ancestorItems workItem.Id task.WorkItems
-                |> List.filter (fun ancestor -> ancestor.State = PendingWork)
-                |> List.collect (fun ancestor ->
-                    task.Guards
-                    |> List.filter (fun guard ->
-                        guard.Checkpoint = BeforeStart
-                        && guard.Target = WorkItemTarget ancestor.Id
-                        && (match guard.Requirement with
-                            | ChecklistRequired _ -> true
-                            | _ -> false)))
-
             let unmetGuards =
-                (beforeStartGuards task workItem @ ancestorChecklistGuards)
+                beforeStartGuards task workItem
                 |> List.filter (fun guard -> not (guardSatisfied task guard))
                 |> List.map (fun guard -> UnmetGuard guard.Id)
 
@@ -5758,6 +5784,8 @@ module private Domain =
             | OpenQuestion id -> $"question '{id}' is open")
         |> String.concat "; "
 
+    let ancestorIsActive (ancestor: WorkItem) = ancestor.State = ActiveWork
+
     let private startEligibility (task: TaskModel) (id: string) =
         match findWorkItem id task.WorkItems with
         | None -> Error(NotFound $"WorkItem '{id}' was not found")
@@ -5771,8 +5799,7 @@ module private Domain =
             | Ready ->
                 match
                     ancestorItems id task.WorkItems
-                    // Pending ancestors are promoted with the started descendant.
-                    |> List.tryFind (fun ancestor -> ancestor.State <> PendingWork && ancestor.State <> ActiveWork)
+                    |> List.tryFind (ancestorIsActive >> not)
                 with
                 | Some ancestor ->
                     Error(
@@ -5780,7 +5807,6 @@ module private Domain =
                             $"WorkItem '{id}' cannot start while ancestor '{ancestor.Id}' is {stateName ancestor.State}"
                     )
                 | None ->
-                    // Open ancestor questions block the descendant's atomic activation.
                     match ancestorItems id task.WorkItems |> List.tryFind (fun ancestor -> questionBlocksWorkItem task ancestor.Id) with
                     | Some ancestor ->
                         Error(
@@ -5790,20 +5816,6 @@ module private Domain =
                     | None -> Ok()
 
     let canStartWorkItem (task: TaskModel) (id: string) = startEligibility task id
-
-    let private activatePath id (items: WorkItem list) =
-        let pathIds =
-            itemPath id items |> Option.map (List.map _.Id) |> Option.defaultValue [] |> Set.ofList
-
-        let rec apply (items: WorkItem list) =
-            items
-            |> List.map (fun item ->
-                let state =
-                    if pathIds.Contains item.Id && item.State = PendingWork then ActiveWork else item.State
-
-                { item with State = state; Children = apply item.Children })
-
-        apply items
 
     let private allAcceptanceVerified (task: TaskModel) =
         task.AcceptanceCriteria
@@ -7267,7 +7279,15 @@ module private Domain =
                 match validateContractPatch task patch with
                 | Error error -> Error [ error ]
                 | Ok validPatch ->
-                    match validateWorkTreeDependencies (applyContractPatch task validPatch).WorkItems with
+                    let proposedItems = (applyContractPatch task validPatch).WorkItems
+                    let topologyValidation =
+                        match validPatch with
+                        | ContractPatch.AddWorkItem _
+                        | ContractPatch.SetDependencies _ ->
+                            validateWorkTreeDependencies proposedItems
+                            |> Result.bind (fun () -> validateNewLifecycleCycles task.WorkItems proposedItems)
+                        | _ -> Ok()
+                    match topologyValidation with
                     | Error error -> Error [ error ]
                     | Ok() ->
                         match (contractStateOf task) with
@@ -8059,7 +8079,7 @@ module private Domain =
         |> List.fold
             (fun (current: TaskModel) event ->
                 match event with
-                | StartWorkItem id -> { current with WorkItems = activatePath id current.WorkItems }
+                | StartWorkItem id -> { current with WorkItems = mapWorkItem id (fun item -> { item with State = ActiveWork }) current.WorkItems }
                 | ContractBaselined fingerprint ->
                     // the fingerprint recorded at baseline anchors the
                     // canonical contract; the initial revision established at create
@@ -9640,7 +9660,7 @@ let private readyProjection (task: TaskModel) (offset: int) (limit: int) =
 
                 Domain.ancestorItems item.Id task.WorkItems
                 |> List.iter (fun ancestor ->
-                    if ancestor.State <> PendingWork && ancestor.State <> ActiveWork then
+                    if not (Domain.ancestorIsActive ancestor) then
                         add "ancestorState" (Some ancestor.Id) (Some(Domain.stateName ancestor.State)) None
                     if Domain.questionBlocksWorkItem task ancestor.Id then
                         Domain.openQuestionsForWorkItem task ancestor.Id

@@ -147,6 +147,23 @@ In `task_apply` arguments, wrap the command shown as
 
 ## Lifecycle, history, and authority
 
+On disposable fixtures, verify a pending, waiting, blocked, done or skipped
+ancestor yields an `ancestorState` blocker and denies descendant start without
+changing bytes or revision. Start ancestors explicitly in order and confirm each
+checks its own prerequisites and guards; starting a child changes only that
+child. Verify an open ancestor question still blocks start and that readiness
+agrees with start, including direct done-dependency evidence guards.
+
+For lifecycle cycles, exercise both create and topology patches with a parent
+depending on an item that depends on its child, and the reverse finish-mediated
+arrangement. Expect rejection without persistence; include acyclic controls.
+Load a disposable graph admitted by the previous producer with such a cycle,
+confirm reads and unrelated mutations remain possible, and repair it by pure
+dependency removals on pending items, including multiple removals when needed.
+For a baselined task use the actual trusted native User confirmation; do not
+forge authority. Check declined confirmation leaves bytes and revisions intact.
+Record these candidate checks as evidence only when actually performed.
+
 Complete a disposable task through normal commands, retaining its terminal
 handoff and history. Approve the plan first; approval establishes the contract
 baseline. Record actual evidence and verify the acceptance criterion before
@@ -313,8 +330,8 @@ current revision before each `task_apply`.
 1. Add a WorkItem checklist guard with `requirement: "checklistRequired"`,
    `kind: "review"`, target `workItem:W1`, checkpoint `beforeStart`. Verify
    `task_ready` shows a `guard` blocker and `start` is denied with
-   `CHECKLIST_REQUIRED`. Repeat when starting a child whose pending ancestor
-   has the unsatisfied guard.
+    `CHECKLIST_REQUIRED`. With a pending ancestor, verify the child is blocked
+    by ancestor state; start the ancestor only after satisfying its own guard.
 2. Verify guard validation rejects a task target, wrong checkpoint,
    `minimumCount` other than 1, producer role or independence, coordinator
    applicability/waiver policy. Confirm user-level allowed policies are
