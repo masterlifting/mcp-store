@@ -181,6 +181,15 @@ only changed words (removed/added, with invisible differences escaped),
 removed/added dependencies, or (for weakening reclassification) changed values,
 reason, warning and added guards. Warnings remain visible.
 
+Guard evidence scope: a task-target `evidenceRequired` guard counts task Evidence;
+a WorkItem-target `evidenceRequired` guard counts the Evidence the WorkItem
+references from its own completion. At `beforeStart` it also counts the references of
+its completed (`done`) direct dependencies, so attach the required Evidence when
+completing a prerequisite WorkItem that the guarded WorkItem depends on. A
+`beforeStart` guard is checked only at `start`: later supersession does not stop
+active work, but a WorkItem that returns to `pending` (`resume`, `reopen`) must
+pass it again.
+
 A task-target `evidenceRequired` guard with `independent: true` can never be
 satisfied, because independence is proven against a WorkItem owner. Authoring
 (`add-guard`, `addGuard`, profile guards) rejects it; coverage guards are

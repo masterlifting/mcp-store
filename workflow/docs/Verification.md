@@ -355,3 +355,48 @@ current revision before each `task_apply`.
     with the prior values; both must remain unchanged.
 
 Record each unrun case as unqualified.
+
+## Before-start evidence guards (disposable only)
+
+Use a disposable project root and candidate build. These are candidate
+instructions, not execution evidence.
+
+1. Add `evidenceRequired` guard G1 (kind `verify`, `minimumCount` 1) on
+   `workItem:W2` at `beforeStart`, where W2 depends on W1. Add the Evidence and
+   complete W1 with it in `evidenceRefs`. Verify `task_ready` shows no guard
+   blocker for W2 and `start` of W2 succeeds.
+2. Negatives, each on a fresh task with `start` of W2 denied by the guard and
+   `runtime.json` bytes and `stateRevision` unchanged: Evidence recorded but not
+   attached to W1; W1 not yet `done`; the Evidence superseded after W1
+   completed; wrong `kind` or `producerRole`; the same Evidence attached twice
+   (or to W1 and W2) with `minimumCount` 2; `independent: true` where the
+   producer equals W2's effective owner.
+3. Verify a `beforeComplete` guard and a task-target guard are unchanged: they
+   do not count dependency Evidence.
+4. Upgrade of a blocked approved execution task. With the previous producer,
+   create two execution tasks: W2 depends on W1, and an `always`/`notWaivable` G1
+   as in step 1. Approve the plan, complete W1, and verify an acceptance criterion
+   with the Evidence. In variant A, W1 completes with the Evidence in
+   `evidenceRefs`; in variant B, it completes without refs. Verify `start` of W2
+   is denied on the previous producer, and record each `runtime.json` SHA-256.
+   Switch to the candidate without recreating or editing the files, then:
+   - Verify `task_get` keeps the plan approval Decision, the verified criterion,
+     the done W1 and the Valid Evidence. Verify reads leave the hashes unchanged.
+     A `start` of W2 with a stale `expectedStateRevision` returns a revision
+     conflict and leaves the hash unchanged.
+   - Variant A: `task_ready` shows W2 startable and `start` succeeds.
+   - Variant B: `task_ready` still shows the G1 blocker. Apply
+     `apply-contract-patch` `addWorkItem` W3, then `setDependencies` W2 ->
+     `[W1, W3]` (both Coordinator authority; each records a `contractRevision`
+     audit Decision). Start W3, complete it with the existing Evidence in
+     `evidenceRefs`, and verify `task_ready` shows W2 startable and `start`
+     succeeds. Verify no Evidence was added and the approval and criterion stay
+     unchanged.
+5. Lifecycle: the guard is checked only at `start`. Superseding the Evidence
+   after W2 started leaves W2 active; it prunes the ref from W1 and resets
+   criteria that cited it. A `resume` after `wait` or `block` returns W2 to
+   `pending`, so it must pass the guard again at its next `start`. After a task `reopen`, a reopened W1
+   is pending again while a done W2 stays done; a reopened W2 is pending and
+   starts again while a done dependency still references Valid Evidence.
+
+Record each unrun case as unqualified.

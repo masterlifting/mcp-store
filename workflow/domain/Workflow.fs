@@ -5404,16 +5404,26 @@ module private Domain =
     let private allWorkTerminal (task: TaskModel) =
         flattenItems task.WorkItems |> List.forall (fun item -> isTerminalState item.State)
 
-    // Guard scope: a WorkItemTarget Guard sees only Valid Evidence the
-    // WorkItem explicitly references; a TaskTarget Guard sees task-level Evidence.
-    let private guardEvidence (task: TaskModel) target =
-        match target with
+    // Guard scope: a WorkItemTarget Guard sees the Evidence the WorkItem references; at beforeStart that
+    // WorkItem has no completion refs yet, so it also sees refs of its completed direct dependencies.
+    // A TaskTarget Guard sees task-level Evidence.
+    let private guardEvidence (task: TaskModel) (guard: Guard) =
+        match guard.Target with
         | TaskTarget -> task.Evidence
         | WorkItemTarget id ->
             match findWorkItem id task.WorkItems with
             | None -> []
             | Some item ->
-                item.EvidenceRefs
+                let dependencyRefs =
+                    if guard.Checkpoint = BeforeStart then
+                        item.DependsOn
+                        |> List.choose (fun dependencyId -> findWorkItem dependencyId task.WorkItems)
+                        |> List.filter (fun dependency -> dependency.State = DoneWork)
+                        |> List.collect (fun dependency -> dependency.EvidenceRefs)
+                    else
+                        []
+
+                item.EvidenceRefs @ dependencyRefs
                 |> List.choose (fun reference ->
                     task.Evidence |> List.tryFind (fun record -> record.Evidence.Id = reference))
 
@@ -5604,7 +5614,7 @@ module private Domain =
                 let governed = governedMandates task |> List.contains requirement.Kind
 
                 let matching =
-                    guardEvidence task guard.Target
+                    guardEvidence task guard
                     |> List.filter (fun record ->
                         record.Validity = Valid
                         && record.Evidence.Kind = requirement.Kind
