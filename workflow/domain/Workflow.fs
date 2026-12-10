@@ -9997,12 +9997,12 @@ let cleanTask root requestedTaskId operation : Async<Result<CleanResult, Runtime
                                 let archive = operation = CleanOperation.Archive
                                 if archive then inspectDurableTask taskDirectory
                                 let tasksDirectory = Path.GetDirectoryName taskDirectory
-                                let archives = Path.Combine(tasksDirectory, "archives")
+                                let archives = Path.Combine(tasksDirectory, ".archive")
                                 let destination = Path.Combine(archives, requestedTaskId)
                                 if archive then
                                     if pathEntryExists archives then
                                         let attrs = cleanAttributes archives
-                                        if not (attrs.HasFlag FileAttributes.Directory) then raise (IOException "archives path is not a directory")
+                                        if not (attrs.HasFlag FileAttributes.Directory) then raise (IOException ".archive path is not a directory")
                                     if pathEntryExists destination then raise (IOException "archive destination already exists")
                                 if archive then
                                     Directory.CreateDirectory archives |> ignore
