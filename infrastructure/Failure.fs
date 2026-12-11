@@ -7,27 +7,9 @@ module SharedFailure
 open System
 open System.Threading.Tasks
 
-// Async.AwaitTask reports a faulted task as AggregateException; surface its
-// single operational cause so focused catches can classify it.
-let awaitOperational (work: Task<'T>) : Async<'T> =
-    async {
-        try
-            return! Async.AwaitTask work
-        with
-        | :? AggregateException as aggregate when aggregate.InnerExceptions.Count = 1 ->
-            return raise aggregate.InnerExceptions.[0]
-        | error -> return raise error
-    }
+let awaitOperational (work: Task<'T>) : Async<'T> = Async.Await work
 
-let awaitComplete (work: Task) : Async<unit> =
-    async {
-        try
-            do! Async.AwaitTask work
-        with
-        | :? AggregateException as aggregate when aggregate.InnerExceptions.Count = 1 ->
-            return raise aggregate.InnerExceptions.[0]
-        | error -> return raise error
-    }
+let awaitComplete (work: Task) : Async<unit> = Async.Await work
 
 // Typed expected failures. Cases carry structured context (operation, exit code,
 // expected/actual, transport location) rather than only formatted text.
