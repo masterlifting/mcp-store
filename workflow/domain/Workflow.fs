@@ -7864,23 +7864,23 @@ module private Domain =
                               syncProfileGuards task.Guards task.ProfileGuardKeys profile task.Kind true
                           ) ]
 
+    let private applyProfileGuards (syncedGuards: MaterializedGuard list) (task: TaskModel) =
+        { task with
+            Guards =
+                (task.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized))
+                @ (syncedGuards |> List.map _.Guard)
+            ProfileGuardKeys =
+                syncedGuards
+                |> List.choose (fun item -> item.Key |> Option.map (fun key -> item.Guard.Id, key))
+                |> Map.ofList }
+
     // A drifted Draft contract absorbs the current profile guards before any
     // command is validated; returns the synced guards and the prospective task.
     let private draftProfileSync (profile: EffectiveProfile) (task: TaskModel) =
         let syncedGuards =
             syncProfileGuards task.Guards task.ProfileGuardKeys profile task.Kind false
 
-        let prospective =
-            { task with
-                Guards =
-                    (task.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized))
-                    @ (syncedGuards |> List.map _.Guard)
-                ProfileGuardKeys =
-                    syncedGuards
-                    |> List.choose (fun item -> item.Key |> Option.map (fun key -> item.Guard.Id, key))
-                    |> Map.ofList }
-
-        syncedGuards, prospective
+        syncedGuards, applyProfileGuards syncedGuards task
 
     // The task a command is decided against: a drifted Draft is shown with the
     // profile guards the same apply will sync, so a confirmation renders exactly
@@ -7985,13 +7985,7 @@ module private Domain =
         | GuardDispositionSet (id, disposition) ->
             Some { current with Guards = current.Guards |> List.map (fun guard -> if guard.Id = id then { guard with Disposition = disposition } else guard) }
         | ProfileGuardsSynced synced ->
-            let keys =
-                synced
-                |> List.choose (fun item -> item.Key |> Option.map (fun key -> item.Guard.Id, key))
-                |> Map.ofList
-            Some { current with
-                       Guards = (current.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized)) @ (synced |> List.map _.Guard)
-                       ProfileGuardKeys = keys }
+            Some (applyProfileGuards synced current)
         | _ -> None
 
     let private rejectNewRoleConflicts task events =
