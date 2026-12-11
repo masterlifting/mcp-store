@@ -117,8 +117,9 @@ fields by type:
 - `denial`: `type` only; used when a start denial has no typed readiness
   blocker.
 
-Ancestor eligibility checks pending ancestors' `checklistRequired` guards.
-Other ancestor guards and dependencies are not checked.
+Every ancestor must already be Active; starting a WorkItem changes only that
+WorkItem. Open ancestor questions also block it. Start each ancestor explicitly,
+so its own dependencies and guards are checked at its start.
 Pagination defaults to offset 0 and limit 25, accepts limits 1–100, evaluates
 eligibility only for the selected page, and shows at most 20 blockers per item
 while reporting totals, truncation, and the next offset. A projection reads one
@@ -133,7 +134,7 @@ case-folding, or aliasing. Profiles own their evidence-kind vocabulary, such as
 
 `task_apply` supports the closed work-item patch operations `addWorkItem`,
 `updateWorkItem`, `removeWorkItem`, and `setDependencies`. IDs and references
-are validated, dependency cycles and no-op changes are rejected, and removal is
+are validated, newly introduced lifecycle cycles and no-op changes are rejected, and removal is
 limited to an unreferenced pending leaf without checklist rounds. Baselined
 changes that weaken existing obligations need trusted User authority and fail
 closed without it. Reopen
@@ -143,6 +144,12 @@ Coordinator-authorized, preserves records, and does not change
 and evidence invalidation that makes a complete task incomplete) archives the
 current handoff once into `completionHistory`. Reopen is Coordinator-authorized
 and asks no native confirmation.
+
+Lifecycle cycle detection models each WorkItem's start before its finish,
+parent start before child start, child finish before parent finish, and
+dependency finish before dependent start. Create and topology edits reject
+new cycles; existing graphs remain readable and pure dependency removal can
+repair them incrementally, subject to the existing authority rules.
 
 ### Plan approval
 
@@ -220,6 +227,11 @@ A task can bind review to the files it changes. Operator procedure:
   the verdict producer.
 - `task_apply` `track-changes` (`baseRef?`, `includes?`) captures the baseline
   once.
+- Authoring, profile guard sync and targeted restoration reject newly introduced
+  conflicts between applicable producer roles for a mandate. An applicable
+  evidence guard of the governed kind also constrains its certified verdict.
+  Omitted roles are unconstrained. Existing conflicts remain readable and are
+  not repaired automatically; dispositions remain available under their policies.
 - `task_apply` `record-coverage` (`mandate`, `bindingId`, `snapshotId`, `receipts`,
   optional `producerRole`, `producerId`) records receipts
   `{item, contentId, disposition: reviewed|notApplicable, reason?, findings?}`.
@@ -459,10 +471,11 @@ Operator procedure:
 - `add-guard` / `addGuard` accepts `requirement: "checklistRequired"` with the
   mandate in `kind`. It targets `workItem:<id>` at `beforeStart`; applicability
   is `always` or `explicitDecision:user`, and waiver is `notWaivable` or
-  `waivableBy:user`. Producer role and independence are not supported. An
+  `waivableBy:user`. The target must be Pending when the guard is added.
+  For Active work, block, resume, add the guard, register the checklist, then
+  start again. Producer role and independence are not supported. An
   applicable guard without a registered round gives `task_ready` a `guard`
-  blocker and denies `start` with a `CHECKLIST_REQUIRED` prefix, including for
-  pending ancestors implicitly activated by start.
+  blocker and denies `start` with a `CHECKLIST_REQUIRED` prefix.
 - Register with `register-checklist
   {workItemId, mandate, criteria:[{id, text, files?}]}`. The task must be open
   and the WorkItem Pending. Supply 1–100 criteria, unique `C`-number IDs,
@@ -482,7 +495,11 @@ Operator procedure:
   nonblank reason and no refs. Producer fields are asserted correlation only;
   eligibility is not enforced.
   Each call accepts at most 100 results; a task holds at most 50 rounds and a
-  round at most 1000 results (`CHECKLIST_INVALID` beyond those limits).
+  round at most 1000 results. On overflow, the latest result per criterion and
+  older failed results with still-valid finding Evidence are retained in order;
+  other results in that round are discarded. Earlier rounds are unchanged.
+  If the retained results still exceed the limit, the call fails with
+  `CHECKLIST_INVALID` and persists nothing.
 - For scoped criteria, Workflow identifies declared files through the Git
   observer before and after recording and stamps their identities. The binding
   covers live contract content, profile fingerprint and mandate. A change

@@ -4686,6 +4686,43 @@ module private Domain =
                 Error(InvalidInput $"WorkItem dependency cycle detected: {path}")
             | None -> Ok()
 
+    let private lifecycleEdges (items: WorkItem list) =
+        let rec edges (item: WorkItem) =
+            [ yield ((item.Id, false), (item.Id, true))
+              for dependency in item.DependsOn do
+                  yield ((dependency, true), (item.Id, false))
+              for child in item.Children do
+                  yield ((item.Id, false), (child.Id, false))
+                  yield ((child.Id, true), (item.Id, true))
+                  yield! edges child ]
+        items |> List.collect edges |> Set.ofList
+
+    let private validateNewLifecycleCycles before after =
+        let oldEdges = lifecycleEdges before
+        let newEdges = lifecycleEdges after
+        let added = Set.difference newEdges oldEdges
+        if Set.isEmpty added then
+            Ok()
+        else
+            let outgoing =
+                newEdges
+                |> Set.fold (fun adjacency (source, destination) ->
+                    let destinations = Map.tryFind source adjacency |> Option.defaultValue []
+                    Map.add source (destination :: destinations) adjacency) Map.empty
+            let reaches target start =
+                let rec visit visited pending =
+                    match pending with
+                    | [] -> false
+                    | node :: rest when node = target -> true
+                    | node :: rest when Set.contains node visited -> visit visited rest
+                    | node :: rest ->
+                        let destinations = Map.tryFind node outgoing |> Option.defaultValue []
+                        visit (Set.add node visited) (List.fold (fun work next -> next :: work) rest destinations)
+                visit Set.empty [ start ]
+            if added |> Set.exists (fun (source, destination) -> reaches source destination) then
+                Error(InvalidInput "WorkItem lifecycle cycle detected")
+            else Ok()
+
     let private validatedResumeCondition (ResumeCondition value) =
         nonEmpty "resume condition" value |> Result.map ResumeCondition
 
@@ -5367,6 +5404,7 @@ module private Domain =
             if Set.ofList workIds |> Set.count <> workIds.Length then
                 return! Error (InvalidInput "WorkItem IDs must be unique")
             do! validateWorkTreeDependencies workItems
+            do! validateNewLifecycleCycles [] workItems
             let materialized = syncProfileGuards [] Map.empty profile request.Kind false
             let task: TaskModel =
                 { Id = id
@@ -5473,6 +5511,22 @@ module private Domain =
         task.Evidence
         |> List.filter (fun record -> record.Validity = Valid)
         |> List.map (fun record -> record.Evidence.Id)
+
+    let private retainedChecklistResults (task: TaskModel) (existing: ChecklistResult list) (added: ChecklistResult list) =
+        let combined = existing @ added
+        if combined.Length <= ChecklistRules.maxResults then combined
+        else
+            let valid = validEvidenceIds task |> Set.ofList
+            combined
+            |> List.rev
+            |> List.fold (fun (seen, retained) item ->
+                let latest = not (Set.contains item.CriterionId seen)
+                let openFinding =
+                    match item.Outcome with
+                    | Failed refs -> refs |> List.exists valid.Contains
+                    | _ -> false
+                Set.add item.CriterionId seen, if latest || openFinding then item :: retained else retained) (Set.empty, [])
+            |> snd
 
     let latestChecklistRounds (task: TaskModel) : ChecklistRound list =
         task.Checklists
@@ -5697,20 +5751,8 @@ module private Domain =
                     | Some target -> not (isTerminalState target.State)
                     | None -> true)
 
-            let ancestorChecklistGuards =
-                ancestorItems workItem.Id task.WorkItems
-                |> List.filter (fun ancestor -> ancestor.State = PendingWork)
-                |> List.collect (fun ancestor ->
-                    task.Guards
-                    |> List.filter (fun guard ->
-                        guard.Checkpoint = BeforeStart
-                        && guard.Target = WorkItemTarget ancestor.Id
-                        && (match guard.Requirement with
-                            | ChecklistRequired _ -> true
-                            | _ -> false)))
-
             let unmetGuards =
-                (beforeStartGuards task workItem @ ancestorChecklistGuards)
+                beforeStartGuards task workItem
                 |> List.filter (fun guard -> not (guardSatisfied task guard))
                 |> List.map (fun guard -> UnmetGuard guard.Id)
 
@@ -5758,6 +5800,8 @@ module private Domain =
             | OpenQuestion id -> $"question '{id}' is open")
         |> String.concat "; "
 
+    let ancestorIsActive (ancestor: WorkItem) = ancestor.State = ActiveWork
+
     let private startEligibility (task: TaskModel) (id: string) =
         match findWorkItem id task.WorkItems with
         | None -> Error(NotFound $"WorkItem '{id}' was not found")
@@ -5771,8 +5815,7 @@ module private Domain =
             | Ready ->
                 match
                     ancestorItems id task.WorkItems
-                    // Pending ancestors are promoted with the started descendant.
-                    |> List.tryFind (fun ancestor -> ancestor.State <> PendingWork && ancestor.State <> ActiveWork)
+                    |> List.tryFind (ancestorIsActive >> not)
                 with
                 | Some ancestor ->
                     Error(
@@ -5780,7 +5823,6 @@ module private Domain =
                             $"WorkItem '{id}' cannot start while ancestor '{ancestor.Id}' is {stateName ancestor.State}"
                     )
                 | None ->
-                    // Open ancestor questions block the descendant's atomic activation.
                     match ancestorItems id task.WorkItems |> List.tryFind (fun ancestor -> questionBlocksWorkItem task ancestor.Id) with
                     | Some ancestor ->
                         Error(
@@ -5790,20 +5832,6 @@ module private Domain =
                     | None -> Ok()
 
     let canStartWorkItem (task: TaskModel) (id: string) = startEligibility task id
-
-    let private activatePath id (items: WorkItem list) =
-        let pathIds =
-            itemPath id items |> Option.map (List.map _.Id) |> Option.defaultValue [] |> Set.ofList
-
-        let rec apply (items: WorkItem list) =
-            items
-            |> List.map (fun item ->
-                let state =
-                    if pathIds.Contains item.Id && item.State = PendingWork then ActiveWork else item.State
-
-                { item with State = state; Children = apply item.Children })
-
-        apply items
 
     let private allAcceptanceVerified (task: TaskModel) =
         task.AcceptanceCriteria
@@ -5856,6 +5884,13 @@ module private Domain =
                     result {
                         if target = TaskTarget || spec.Checkpoint <> BeforeStart then
                             return! Error(InvalidInput "a checklistRequired guard must target a WorkItem before start")
+                        match target with
+                        | WorkItemTarget targetId ->
+                            match findWorkItem targetId task.WorkItems with
+                            | Some item when item.State <> PendingWork ->
+                                return! Error(InvalidTransition $"checklistRequired guard '{id}' requires Pending WorkItem '{targetId}'")
+                            | _ -> ()
+                        | TaskTarget -> ()
                         if spec.Applicability <> Always && spec.Applicability <> ExplicitDecision MinimumAuthority.UserAuthority then
                             return! Error(InvalidInput "a checklistRequired guard applicability must be always or explicitDecision:user")
                         if spec.Waiver <> NotWaivable && spec.Waiver <> WaivableBy MinimumAuthority.UserAuthority then
@@ -6909,7 +6944,7 @@ module private Domain =
                         return { CriterionId = id; Outcome = outcome; Files = files; BindingId = checklistBindingId task submission.Mandate; ProducerRole = role; ProducerId = producer; RecordedAt = now }
                     })
                 |> collectResults
-            if round.Results.Length + results.Length > ChecklistRules.maxResults then return! Error(invalid "result count limit exceeded")
+            if (retainedChecklistResults task round.Results results).Length > ChecklistRules.maxResults then return! Error(invalid "result count limit exceeded")
             return [ ChecklistResultsRecorded(submission.WorkItemId, submission.Mandate, results) ]
         }
         |> Result.mapError List.singleton
@@ -7267,7 +7302,15 @@ module private Domain =
                 match validateContractPatch task patch with
                 | Error error -> Error [ error ]
                 | Ok validPatch ->
-                    match validateWorkTreeDependencies (applyContractPatch task validPatch).WorkItems with
+                    let proposedItems = (applyContractPatch task validPatch).WorkItems
+                    let topologyValidation =
+                        match validPatch with
+                        | ContractPatch.AddWorkItem _
+                        | ContractPatch.SetDependencies _ ->
+                            validateWorkTreeDependencies proposedItems
+                            |> Result.bind (fun () -> validateNewLifecycleCycles task.WorkItems proposedItems)
+                        | _ -> Ok()
+                    match topologyValidation with
                     | Error error -> Error [ error ]
                     | Ok() ->
                         match (contractStateOf task) with
@@ -7821,23 +7864,23 @@ module private Domain =
                               syncProfileGuards task.Guards task.ProfileGuardKeys profile task.Kind true
                           ) ]
 
+    let private applyProfileGuards (syncedGuards: MaterializedGuard list) (task: TaskModel) =
+        { task with
+            Guards =
+                (task.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized))
+                @ (syncedGuards |> List.map _.Guard)
+            ProfileGuardKeys =
+                syncedGuards
+                |> List.choose (fun item -> item.Key |> Option.map (fun key -> item.Guard.Id, key))
+                |> Map.ofList }
+
     // A drifted Draft contract absorbs the current profile guards before any
     // command is validated; returns the synced guards and the prospective task.
     let private draftProfileSync (profile: EffectiveProfile) (task: TaskModel) =
         let syncedGuards =
             syncProfileGuards task.Guards task.ProfileGuardKeys profile task.Kind false
 
-        let prospective =
-            { task with
-                Guards =
-                    (task.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized))
-                    @ (syncedGuards |> List.map _.Guard)
-                ProfileGuardKeys =
-                    syncedGuards
-                    |> List.choose (fun item -> item.Key |> Option.map (fun key -> item.Guard.Id, key))
-                    |> Map.ofList }
-
-        syncedGuards, prospective
+        syncedGuards, applyProfileGuards syncedGuards task
 
     // The task a command is decided against: a drifted Draft is shown with the
     // profile guards the same apply will sync, so a confirmation renders exactly
@@ -7905,17 +7948,75 @@ module private Domain =
                     | Error errors -> Error errors
                     | Ok events -> Ok events
 
+    let private roleConflicts (task: TaskModel) =
+        let coverage = coverageRequirements task
+        [ for guard, requirement in coverage do
+              match requirement.ProducerRole with
+              | None -> ()
+              | Some role ->
+                  for other in task.Guards do
+                      if other.Disposition = GuardDisposition.Applicable && guard.Id <> other.Id then
+                          let otherRole =
+                              match other.Requirement with
+                              | CoverageRequired value when value.Mandate = requirement.Mandate -> value.ProducerRole
+                              | EvidenceRequired value when value.Kind = requirement.Mandate -> value.ProducerRole
+                              | _ -> None
+                          match otherRole with
+                          | Some otherRole when role <> otherRole ->
+                              let first, second =
+                                  if guard.Id < other.Id then (guard.Id, role), (other.Id, otherRole)
+                                  else (other.Id, otherRole), (guard.Id, role)
+                              yield requirement.Mandate, first, second
+                          | _ -> () ]
+        |> List.distinct
+
+    let private guardTransition (current: TaskModel) event =
+        match event with
+        | GuardAdded guard -> Some { current with Guards = current.Guards @ [ guard ] }
+        | ContractPatchApplied (patch, baselined) ->
+            let next = applyContractPatch current patch
+            Some (
+                if baselined then
+                    { next with
+                        ContractRevision = current.ContractRevision + 1
+                        ContractFingerprint = contractFingerprintOf (contractContentOf next) }
+                else next)
+        | TaskReopened request -> Some (applyReopen current request)
+        | GuardDispositionSet (id, disposition) ->
+            Some { current with Guards = current.Guards |> List.map (fun guard -> if guard.Id = id then { guard with Disposition = disposition } else guard) }
+        | ProfileGuardsSynced synced ->
+            Some (applyProfileGuards synced current)
+        | _ -> None
+
+    let private rejectNewRoleConflicts task events =
+        let prospective =
+            events
+            |> List.fold (fun state event ->
+                match guardTransition (Option.defaultValue task state) event with
+                | Some next -> Some next
+                | None -> state) None
+        match prospective with
+        | None -> Ok events
+        | Some next ->
+            let previous = roleConflicts task
+            match roleConflicts next |> List.tryFind (fun conflict -> not (List.contains conflict previous)) with
+            | None -> Ok events
+            | Some (mandate, (firstId, firstRole), (secondId, secondRole)) ->
+                Error [ InvalidTransition $"coverage mandate '{evidenceKindToString mandate}' has conflicting producer roles: guard '{firstId}' requires '{firstRole}' and guard '{secondId}' requires '{secondRole}'" ]
+
     // while the persisted contract no longer matches its recorded
     // fingerprint, material mutations are rejected; only reconciliation may
     // proceed. Read-only analysis uses getTask/validateTask, not decide. The
     // decision instant is an explicit input so decide stays pure and
     // deterministic; the imperative apply boundary supplies it.
     let private decideWithTrustedContext (profiles: Map<string, EffectiveProfile>) (now: DateTimeOffset) trustedContext (observed: Observed) (task: TaskModel) command =
-        match command with
-        | ReconcileContractDrift _ -> decideCore profiles now trustedContext observed task command
-        | _ when contractDrift task ->
-            Error [ InvalidTransition (contractDriftMessage + "; reconcile before mutating state") ]
-        | _ -> decideCore profiles now trustedContext observed task command
+        let decision =
+            match command with
+            | ReconcileContractDrift _ -> decideCore profiles now trustedContext observed task command
+            | _ when contractDrift task ->
+                Error [ InvalidTransition (contractDriftMessage + "; reconcile before mutating state") ]
+            | _ -> decideCore profiles now trustedContext observed task command
+        decision |> Result.bind (rejectNewRoleConflicts task)
 
     let decideObserved (profiles: Map<string, EffectiveProfile>) (now: DateTimeOffset) (observed: Observed) (task: TaskModel) command =
         decideWithTrustedContext profiles now None observed task command
@@ -8015,7 +8116,7 @@ module private Domain =
         |> List.fold
             (fun (current: TaskModel) event ->
                 match event with
-                | StartWorkItem id -> { current with WorkItems = activatePath id current.WorkItems }
+                | StartWorkItem id -> { current with WorkItems = mapWorkItem id (fun item -> { item with State = ActiveWork }) current.WorkItems }
                 | ContractBaselined fingerprint ->
                     // the fingerprint recorded at baseline anchors the
                     // canonical contract; the initial revision established at create
@@ -8082,22 +8183,17 @@ module private Domain =
                 | AddGuard _ ->
                     // Command-only form; decide always normalizes it into GuardAdded.
                     current
-                | GuardAdded guard -> { current with Guards = current.Guards @ [ guard ] }
+                | GuardAdded _
+                | GuardDispositionSet _
+                | TaskReopened _
+                | ContractPatchApplied _
+                | ProfileGuardsSynced _ -> guardTransition current event |> Option.get
                 | ApprovePlan _
                 | MarkGuardNotApplicable _
                 | WaiveGuard _ ->
                     // Command-only forms; decide always normalizes them into
                     // DecisionAdded, GuardDispositionSet and, for a draft plan, ContractBaselined.
                     current
-                | GuardDispositionSet (id, disposition) ->
-                    { current with
-                        Guards =
-                            current.Guards
-                            |> List.map (fun guard ->
-                                if guard.Id = id then
-                                    { guard with Disposition = disposition }
-                                else
-                                    guard) }
                 | AddDecision _ ->
                     // Command-only form; decide always normalizes it into DecisionAdded.
                     current
@@ -8121,21 +8217,9 @@ module private Domain =
                 | ReopenTask _ ->
                     // Command-only form; decide always normalizes it into TaskReopened.
                     current
-                | TaskReopened request -> applyReopen current request
                 | ApplyContractPatch _ ->
                     // Command-only form; decide always normalizes it into ContractPatchApplied.
                     current
-                | ContractPatchApplied (patch, baselined) ->
-                    let next = applyContractPatch current patch
-
-                    if baselined then
-                        // an accepted post-baseline patch creates a new
-                        // contractRevision and refreshes the fingerprint.
-                        { next with
-                            ContractRevision = current.ContractRevision + 1
-                            ContractFingerprint = contractFingerprintOf (contractContentOf next) }
-                    else
-                        next
                 | ReconcileContractDrift _ ->
                     // Command-only form; decide always normalizes it into ContractDriftReconciled.
                     current
@@ -8175,22 +8259,6 @@ module private Domain =
                     // Command-only form; decide always normalizes it into ProfileDriftReconciled.
                     current
                 | ProfileDriftReconciled fingerprint -> { current with ProfileFingerprint = fingerprint }
-                | ProfileGuardsSynced synced ->
-                    // replace only profile-materialized guards so
-                    // task-design guards and their dispositions survive, and
-                    // persist the stable key provenance that sync correlated on.
-                    let guards = synced |> List.map _.Guard
-
-                    let keys =
-                        synced
-                        |> List.choose (fun item -> item.Key |> Option.map (fun key -> item.Guard.Id, key))
-                        |> Map.ofList
-
-                    { current with
-                        Guards =
-                            (current.Guards |> List.filter (fun guard -> guard.Origin <> ProfileMaterialized))
-                            @ guards
-                        ProfileGuardKeys = keys }
                 | CompleteTask handoff ->
                     { current with
                         TerminalHandoff = Some handoff
@@ -8220,7 +8288,7 @@ module private Domain =
                             Checklists =
                                 current.Checklists
                                 |> List.mapi (fun index round ->
-                                    if index = targetIndex then { round with Results = round.Results @ results } else round) })
+                                    if index = targetIndex then { round with Results = retainedChecklistResults current round.Results results } else round) })
             task
 
 // Pure decide receives the decision instant explicitly. This public variant is
@@ -9596,7 +9664,7 @@ let private readyProjection (task: TaskModel) (offset: int) (limit: int) =
 
                 Domain.ancestorItems item.Id task.WorkItems
                 |> List.iter (fun ancestor ->
-                    if ancestor.State <> PendingWork && ancestor.State <> ActiveWork then
+                    if not (Domain.ancestorIsActive ancestor) then
                         add "ancestorState" (Some ancestor.Id) (Some(Domain.stateName ancestor.State)) None
                     if Domain.questionBlocksWorkItem task ancestor.Id then
                         Domain.openQuestionsForWorkItem task ancestor.Id
@@ -9910,12 +9978,12 @@ let cleanTask root requestedTaskId operation : Async<Result<CleanResult, Runtime
                                 let archive = operation = CleanOperation.Archive
                                 if archive then inspectDurableTask taskDirectory
                                 let tasksDirectory = Path.GetDirectoryName taskDirectory
-                                let archives = Path.Combine(tasksDirectory, "archives")
+                                let archives = Path.Combine(tasksDirectory, ".archive")
                                 let destination = Path.Combine(archives, requestedTaskId)
                                 if archive then
                                     if pathEntryExists archives then
                                         let attrs = cleanAttributes archives
-                                        if not (attrs.HasFlag FileAttributes.Directory) then raise (IOException "archives path is not a directory")
+                                        if not (attrs.HasFlag FileAttributes.Directory) then raise (IOException ".archive path is not a directory")
                                     if pathEntryExists destination then raise (IOException "archive destination already exists")
                                 if archive then
                                     Directory.CreateDirectory archives |> ignore

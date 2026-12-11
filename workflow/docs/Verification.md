@@ -147,6 +147,23 @@ In `task_apply` arguments, wrap the command shown as
 
 ## Lifecycle, history, and authority
 
+On disposable fixtures, verify a pending, waiting, blocked, done or skipped
+ancestor yields an `ancestorState` blocker and denies descendant start without
+changing bytes or revision. Start ancestors explicitly in order and confirm each
+checks its own prerequisites and guards; starting a child changes only that
+child. Verify an open ancestor question still blocks start and that readiness
+agrees with start, including direct done-dependency evidence guards.
+
+For lifecycle cycles, exercise both create and topology patches with a parent
+depending on an item that depends on its child, and the reverse finish-mediated
+arrangement. Expect rejection without persistence; include acyclic controls.
+Load a disposable graph admitted by the previous producer with such a cycle,
+confirm reads and unrelated mutations remain possible, and repair it by pure
+dependency removals on pending items, including multiple removals when needed.
+For a baselined task use the actual trusted native User confirmation; do not
+forge authority. Check declined confirmation leaves bytes and revisions intact.
+Record these candidate checks as evidence only when actually performed.
+
 Complete a disposable task through normal commands, retaining its terminal
 handoff and history. Approve the plan first; approval establishes the contract
 baseline. Record actual evidence and verify the acceptance criterion before
@@ -313,12 +330,15 @@ current revision before each `task_apply`.
 1. Add a WorkItem checklist guard with `requirement: "checklistRequired"`,
    `kind: "review"`, target `workItem:W1`, checkpoint `beforeStart`. Verify
    `task_ready` shows a `guard` blocker and `start` is denied with
-   `CHECKLIST_REQUIRED`. Repeat when starting a child whose pending ancestor
-   has the unsatisfied guard.
+    `CHECKLIST_REQUIRED`. With a pending ancestor, verify the child is blocked
+    by ancestor state; start the ancestor only after satisfying its own guard.
 2. Verify guard validation rejects a task target, wrong checkpoint,
    `minimumCount` other than 1, producer role or independence, coordinator
    applicability/waiver policy. Confirm user-level allowed policies are
-   accepted.
+   accepted. Through both `add-guard` and `addGuard`, reject Active and Done
+   targets without changing bytes or revision. For Active work, block, resume,
+   add the guard, register a checklist and start again. Confirm existing records
+   remain readable.
 3. Try registration with a malformed criterion ID, duplicate ID, blank text,
    rooted path, `..`, `.git` segment or `:`. Expect rejection and no write.
 4. Register criteria, then test changed text, dropped earlier criterion and
@@ -353,6 +373,14 @@ current revision before each `task_apply`.
 9. Try `removeWorkItem` on an item with checklist rounds; expect refusal.
 10. For rejected calls above, compare `runtime.json` bytes and `stateRevision`
     with the prior values; both must remain unchanged.
+11. On a disposable latest round at 1000 results, record fresh results and verify
+    compaction retains each criterion's latest result and every older failed result
+    with any valid finding, in order, without changing earlier rounds. Confirm
+    unchanged criteria carry forward, a newer stale or failed result never falls
+    back to an older pass, and open findings still block checklist and coverage
+    Clean. Supersede findings and retry. Separately fill the round with retained
+    open findings so an append cannot fit: expect `CHECKLIST_INVALID` and unchanged
+    bytes and revision. Check a below-limit append leaves all history intact.
 
 Record each unrun case as unqualified.
 
