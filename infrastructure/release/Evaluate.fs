@@ -115,7 +115,7 @@ module VerifiedCandidate =
     let private archiveLabel = "<verified-archive>"
 
     let private sha256Hex (bytes: byte[]) : string =
-        SHA256.HashData bytes |> Convert.ToHexString |> fun v -> v.ToLowerInvariant()
+        SHA256.HashData bytes |> Convert.ToHexStringLower
 
     let private requireField (label: string) (value: string) : Result<unit, ReleaseError> =
         if String.IsNullOrWhiteSpace value then

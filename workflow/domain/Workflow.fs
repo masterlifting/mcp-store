@@ -1325,13 +1325,10 @@ let private canonicalContract (content: ContractContent) =
     parts |> List.map segment |> String.concat "|"
 
 let private sha256Hex (value: string) =
-    use algorithm = SHA256.Create()
-
     value
     |> Encoding.UTF8.GetBytes
-    |> algorithm.ComputeHash
-    |> Convert.ToHexString
-    |> fun hex -> hex.ToLowerInvariant()
+    |> SHA256.HashData
+    |> Convert.ToHexStringLower
 
 // the fingerprint is over the canonicalized contract content, so any
 // out-of-band rewrite of prose or AC text changes it while AC state does not.

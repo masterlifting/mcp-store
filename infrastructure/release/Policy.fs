@@ -42,7 +42,7 @@ let private requiredFields =
 let private maxSourceBytes = 16 * 1024 * 1024
 
 let private sha256Hex (bytes: byte array) : string =
-    SHA256.HashData bytes |> Convert.ToHexString |> fun value -> value.ToLowerInvariant()
+    SHA256.HashData bytes |> Convert.ToHexStringLower
 
 let private malformed sourcePath detail = Error(MalformedArtifact(sourcePath, detail))
 

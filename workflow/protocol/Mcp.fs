@@ -110,8 +110,7 @@ let private normalizePath (path: string) =
 
 let private pathIsWithin (root: string) (candidate: string) =
     let prefix =
-        if root.EndsWith(string Path.DirectorySeparatorChar, StringComparison.Ordinal)
-           || root.EndsWith(string Path.AltDirectorySeparatorChar, StringComparison.Ordinal) then
+        if Path.EndsInDirectorySeparator root then
             root
         else
             root + string Path.DirectorySeparatorChar
@@ -917,7 +916,7 @@ let private validateCatalog args =
             if not (File.Exists path) then Error "the canonical profile catalog does not exist"
             elif (File.GetAttributes path).HasFlag FileAttributes.ReparsePoint then Error "the canonical profile catalog must not be a reparse point"
             else
-                let actual = SHA256.HashData(File.ReadAllBytes path) |> Convert.ToHexString |> fun value -> value.ToLowerInvariant()
+                let actual = SHA256.HashData(File.ReadAllBytes path) |> Convert.ToHexStringLower
                 if actual <> expected then Error "the canonical profile catalog hash does not match"
                 else Ok()
         with

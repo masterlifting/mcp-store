@@ -6,4 +6,4 @@ open System
 open System.Security.Cryptography
 
 let sha256 (bytes: byte[]) : string =
-    SHA256.HashData bytes |> Convert.ToHexString |> fun value -> value.ToLowerInvariant()
+    SHA256.HashData bytes |> Convert.ToHexStringLower

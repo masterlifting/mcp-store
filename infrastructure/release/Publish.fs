@@ -194,7 +194,7 @@ let private sendGetWithRedirects
     loop initialUri maxRedirects
 
 let private sha256Hex (bytes: byte[]) : string =
-    SHA256.HashData bytes |> Convert.ToHexString |> fun value -> value.ToLowerInvariant()
+    SHA256.HashData bytes |> Convert.ToHexStringLower
 
 let private parseDigest (digest: string) : string =
     let prefix = "sha256:"

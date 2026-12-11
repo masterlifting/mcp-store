@@ -75,7 +75,7 @@ let contractFromPolicy
                   EntryAllowlist = trustedArchiveMemberNames policy.PublishedFiles })
 
 let private sha256Hex (bytes: byte[]) : string =
-    SHA256.HashData bytes |> Convert.ToHexString |> fun value -> value.ToLowerInvariant()
+    SHA256.HashData bytes |> Convert.ToHexStringLower
 
 let private readArchiveBytes (path: string) : Result<byte[], ReleaseError> =
     try
