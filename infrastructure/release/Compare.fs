@@ -92,22 +92,10 @@ let private readArchiveBytes (path: string) : Result<byte[], ReleaseError> =
             use stream = File.OpenRead path
             let length = int info.Length
             let buffer = Array.zeroCreate<byte> length
-            let mutable offset = 0
-            let mutable truncated = false
-
-            while offset < length do
-                let read = stream.Read(buffer, offset, length - offset)
-
-                if read = 0 then
-                    truncated <- true
-                else
-                    offset <- offset + read
-
-            if truncated then
-                Error(MalformedArtifact(path, "the archive ended before the declared length was read"))
-            else
-                Ok buffer
+            stream.ReadExactly(buffer, 0, length)
+            Ok buffer
     with
+    | :? EndOfStreamException -> Error(MalformedArtifact(path, "the archive ended before the declared length was read"))
     | :? IOException as error -> Error(FileFailure("read", path, error.Message))
     | :? UnauthorizedAccessException as error -> Error(FileFailure("read", path, error.Message))
 
