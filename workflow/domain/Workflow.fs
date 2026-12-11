@@ -13,27 +13,9 @@ open System.Threading.Tasks
 open Common.CE
 open Microsoft.Win32.SafeHandles
 
-// Async.AwaitTask reports a faulted task as AggregateException; surface its
-// single operational cause so focused catches can classify it.
-let private awaitOperational (work: Task<'T>) : Async<'T> =
-    async {
-        try
-            return! Async.AwaitTask work
-        with
-        | :? AggregateException as aggregate when aggregate.InnerExceptions.Count = 1 ->
-            return raise aggregate.InnerExceptions.[0]
-        | error -> return raise error
-    }
+let private awaitOperational (work: Task<'T>) : Async<'T> = Async.Await work
 
-let private awaitComplete (work: Task) : Async<unit> =
-    async {
-        try
-            do! Async.AwaitTask work
-        with
-        | :? AggregateException as aggregate when aggregate.InnerExceptions.Count = 1 ->
-            return raise aggregate.InnerExceptions.[0]
-        | error -> return raise error
-    }
+let private awaitComplete (work: Task) : Async<unit> = Async.Await work
 
 [<Literal>]
 let InvalidTaskSchemaPrefix = "task schema is invalid"
@@ -1325,13 +1307,10 @@ let private canonicalContract (content: ContractContent) =
     parts |> List.map segment |> String.concat "|"
 
 let private sha256Hex (value: string) =
-    use algorithm = SHA256.Create()
-
     value
     |> Encoding.UTF8.GetBytes
-    |> algorithm.ComputeHash
-    |> Convert.ToHexString
-    |> fun hex -> hex.ToLowerInvariant()
+    |> SHA256.HashData
+    |> Convert.ToHexStringLower
 
 // the fingerprint is over the canonicalized contract content, so any
 // out-of-band rewrite of prose or AC text changes it while AC state does not.
@@ -3146,18 +3125,6 @@ module private Dto =
         | JsonValueKind.False -> Ok false
         | _ -> Error (InvalidInput $"property '{name}' must be a boolean")
 
-    let private collectResults values =
-        values
-        |> List.fold
-            (fun state item ->
-                result {
-                    let! collected = state
-                    let! value = item
-                    return value :: collected
-                })
-            (Ok [])
-        |> Result.map List.rev
-
     let private stringsProperty (name: string) (properties: JsonProperty list) =
         arrayProperty name properties
         |> Result.bind (fun values ->
@@ -3861,18 +3828,6 @@ module private Dto =
         | :? FormatException as error -> Error (InvalidInput $"invalid JSON value: {error.Message}")
 
 module private Domain =
-    let private collectResults values =
-        values
-        |> List.fold
-            (fun state item ->
-                result {
-                    let! collected = state
-                    let! value = item
-                    return value :: collected
-                })
-            (Ok [])
-        |> Result.map List.rev
-
     let private optionalNonEmpty name value =
         match value with
         | None -> Ok None
@@ -3991,7 +3946,7 @@ module private Domain =
               EvidenceSummary = dto.EvidenceSummary
               Next = dto.Next }
 
-    let rec private flattenItems (items: WorkItem list) =
+    let rec flattenItems (items: WorkItem list) =
         items |> List.collect (fun item -> item :: flattenItems item.Children)
 
     let rec findWorkItem id (items: WorkItem list) =
@@ -9361,12 +9316,8 @@ let validateTask root id : Async<Result<TaskModel, RuntimeError>> =
 
 let private projectionNode<'T> (value: 'T) : JsonNode = JsonValue.Create<'T>(value) :> JsonNode
 
-let private projectionItems (items: WorkItem list) =
-    let rec walk (values: WorkItem list) : WorkItem list = values |> List.collect (fun (item: WorkItem) -> item :: walk item.Children)
-    walk items
-
 let private statusProjection (task: TaskModel) =
-    let items = projectionItems task.WorkItems
+    let items = Domain.flattenItems task.WorkItems
     let counts = JsonObject()
 
     [ "pending"; "active"; "waiting"; "blocked"; "done"; "skipped" ]
@@ -9398,7 +9349,7 @@ let private projectionBlocker (kind: string) (id: string option) (state: string 
     blocker
 
 let private readyProjection (task: TaskModel) (offset: int) (limit: int) =
-    let pendingItems = projectionItems task.WorkItems |> List.filter (fun item -> item.State = PendingWork)
+    let pendingItems = Domain.flattenItems task.WorkItems |> List.filter (fun item -> item.State = PendingWork)
     let total = pendingItems.Length
     let selectedItems =
         if offset >= total then []
@@ -9472,23 +9423,13 @@ let projectTask root id ready offset limit : Async<Result<JsonNode, RuntimeError
         if offset < 0 then return Error(InvalidInput "offset must be non-negative")
         elif limit < 1 || limit > 100 then return Error(InvalidInput "limit must be between 1 and 100")
         else
-            match sidecarPath root id with
-            | Error error -> return Error error
-            | Ok(path, taskDirectory) ->
-                if ready then
-                    let! profilesResult = resolveProfiles root
-                    match profilesResult with
-                    | Error error -> return Error error
-                    | Ok profiles ->
-                        let! loaded = withExistingSidecar root taskDirectory path (fun () -> loadTaskWith root id profiles path)
-                        match loaded with
-                        | Error error -> return Error error
-                        | Ok task ->
-                            match Domain.validationFindings profiles task with
-                            | findings when not findings.IsEmpty ->
-                                return Error(InvalidTransition(findings |> String.concat "; "))
-                            | _ -> return Ok(readyProjection task offset limit :> JsonNode)
-                else
+            if ready then
+                let! loaded = validateTask root id
+                return loaded |> Result.map (fun task -> readyProjection task offset limit :> JsonNode)
+            else
+                match sidecarPath root id with
+                | Error error -> return Error error
+                | Ok(path, taskDirectory) ->
                     let! loaded = withExistingSidecar root taskDirectory path (fun () -> loadTaskLenient root id path)
                     match loaded with
                     | Error error -> return Error error

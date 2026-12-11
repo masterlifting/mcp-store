@@ -42,7 +42,7 @@ let private requiredFields =
 let private maxSourceBytes = 16 * 1024 * 1024
 
 let private sha256Hex (bytes: byte array) : string =
-    SHA256.HashData bytes |> Convert.ToHexString |> fun value -> value.ToLowerInvariant()
+    SHA256.HashData bytes |> Convert.ToHexStringLower
 
 let private malformed sourcePath detail = Error(MalformedArtifact(sourcePath, detail))
 
@@ -255,10 +255,17 @@ let private readBounded (path: string) : Result<byte array, ReleaseError> =
             use buffer = new MemoryStream()
             let chunk = Array.zeroCreate<byte> 8192
             let mutable count = stream.Read(chunk, 0, chunk.Length)
-            while count > 0 do
-                buffer.Write(chunk, 0, count)
-                count <- stream.Read(chunk, 0, chunk.Length)
-            Ok(buffer.ToArray())
+            let mutable tooLarge = false
+            while count > 0 && not tooLarge do
+                if buffer.Length + int64 count > int64 maxSourceBytes then
+                    tooLarge <- true
+                else
+                    buffer.Write(chunk, 0, count)
+                    count <- stream.Read(chunk, 0, chunk.Length)
+            if tooLarge then
+                Error(MalformedArtifact(path, $"the canonical Config.json exceeds the bounded maximum of {maxSourceBytes} bytes (got at least {buffer.Length + int64 count})"))
+            else
+                Ok(buffer.ToArray())
     with
     | :? IOException as error -> Error(FileFailure("read", path, error.Message))
     | :? UnauthorizedAccessException as error -> Error(FileFailure("read", path, error.Message))

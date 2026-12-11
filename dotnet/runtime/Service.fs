@@ -235,7 +235,7 @@ type DotnetService(
                                 task { return Ok(DetailSource.diagnosticValues DiagnosticSeverity.WarningDiagnostic evidence.Diagnostics) }
                             | DetailKind.FailedTests ->
                                 match evidence.Tests with
-                                | Some tests when tests.TrxAvailable -> task { return Ok(DetailSource.failedTests tests.Cases) }
+                                | Some { Trx = Parsed cases } -> task { return Ok(DetailSource.failedTests cases) }
                                 | Some _ ->
                                     task { return Error(UnavailableTestDetail "failed-test details require a retained TRX artifact") }
                                 | None ->

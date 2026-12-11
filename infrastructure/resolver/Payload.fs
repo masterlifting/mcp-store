@@ -12,10 +12,7 @@ type Member =
       Bytes: byte[] }
 
 type Verified =
-    { Key: string
-      Manifest: DistributionContract.DistributionManifest
-      ManifestBytes: byte[]
-      Runtime: DistributionContract.RuntimeRequirement
+    { Manifest: DistributionContract.DistributionManifest
       Members: Member list }
 
 let private describe (names: string list) =
@@ -29,7 +26,7 @@ let private entriesNamed (name: string) (archive: DistributionArchive.Archive) =
 // The manifest is trusted only because the whole archive was authenticated against the pin digest first.
 let private verifiedManifest
     (archive: DistributionArchive.Archive)
-    : Result<DistributionContract.DistributionManifest * byte[], ReleaseError> =
+    : Result<DistributionContract.DistributionManifest, ReleaseError> =
     match entriesNamed DistributionContract.manifestEntryName archive with
     | [] ->
         Error(MalformedArtifact(DistributionContract.manifestEntryName, "the archive does not contain the distribution manifest"))
@@ -39,7 +36,7 @@ let private verifiedManifest
         | Ok manifestBytes ->
             match DistributionContract.parseBytes manifestBytes with
             | Error error -> Error error
-            | Ok manifest -> Ok(manifest, manifestBytes)
+            | Ok manifest -> Ok manifest
     | _ ->
         Error(
             MalformedArtifact(
@@ -106,7 +103,7 @@ let private verifiedMembers
 let private verifiedPayload (pin: DistributionPin.Pin) (archive: DistributionArchive.Archive) =
     match verifiedManifest archive with
     | Error error -> Error error
-    | Ok(manifest, manifestBytes) ->
+    | Ok manifest ->
         match ResolverIdentity.compare pin manifest with
         | Error error -> Error error
         | Ok () ->
@@ -115,7 +112,7 @@ let private verifiedPayload (pin: DistributionPin.Pin) (archive: DistributionArc
             | Ok () ->
                 match verifiedMembers manifest archive with
                 | Error error -> Error error
-                | Ok members -> Ok(manifest, manifestBytes, members)
+                | Ok members -> Ok(manifest, members)
 
 // The retained archive makes this same verification reusable for a cached install.
 let verify (pin: DistributionPin.Pin) (archiveBytes: byte[]) : Result<Verified, ReleaseError> =
@@ -129,7 +126,7 @@ let verify (pin: DistributionPin.Pin) (archiveBytes: byte[]) : Result<Verified, 
         | Ok archive ->
             match verifiedPayload pin archive with
             | Error error -> Error error
-            | Ok(manifest, manifestBytes, members) ->
+            | Ok(manifest, members) ->
                 // The manifest is authenticated and every member verified; refusing here keeps a CLI-only
                 // descriptor from being retained, staged, published, or reported as an MCP launch target.
                 match ResolverLaunch.requireMcpTarget manifest with
@@ -146,12 +143,9 @@ let verify (pin: DistributionPin.Pin) (archiveBytes: byte[]) : Result<Verified, 
                     | Some config ->
                         match ResolverRuntime.requirement manifest config.Bytes with
                         | Error error -> Error error
-                        | Ok runtime ->
+                        | Ok _ ->
                             Ok
-                                { Key = ResolverIdentity.pinKey pin
-                                  Manifest = manifest
-                                  ManifestBytes = manifestBytes
-                                  Runtime = runtime
+                                { Manifest = manifest
                                   Members = members }
 
 // The first differing path or digest identifies why the installed inventory is not verified.

@@ -194,7 +194,7 @@ let private sendGetWithRedirects
     loop initialUri maxRedirects
 
 let private sha256Hex (bytes: byte[]) : string =
-    SHA256.HashData bytes |> Convert.ToHexString |> fun value -> value.ToLowerInvariant()
+    SHA256.HashData bytes |> Convert.ToHexStringLower
 
 let private parseDigest (digest: string) : string =
     let prefix = "sha256:"
@@ -475,11 +475,11 @@ let private verifyArchiveBytes (bytes: byte[]) : Async<Result<unit, ReleaseError
         return attempt
     }
 
-let private verifyMetadataBytes (projection: ReleaseMetadata.ProducerMetadataProjection) (bytes: byte[]) : Async<Result<unit, ReleaseError>> =
+let private verifyMetadataBytes (projection: DistributionPin.Pin) (bytes: byte[]) : Async<Result<unit, ReleaseError>> =
     async {
-        match ReleaseMetadata.parse (Encoding.UTF8.GetString bytes) with
+        match DistributionPin.parse (Encoding.UTF8.GetString bytes) with
         | Error error -> return Error error
-        | Ok existing -> return ReleaseMetadata.compare existing projection
+        | Ok existing -> return DistributionPin.compare existing projection
     }
 
 let private writeEnabled () : bool =
@@ -632,7 +632,7 @@ let uploadCandidateBytes
 let uploadMetadataBytes
     (auth: AuthToken)
     (locator: ReleaseLocator)
-    (projection: ReleaseMetadata.ProducerMetadataProjection)
+    (projection: DistributionPin.Pin)
     (transport: HttpTransport)
     : Async<Result<string, ReleaseError>> =
     async {
@@ -647,7 +647,7 @@ let uploadMetadataBytes
             return Error(FileFailure("upload-metadata", projection.Id, "the auth token is empty"))
         else
             let assetName = ReleaseMetadata.metadataAssetName projection.Id projection.Version
-            let bytes = Encoding.UTF8.GetBytes(ReleaseMetadata.render projection)
+            let bytes = Encoding.UTF8.GetBytes(DistributionPin.render projection)
             let expectedDigest = sha256Hex bytes
 
             return!
@@ -665,7 +665,7 @@ let uploadMetadataBytes
 
 // Sibling of `gitHubObserver` for the JSON metadata asset; surface verified absence distinctly so the runner never silently overwrites.
 type RemoteMetadataState =
-    | MetadataObserved of body: string * sha256: string * parsed: ReleaseMetadata.ProducerMetadataProjection
+    | MetadataObserved of body: string * sha256: string * parsed: DistributionPin.Pin
     | MetadataAbsent
     | MetadataMissing
     | MetadataImmutable
@@ -696,7 +696,7 @@ let gitHubMetadataObserver (auth: AuthToken) (downloadDir: string) (transport: H
                                 let actualDigest = sha256Hex bytes
                                 let body = Encoding.UTF8.GetString bytes
 
-                                match ReleaseMetadata.parse body with
+                                match DistributionPin.parse body with
                                 | Error error -> return Error error
                                 | Ok parsed -> return Ok(MetadataObserved(body, actualDigest, parsed))
             } }

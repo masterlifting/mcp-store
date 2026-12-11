@@ -351,11 +351,16 @@ module ArtifactFiles =
                 let tests =
                     evidence.Tests
                     |> Option.map (fun testEvidence ->
+                        let cases, available, reason =
+                            match testEvidence.Trx with
+                            | Parsed cases -> cases, true, None
+                            | Unavailable reason -> [], false, Some reason
+
                         {| counts = testEvidence.Counts
-                           trxAvailable = testEvidence.TrxAvailable
-                           trxUnavailableReason = testEvidence.TrxUnavailableReason
+                           trxAvailable = available
+                           trxUnavailableReason = reason
                            cases =
-                            testEvidence.Cases
+                            cases
                             |> List.map (fun item ->
                                 {| name = item.Name
                                    outcome = item.Outcome.ToString().ToLowerInvariant()

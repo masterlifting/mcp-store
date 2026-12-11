@@ -19,7 +19,7 @@ let sha256FileAsync (path: string) : Async<Result<string, ReleaseError>> =
     async {
         try
             let! bytes = awaitOperational (File.ReadAllBytesAsync path)
-            return Ok(SHA256.HashData bytes |> Convert.ToHexString |> fun value -> value.ToLowerInvariant())
+            return Ok(SHA256.HashData bytes |> Convert.ToHexStringLower)
         with
         | :? OperationCanceledException as error -> return raise error
         | :? IOException as error -> return Error(FileFailure("hash", path, error.Message))

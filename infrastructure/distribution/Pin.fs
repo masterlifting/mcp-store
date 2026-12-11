@@ -55,10 +55,9 @@ let private parseRoot (root: JsonElement) : Result<Pin, ReleaseError> =
         |> Seq.map _.Name
         |> Seq.tryFind (fun name -> not (List.contains name fields))
 
-    match DistributionContract.rejectDuplicateKeys root, unknown with
-    | Error detail, _ -> Error(malformed detail)
-    | Ok (), Some name -> Error(malformed $"the pin contains unknown field '{name}'")
-    | Ok (), None ->
+    match unknown with
+    | Some name -> Error(malformed $"the pin contains unknown field '{name}'")
+    | None ->
         match field "id", field "version", field "digest" with
         | Error error, _, _
         | _, Error error, _
@@ -81,7 +80,7 @@ let parse (text: string) : Result<Pin, ReleaseError> =
         use document =
             JsonDocument.Parse(
                 text,
-                JsonDocumentOptions(AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow, MaxDepth = 8)
+                JsonDocumentOptions(AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow, MaxDepth = 8, AllowDuplicateProperties = false)
             )
 
         if document.RootElement.ValueKind <> JsonValueKind.Object then

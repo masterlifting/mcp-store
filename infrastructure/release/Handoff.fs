@@ -13,7 +13,7 @@ let private maxArchiveBytes = 256L * 1024L * 1024L
 let private maxEntries = 4096
 
 let private sha256 (bytes: byte[]) =
-    SHA256.HashData bytes |> Convert.ToHexString |> fun value -> value.ToLowerInvariant()
+    SHA256.HashData bytes |> Convert.ToHexStringLower
 
 type CandidateArchiveSnapshot internal (archiveBytes: byte[], manifestBytes: byte[], sourcePath: string, sourceSha256: string) =
     member _.ArchiveBytesCopy() = Array.copy archiveBytes

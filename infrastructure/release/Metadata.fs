@@ -12,51 +12,14 @@ open System.Text
 open SharedFailure
 open BuildProvenance
 
-// The published release-metadata projection is the canonical pin record.
-type ProducerMetadataProjection = DistributionPin.Pin
-
 // The filename encodes the version, so a re-publish reuses the slot and the transport refuses the overwrite.
 let metadataAssetName (componentId: string) (version: string) : string =
     $"{componentId}-{version}-metadata.json"
 
-let render (projection: ProducerMetadataProjection) : string =
-    DistributionPin.render projection
-
-let parse (text: string) : Result<ProducerMetadataProjection, ReleaseError> =
-    DistributionPin.parse text
-
-// Applied to an existing remote asset before an idempotent re-upload is allowed.
-let compare (existing: ProducerMetadataProjection) (expected: ProducerMetadataProjection) : Result<unit, ReleaseError> =
-    DistributionPin.compare existing expected
-
-// Compares a remote asset digest against the locally rendered bytes without depending on the JSON parse path.
-let sha256OfFileAsync (path: string) : Async<Result<string, ReleaseError>> =
-    async {
-        try
-            let! bytes = awaitOperational (File.ReadAllBytesAsync path)
-            let digest = SHA256.HashData bytes |> Convert.ToHexString |> fun v -> v.ToLowerInvariant()
-            return Ok digest
-        with
-        | :? OperationCanceledException as error -> return raise error
-        | :? IOException as error -> return Error(FileFailure("hash", path, error.Message))
-        | :? UnauthorizedAccessException as error -> return Error(FileFailure("hash", path, error.Message))
-    }
-
-// The no-op report and the existing-asset check both read the published metadata through this.
-let readFromFile (path: string) : Async<Result<ProducerMetadataProjection, ReleaseError>> =
-    async {
-        try
-            let! text = awaitOperational (File.ReadAllTextAsync path)
-            return parse text
-        with
-        | :? IOException as error -> return Error(FileFailure("read", path, error.Message))
-        | :? UnauthorizedAccessException as error -> return Error(FileFailure("read", path, error.Message))
-    }
-
 // Returns the SHA-256 of the bytes written so the runner can cross-check against a remote observation.
-let writeToFileAsync (path: string) (projection: ProducerMetadataProjection) : Async<Result<string, ReleaseError>> =
+let writeToFileAsync (path: string) (projection: DistributionPin.Pin) : Async<Result<string, ReleaseError>> =
     async {
-        let rendered = render projection
+        let rendered = DistributionPin.render projection
         let bytes = Encoding.UTF8.GetBytes rendered
 
         try
@@ -69,7 +32,7 @@ let writeToFileAsync (path: string) (projection: ProducerMetadataProjection) : A
         | :? UnauthorizedAccessException as error -> return Error(FileFailure("write", path, error.Message))
     }
 
-let makeProjection (componentId: string) (version: string) (archiveSha256: string) : ProducerMetadataProjection =
+let makeProjection (componentId: string) (version: string) (archiveSha256: string) : DistributionPin.Pin =
     { Id = componentId
       Version = version
       Digest = DistributionPin.digestFor archiveSha256 }

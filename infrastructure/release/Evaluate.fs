@@ -29,7 +29,7 @@ type ArchiveState =
     | ArchiveImmutable of detail: string
 
 type MetadataState =
-    | MetadataObserved of sha256: string * projection: ReleaseMetadata.ProducerMetadataProjection
+    | MetadataObserved of sha256: string * projection: DistributionPin.Pin
     | MetadataAbsent
     | MetadataMissing
     | MetadataImmutable
@@ -88,7 +88,7 @@ type VerifiedCandidate internal
         embeddedManifestSha256: string,
         embeddedRevision: string,
         dto: CandidateDto,
-        projection: ReleaseMetadata.ProducerMetadataProjection
+        projection: DistributionPin.Pin
     ) =
     member _.ArchiveBytesCopy () = Array.copy archiveBytes
     member _.ManifestBytesCopy () = Array.copy manifestBytes
@@ -115,7 +115,7 @@ module VerifiedCandidate =
     let private archiveLabel = "<verified-archive>"
 
     let private sha256Hex (bytes: byte[]) : string =
-        SHA256.HashData bytes |> Convert.ToHexString |> fun v -> v.ToLowerInvariant()
+        SHA256.HashData bytes |> Convert.ToHexStringLower
 
     let private requireField (label: string) (value: string) : Result<unit, ReleaseError> =
         if String.IsNullOrWhiteSpace value then
@@ -586,7 +586,7 @@ let private classifyInternal
                     let expected =
                         ReleaseMetadata.makeProjection dto.Contract.ComponentId dto.Contract.Version publishedObs.ArchiveSha256
 
-                    match ReleaseMetadata.compare parsed expected with
+                    match DistributionPin.compare parsed expected with
                     | Error error -> return Ok(finalizeFailure render (ReleaseError.message error))
                     | Ok () ->
                         match publishedRevision publishedObs with

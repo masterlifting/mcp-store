@@ -27,10 +27,7 @@ module PathAuthorization =
 
     let private within (root: string) (candidate: string) =
         let prefix =
-            if
-                root.EndsWith(string Path.DirectorySeparatorChar, StringComparison.Ordinal)
-                || root.EndsWith(string Path.AltDirectorySeparatorChar, StringComparison.Ordinal)
-            then
+            if Path.EndsInDirectorySeparator root then
                 root
             else
                 root + string Path.DirectorySeparatorChar
@@ -57,8 +54,7 @@ module PathAuthorization =
                 canonicalWorkspace
 
         SHA256.HashData(Encoding.UTF8.GetBytes identity)
-        |> Convert.ToHexString
-        |> fun value -> value.ToLowerInvariant()
+        |> Convert.ToHexStringLower
 
     let private validateAncestors containmentRoot target =
         let mutable current =

@@ -194,13 +194,9 @@ module Parsers =
 
                 return
                     { Counts = counts
-                      Cases = cases
-                      TrxAvailable = true
-                      TrxUnavailableReason = None }
+                      Trx = Parsed cases }
             | Error reason ->
                 return
                     { Counts = consoleCounts stdout stderr
-                      Cases = []
-                      TrxAvailable = false
-                      TrxUnavailableReason = Some reason }
+                      Trx = Unavailable reason }
         }
