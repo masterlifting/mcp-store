@@ -173,11 +173,13 @@ type CapturedProcess =
       StdoutBytes: int64
       StderrBytes: int64 }
 
+type TrxEvidence =
+    | Parsed of TestCase list
+    | Unavailable of string
+
 type TestEvidence =
     { Counts: TestCounts option
-      Cases: TestCase list
-      TrxAvailable: bool
-      TrxUnavailableReason: string option }
+      Trx: TrxEvidence }
 
 type RetainedEvidence =
     { Operation: VerificationOperation

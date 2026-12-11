@@ -160,8 +160,13 @@ module Budgets =
           DetailsAvailable = true }
 
     let compactTest budgets runId execution evidence =
+        let cases, available, reason =
+            match evidence.Trx with
+            | Parsed cases -> cases, true, None
+            | Unavailable reason -> [], false, Some reason
+
         let failures =
-            evidence.Cases
+            cases
             |> List.filter (fun item -> item.Outcome = TestOutcome.Failed)
             |> List.map testText
 
@@ -178,8 +183,8 @@ module Budgets =
           Counts = evidence.Counts
           FailedTests = fit (min budgets.InitialFailedTests maxTextItems) budgets.MessageMaxLength failures
           DetailsAvailable = true
-          TrxAvailable = evidence.TrxAvailable
-          TrxUnavailableReason = evidence.TrxUnavailableReason }
+          TrxAvailable = available
+          TrxUnavailableReason = reason }
 
     let page budgets (request: DetailRequest) (values: string list) =
         let limit = request.Limit |> Option.defaultValue budgets.DetailsPageSize
