@@ -171,25 +171,7 @@ let private strings label (values: JsonElement list) =
         else
             let text = value.GetString()
             if isNull text then invalid $"{label} must contain only strings" else Ok text)
-    |> List.fold
-        (fun state item ->
-            result {
-                let! values = state
-                let! value = item
-                return values @ [ value ]
-            })
-        (Ok [])
-
-let private collectResults values =
-    values
-    |> List.fold
-        (fun state item ->
-            result {
-                let! values = state
-                let! value = item
-                return values @ [ value ]
-            })
-        (Ok [])
+    |> collectResults
 
 let private parseKind value =
     match value with
