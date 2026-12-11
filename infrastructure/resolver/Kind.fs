@@ -65,23 +65,11 @@ let internal parseMode (radix: int) (text: string) : Result<uint64, string> =
         if value |> Seq.exists (validDigit >> not) then
             Error "stat returned malformed mode output"
         else
-            let mutable parsed = 0UL
-            let mutable overflow = false
-
-            for character in value do
-                let digit =
-                    if character >= '0' && character <= '9' then uint64 (int character - int '0')
-                    elif character >= 'a' && character <= 'f' then uint64 (int character - int 'a' + 10)
-                    else uint64 (int character - int 'A' + 10)
-
-                let baseValue = uint64 radix
-
-                if parsed > (UInt64.MaxValue - digit) / baseValue then
-                    overflow <- true
-                elif not overflow then
-                    parsed <- parsed * baseValue + digit
-
-            if overflow then Error "stat returned a malformed or overflowing mode" else Ok parsed
+            try
+                Ok(Convert.ToUInt64(value, radix))
+            with
+            | :? OverflowException
+            | :? FormatException -> Error "stat returned a malformed or overflowing mode"
 
 let internal classifyMode mode =
     match mode &&& typeMask with
