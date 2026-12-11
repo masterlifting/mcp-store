@@ -45,12 +45,6 @@ let InvalidTaskSchemaHint = "recreate the task with the current producer"
 let GeneralProfileId = "general"
 
 [<Literal>]
-let SoftwareProfileId = "software"
-
-[<Literal>]
-let HarnessProfileId = "harness"
-
-[<Literal>]
 let SidecarFileName = "runtime.json"
 
 type Kind =
@@ -282,7 +276,7 @@ type RoleDefault =
 // A profile guard is task-class policy: it cannot reference task-specific
 // WorkItem IDs, so its Target is always TaskTarget. TaskKind optionally scopes
 // the obligation to one Kind; None applies it to both Kinds. Kind scoping keeps
-// implementation/build/test gates out of `software + research` without prose.
+// implementation/build/test gates out of research tasks without prose.
 type ProfileGuardSpec =
     { Key: string
       Target: GuardTarget
@@ -531,7 +525,6 @@ type ReadinessReason =
     | UnmetDependency of string
     | UnmetGuard of string
     | TrackingRequired of string
-    | MandateRequired of string
     | OpenQuestion of string
 
 type Readiness =
@@ -998,11 +991,6 @@ let parseEvidenceKind (value: string) : Result<EvidenceKind, RuntimeError> =
         if valid && not previousHyphen then Ok(EvidenceKind.EvidenceKind value)
         else Error (InvalidInput "evidence kind must follow lowercase-segment identifier syntax")
 
-let private knownEvidenceKind value =
-    match parseEvidenceKind value with
-    | Ok kind -> kind
-    | Error _ -> invalidOp "Built-in evidence identifiers must satisfy the validated identifier grammar."
-
 let private evidenceSourceToString (EvidenceSource value) = value
 
 let private resumeConditionToString (ResumeCondition value) = value
@@ -1400,9 +1388,6 @@ module internal CoverageRules =
     let docsDirectory = "docs"
     let scriptsDirectory = "scripts"
     let gitDirectory = ".git"
-    // Key of the built-in software/harness review obligation.
-    let reviewObligationKey = "review"
-
 [<RequireQualifiedAccess>]
 module internal ChecklistCodes =
     let required = "CHECKLIST_REQUIRED"
@@ -1747,174 +1732,8 @@ let private builtinGeneralDefinition: ProfileDefinition =
       Policy = { Guards = []; RequiredSections = []; RoleDefaults = [] }
       SemanticGuidance = { Common = ""; Research = ""; Execution = "" } }
 
-// the shared `software` profile owns repository/branch context
-// and engineering conventions as guidance, and materializes the
-// build/test/review obligations as structured execution Guards. Build and test
-// are routine quality gates the Coordinator may mark not-applicable when the
-// surface does not apply; review is fail-closed so that uncertain applicability
-// retains the requirement (only trusted User authority may drop it). TaskKind
-// keeps every implementation gate out of `software + research`.
-let private builtinSoftwareDefinition: ProfileDefinition =
-    let executionGuard key evidenceKind producerRole applicability waiver : ProfileGuardSpec =
-        { Key = key
-          Target = TaskTarget
-          Checkpoint = BeforeComplete
-          Requirement =
-            { Kind = evidenceKind
-              MinimumCount = 1
-              ProducerRole = Some producerRole
-              RequireIndependentProducer = false }
-          Applicability = applicability
-          Waiver = waiver
-          TaskKind = Some Execution }
-
-    { Id = SoftwareProfileId
-      Description =
-        "Shared software profile: repository context, engineering conventions, and risk-driven build/test/review obligations."
-      IdPrefix = None
-      Routing =
-        { Positive =
-            [ "software"
-              "code"
-              "repository"
-              "branch"
-              "build"
-              "test"
-              "refactor"
-              "bug" ]
-          Negative = [] }
-      CapabilityEnvelope =
-        { Required = []
-          Default = []
-          Allowed =
-            [ "dotnet"
-              "rust"
-              "database"
-              "devops"
-              "security"
-              "performance"
-              "audit" ] }
-      Policy =
-        { Guards =
-            [ executionGuard
-                  "build"
-                  (knownEvidenceKind "build")
-                  "engineer"
-                  (ExplicitDecision MinimumAuthority.CoordinatorAuthority)
-                  (WaivableBy MinimumAuthority.UserAuthority)
-              executionGuard
-                  "test"
-                  (knownEvidenceKind "test")
-                  "tester"
-                  (ExplicitDecision MinimumAuthority.CoordinatorAuthority)
-                  (WaivableBy MinimumAuthority.UserAuthority)
-              executionGuard
-                  "review"
-                  (knownEvidenceKind "review")
-                  "reviewer"
-                  (ExplicitDecision MinimumAuthority.UserAuthority)
-                  (WaivableBy MinimumAuthority.UserAuthority) ]
-          RequiredSections = []
-          RoleDefaults =
-            [ { Purpose = "implementation"; Role = "engineer" }
-              { Purpose = "testing"; Role = "tester" }
-              { Purpose = "review"; Role = "reviewer" }
-              { Purpose = "architecture"; Role = "architect" } ] }
-      SemanticGuidance =
-        { Common =
-            "Establish repository, branch, and HEAD/working-tree context only when the next software action depends on it; follow the repository's engineering conventions."
-          Research =
-            "Investigate the codebase read-only. Research does not import implementation, build, or test gates; experiments are evidence-gathering only when useful and authorized."
-          Execution =
-            "Engineer owns implementation and implementation-side build evidence; tester owns materially applicable test design, implementation, and execution; the reviewer stays independent and read-only. Build/test/review requirements are risk-driven structured Guards, and review is retained when applicability is uncertain. Execution complexity is distinct from architecture sensitivity: escalate to architecture only for contract, boundary, persistence, concurrency, security, or ownership impact. Debugging follows reproduce/evidence/hypothesis/falsification/fix/verify." } }
-
-// The shared `harness` profile targets the harness itself. It references
-// external capabilities/roles without redefining them and never grants
-// permissions; its mandatory policy is structured Guards. Execution materializes
-// validation and fail-closed review obligations; Research materializes a
-// harness-investigation evidence expectation. TaskKind scopes each obligation to
-// its Kind, so both Kinds carry meaningful policy without prose reminders.
-let private builtinHarnessDefinition: ProfileDefinition =
-    let executionGuard key evidenceKind producerRole applicability waiver : ProfileGuardSpec =
-        { Key = key
-          Target = TaskTarget
-          Checkpoint = BeforeComplete
-          Requirement =
-            { Kind = evidenceKind
-              MinimumCount = 1
-              ProducerRole = Some producerRole
-              RequireIndependentProducer = false }
-          Applicability = applicability
-          Waiver = waiver
-          TaskKind = Some Execution }
-
-    let researchGuard key evidenceKind : ProfileGuardSpec =
-        { Key = key
-          Target = TaskTarget
-          Checkpoint = BeforeComplete
-          Requirement =
-            { Kind = evidenceKind
-              MinimumCount = 1
-              ProducerRole = None
-              RequireIndependentProducer = false }
-          Applicability = Always
-          Waiver = NotWaivable
-          TaskKind = Some Research }
-
-    { Id = HarnessProfileId
-      Description =
-        "Shared harness profile: harness architecture/context, cross-file semantic consistency, and instruction-authority obligations."
-      IdPrefix = None
-      Routing =
-        { Positive =
-            [ "agent"
-              "skill"
-              "contract"
-              "knowledge"
-              "composition"
-              "permission"
-              "plugin"
-              "tool"
-              "mcp"
-              "instruction"
-              "markdown"
-              "harness" ]
-          Negative = [] }
-      CapabilityEnvelope =
-        { Required = []
-          Default = []
-          Allowed = [ "audit"; "dotnet"; "security"; "devops" ] }
-      Policy =
-        { Guards =
-            [ executionGuard
-                  "validation"
-                  (knownEvidenceKind "test")
-                  "tester"
-                  (ExplicitDecision MinimumAuthority.CoordinatorAuthority)
-                  (WaivableBy MinimumAuthority.UserAuthority)
-              executionGuard
-                  "review"
-                  (knownEvidenceKind "review")
-                  "reviewer"
-                  (ExplicitDecision MinimumAuthority.UserAuthority)
-                  (WaivableBy MinimumAuthority.UserAuthority)
-              researchGuard "investigation" (knownEvidenceKind "research") ]
-          RequiredSections = []
-          RoleDefaults =
-            [ { Purpose = "architecture"; Role = "architect" }
-              { Purpose = "review"; Role = "reviewer" } ] }
-      SemanticGuidance =
-        { Common =
-            "Harness work targets agent, skill, contract, knowledge, composition, permission, plugin, tool, mcp, instruction, markdown, and harness surfaces, and cross-file semantic consistency; instruction authority and permission surfaces are high-impact."
-          Research =
-            "Investigate the current harness read-only and record version-sensitive runtime/config evidence before concluding."
-          Execution =
-            "Preserve capability/role ownership and never grant permissions from Profile policy; keep instruction authority and composition consistent across files, and retain validation and independent review until their Guards are satisfied." } }
-
 let private builtinProfiles =
-    [ makeEffectiveProfile builtinGeneralDefinition BuiltIn
-      makeEffectiveProfile builtinSoftwareDefinition BuiltIn
-      makeEffectiveProfile builtinHarnessDefinition BuiltIn ]
+    [ makeEffectiveProfile builtinGeneralDefinition BuiltIn ]
     |> List.map (fun profile -> profile.Definition.Id, profile)
     |> Map.ofList
 
@@ -5634,26 +5453,6 @@ module private Domain =
             (record.Evidence.Kind = mandate && verdictCurrent task None record)
             || (record.Validity = Valid && List.contains record.Evidence.Id findings))
 
-    // The built-in software/harness review obligation, when it is applicable and profile-materialized.
-    let private reviewObligation (task: TaskModel) =
-        if task.Profile <> SoftwareProfileId && task.Profile <> HarnessProfileId then
-            None
-        else
-            task.Guards
-            |> List.tryPick (fun guard ->
-                match guard.Origin, guard.Disposition, guard.Requirement with
-                | ProfileMaterialized, GuardDisposition.Applicable, EvidenceRequired requirement when
-                    guard.Checkpoint = BeforeComplete
-                    && Map.tryFind guard.Id task.ProfileGuardKeys = Some CoverageRules.reviewObligationKey
-                    ->
-                    Some(guard, requirement.Kind)
-                | _ -> None)
-
-    // An applicable review obligation needs an applicable beforeComplete WorkItem coverage guard for its kind.
-    let private missingReviewMandate (task: TaskModel) =
-        reviewObligation task
-        |> Option.filter (fun (_, kind) -> (reviewTargetIds task kind).IsEmpty)
-
     // independent production needs concrete, distinct producer
     // identities. Independence is proven against the guarded WorkItem's effective
     // owner; a TaskTarget guard has no owner identity and stays unsatisfied.
@@ -5767,15 +5566,11 @@ module private Domain =
                 else
                     []
 
-            // A review obligation without a review WorkItem mandate would degrade to ordinary evidence.
-            let unmandated =
-                missingReviewMandate task |> Option.map (fun (guard, _) -> MandateRequired guard.Id) |> Option.toList
-
             let planApproval =
                 if task.Kind = Execution && not (planApproved task) then [ PlanApprovalRequired ] else []
 
             let reasons =
-                planApproval @ (unmet |> List.map UnmetDependency) @ unmetGuards @ unmandated @ untracked @ openQuestions
+                planApproval @ (unmet |> List.map UnmetDependency) @ unmetGuards @ untracked @ openQuestions
 
             if reasons.IsEmpty then Ready else NotReady reasons
         | _ -> NotReady [ WorkItemNotPending ]
@@ -5795,8 +5590,6 @@ module private Domain =
                     | _ -> $"guard '{id}' is not satisfied"
                 | None -> $"guard '{id}' is not satisfied"
             | TrackingRequired id -> $"{CoverageCodes.trackingRequired}: coverage guard '{id}' needs track-changes before work starts"
-            | MandateRequired id ->
-                $"{CoverageCodes.noGuard}: review obligation '{id}' needs an applicable beforeComplete coverage guard on a review WorkItem"
             | OpenQuestion id -> $"question '{id}' is open")
         |> String.concat "; "
 
@@ -5941,7 +5734,6 @@ module private Domain =
         allAcceptanceVerified task
         && allWorkTerminal task
         && not (hasOpenTaskWideQuestion task)
-        && (missingReviewMandate task).IsNone
         && (taskCompletionGuards task |> List.forall (guardSatisfied task))
 
     // reopening invalidates exactly the named targets, clears the
@@ -7748,26 +7540,6 @@ module private Domain =
                 | Ok (NewDecision decision) -> return DecisionAdded decision :: syncEvents
         }
 
-    // A review obligation without its WorkItem mandate would let review evidence degrade to ordinary evidence.
-    let private reviewMandateRefusal (task: TaskModel) (command: TaskCommand) =
-        match missingReviewMandate task with
-        | None -> None
-        | Some (guard, kind) ->
-            let refusal =
-                codedTransition
-                    CoverageCodes.noGuard
-                    $"review obligation '{guard.Id}' needs an applicable beforeComplete coverage guard on a review WorkItem for mandate '{evidenceKindToString kind}'; add that guard first"
-
-            match command with
-            | AddEvidence evidence when evidence.Kind = kind -> Some refusal
-            | VerifyAcceptanceCriterion (_, references) when
-                references |> List.choose (evidenceKindOf task) |> List.contains kind
-                ->
-                Some refusal
-            | CompleteWorkItem _
-            | CompleteTask _ -> Some refusal
-            | _ -> None
-
     // A governed verdict is stamped only after its Clean gate passed, under the live binding and snapshot.
     let private certifyVerdicts (task: TaskModel) (live: Observation) (events: TaskCommand list) =
         events
@@ -7794,33 +7566,30 @@ module private Domain =
     // Every apply path passes through the coverage gates, so direct native calls cannot bypass them.
     // An accepted observed checkpoint also lapses certified verdicts that are no longer live, in the same write.
     let private decideCommand (now: DateTimeOffset) (trustedContext: TrustedDecisionContext option) (observed: Observed) (task: TaskModel) command =
-        match reviewMandateRefusal task command with
-        | Some error -> Error [ error ]
-        | None ->
-            let gates = coverageGates task command
+        let gates = coverageGates task command
 
-            if gates.IsEmpty && not (coverageObservationNeeded task command) then
-                decideUngated now trustedContext observed task command
-            elif not gates.IsEmpty && task.Tracking.IsNone then
-                Error [ trackingRequired ]
-            else
-                match decideUngated now trustedContext observed task command with
-                | Error errors -> Error errors
-                | Ok events ->
-                    match task.Tracking, observed.Live with
-                    | None, _ -> Ok events
-                    | Some _, None -> Error [ observerRequired ]
-                    | Some _, Some live ->
-                        match checkGates task observed command gates with
+        if gates.IsEmpty && not (coverageObservationNeeded task command) then
+            decideUngated now trustedContext observed task command
+        elif not gates.IsEmpty && task.Tracking.IsNone then
+            Error [ trackingRequired ]
+        else
+            match decideUngated now trustedContext observed task command with
+            | Error errors -> Error errors
+            | Ok events ->
+                match task.Tracking, observed.Live with
+                | None, _ -> Ok events
+                | Some _, None -> Error [ observerRequired ]
+                | Some _, Some live ->
+                    match checkGates task observed command gates with
+                    | Error error -> Error [ error ]
+                    | Ok() ->
+                        match certifyVerdicts task live events with
                         | Error error -> Error [ error ]
-                        | Ok() ->
-                            match certifyVerdicts task live events with
-                            | Error error -> Error [ error ]
-                            | Ok certified ->
-                                match lapsedVerdictIds task live with
-                                | lapsed when isTaskOpen task && not lapsed.IsEmpty ->
-                                    Ok(certified @ [ VerdictsLapsed lapsed ])
-                                | _ -> Ok certified
+                        | Ok certified ->
+                            match lapsedVerdictIds task live with
+                            | lapsed when isTaskOpen task && not lapsed.IsEmpty ->
+                                Ok(certified @ [ VerdictsLapsed lapsed ])
+                            | _ -> Ok certified
 
     // baselined profile drift reconciles monotonically toward the
     // current registry profile; removed requirements are never deleted.
@@ -8381,6 +8150,7 @@ let resolveWorkItemOwner (task: TaskModel) (workItemIdText: string) : Result<Wor
 
 let serialize task = task |> Dto.fromDomain |> Dto.toJson
 
+// Pure deserialization validates against the built-in general profile only.
 let deserialize json =
     match Dto.fromJson json with
     | Error error -> Error error
@@ -9657,7 +9427,6 @@ let private readyProjection (task: TaskModel) (offset: int) (limit: int) =
                         | UnmetDependency id -> add "dependency" (Some id) None None
                         | UnmetGuard id -> add "guard" (Some id) None None
                         | TrackingRequired id -> add "trackingRequired" (Some id) None None
-                        | MandateRequired id -> add "mandateRequired" (Some id) None None
                         | OpenQuestion id -> add "question" (Some id) None None
                         | WorkItemNotPending -> ())
                 | Ready -> ()

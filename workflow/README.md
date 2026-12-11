@@ -3,7 +3,14 @@
 `workflow/` owns the Workflow producer: the deterministic state machine, native
 stdio MCP host, and Workflow distribution. Downstream harnesses own their
 coordination and consumer pins. Project profiles and overlays live under
-`<project-root>/.workflow/profiles`.
+`<project-root>/.workflow/profiles`. Only the neutral `general` profile is
+built in and it is the default. The launch catalog is hash-validated but is not
+a profile definition source.
+
+This breaks compatibility for records using the former built-in `software` or
+`harness` profiles: those IDs must resolve to consumer-supplied definitions, and
+existing fingerprints may drift; missing or drifted profiles fail strict
+validation. No migration or compatibility aliases are supplied.
 
 Producer source and release inputs live in this component; `workflow/dist/`
 contains generated distribution artifacts and consumer pins. Neither source
@@ -108,7 +115,7 @@ recorded fingerprint); Draft has no recorded fingerprint. It returns `validation
 pending WorkItems in tree order with `startable` and typed blockers. Blocker
 fields by type:
 
-- `dependency`, `guard`, `question`, `trackingRequired`, `mandateRequired`:
+- `dependency`, `guard`, `question`, `trackingRequired`:
   `type`, `id`.
 - `planApprovalRequired`: `type` only.
 - `lifecycle`: `type`, `state`.
@@ -378,16 +385,10 @@ Done for remediation, while the finding still blocks Clean while it is valid. Fo
 other WorkItems the existing gated-reference behavior applies, requiring current
 eligible receipts and certified verdicts.
 
-An applicable, profile-materialized `review` obligation in the `software` and
-`harness` profiles also requires an applicable `beforeComplete` WorkItem coverage
-guard for its evidence kind. While that guard is missing, `start` and `task_ready`
-report a `mandateRequired` blocker, and `add-evidence` of that kind, `verify`
-referencing that kind, `complete-work` and `complete-task` fail with
-`COVERAGE_NO_GUARD`. The `complete-work` check also covers work that was already
-active when the obligation became applicable. Profile dispositions the user
-authorized are not reinterpreted, and other profiles do not acquire an implicit
-review mandate. Explicit applicable coverage guards continue to apply
-independently.
+There is no implicit review mandate. Author an applicable coverage guard to
+require governed review, including certification, freshness and any desired
+producer independence. Without such a guard, review evidence is ordinary evidence
+and those governed gates do not apply.
 
 ### Certification
 
@@ -397,8 +398,8 @@ its Clean gate and the producer is eligible: the producer writes the inseparable
 is no public input for them. Ordinary Evidence
 has none. A stamp matches the live coverage binding (contract, profile, mandate and
 guard policy) and snapshot; divergence stays a gate-only condition. Governed
-Evidence that is unstamped, or whose producer is no longer eligible, cannot fulfil
-a review obligation or guard. Fresh receipts at a later snapshot do not certify an
+Evidence that is unstamped, or whose producer is no longer eligible, cannot satisfy
+a governed requirement or guard. Fresh receipts at a later snapshot do not certify an
 earlier semantic verdict: using a verdict (`verify`, `complete-work`, and
 `complete-task` for any valid stamped Evidence) needs a stamp matching the live
 binding and snapshot, otherwise `COVERAGE_STALE`.

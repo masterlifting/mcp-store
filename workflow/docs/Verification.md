@@ -30,6 +30,11 @@ contains `.workflow/profiles/catalog.json`, invent a profile, or calculate a
 new digest as a substitute for the pinned value. Build from the repository
 into an isolated candidate directory; do not invoke release scripts:
 
+The catalog is hash-validated at launch and does not supply profile definitions.
+Place any consumer profile definitions needed by these checks under the
+disposable project's `.workflow/profiles`; `general` is built in and is the
+default.
+
 ```powershell
 $repo = 'D:\repos\private\mcp-store'
 $root = 'D:\workflow-check\project'
@@ -59,8 +64,8 @@ be created with:
 {"projectRoot":"<root>","taskId":"DEMO-1","title":"Manual workflow check","kind":"execution","acceptanceCriteria":[{"id":"AC1","text":"Manual check complete"}],"workItems":[{"id":"W1","title":"Baseline work","children":[]}]}
 ```
 
-Omit `profile` only if the producer's default is intended and available; to
-test a selected profile, supply its exact ID from the pinned catalog.
+Omit `profile` to use the default; to test a selected consumer profile, supply
+the exact ID of its definition under `.workflow/profiles`.
 
 ## Compact projections
 
@@ -286,8 +291,8 @@ two WorkItems (one depending on the other) and three task-design guards (one
 ## Review coverage (disposable only)
 
 Use a disposable Git repository as the project root (its top level must be the
-root) with a pinned catalog whose profile defines the mandate kind (for example
-`review`). These steps are candidate instructions, not execution evidence; the
+root) with a pinned launch catalog and any needed consumer profile definitions.
+Use a mandate kind such as `review`. These steps are candidate instructions, not execution evidence; the
 feature has no automated tests.
 
 1. Create a task, then add a guard `{"type":"add-guard","id":"G1","target":"task","checkpoint":"beforeComplete","kind":"review","requirement":"coverageRequired"}`. Verify `start` and `task_ready` report a `trackingRequired` blocker, and that a `beforeStart` coverage guard is rejected (a `workItem:<id>` target at `beforeComplete` is accepted; see scenarios 14–20).
@@ -313,7 +318,7 @@ authenticated. Each expected outcome is a candidate expectation, not evidence;
 record any mismatch as a producer finding rather than adjusting the expectation.
 
 14. Typed review WorkItem (AC-002): add `{"type":"add-guard","id":"G2","target":"workItem:W2","checkpoint":"beforeComplete","kind":"review","requirement":"coverageRequired","independent":true}` for a review WorkItem `W2` and start/complete the implementation work. Directly `complete-work` `W2` with no `evidenceRefs`, with an unrelated Evidence reference and with incomplete coverage; expect `COVERAGE_INCOMPLETE`, `COVERAGE_STALE` or `COVERAGE_REVIEW_REQUIRED` as applicable, `W2` still Active, dependents not startable and `runtime.json` unchanged. With complete coverage and still no attachment, or an uncertified or unrelated attachment, expect `COVERAGE_REVIEW_REQUIRED`. Record a receipt-backed finding and expect `complete-work` attaching only that finding to succeed without a Clean verdict; the finding must still block a later Clean `add-evidence`.
-15. Software/harness obligation (AC-002): on a `software` or `harness` profile task whose materialized `review` obligation is applicable, omit the WorkItem coverage guard. Expect a `mandateRequired` blocker from `task_ready` and a refused `start`, and `COVERAGE_NO_GUARD` from `add-evidence` of `review`, `verify` referencing it, `complete-work` and `complete-task`, including `complete-work` on already active work. Then add the guard and expect these paths to proceed to their coverage gates. On a profile without that obligation, expect no implicit mandate.
+15. Explicit guard and regression observation (AC-002): on a separate task without any applicable coverage guard, expect no automatic review-mandate refusal from readiness, start, evidence, verification or completion solely because review coverage is absent; other guards and gates still apply. Author an applicable WorkItem coverage guard and verify the governed review gates in scenarios 14 and 16–20 apply, including the requested producer independence.
 16. Certification and staleness (AC-003): at snapshot A, with complete coverage, `add-evidence` of `review`; verify `task_get` shows `certifiedBindingId` and `certifiedSnapshotId` on that record and none on ordinary Evidence. Verify acceptance and complete the review WorkItem. Change content to snapshot B and record complete B receipts; expect `verify`, `complete-work` and `complete-task` that use the A verdict to fail with `COVERAGE_STALE`, and a verdict-free review completion to fail with `COVERAGE_REVIEW_REQUIRED`. Record a fresh verdict and fresh acceptance and expect success. Control: a commit with identical content leaves the verdict and receipts current.
 17. Checkpoints (AC-004): with a certified verdict and a completed review WorkItem, change content and call `resume` on a waiting WorkItem, then repeat with ordinary `complete-work` of an unrelated WorkItem. Each accepted call should persist, in one revision, the superseded verdict, Pending criteria and a reopened review WorkItem; repeat on an already superseded stamp and expect no second reset. Repeat with unchanged content and expect no invalidation. `task_ready` before the accepted checkpoint shows persisted state only; re-read after it. Rejected commands persist nothing. Edit a file between the two observations, if the harness allows, and expect `COVERAGE_STALE`.
 18. Explicit supersede (AC-003): `supersede-evidence` a certified verdict that acceptance cites together with an unrelated reference; expect the criterion to be Pending, not Verified through the unrelated reference.
