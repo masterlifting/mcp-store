@@ -86,12 +86,16 @@ let private readBounded (path: string) (limit: int) : Result<byte[], ReleaseErro
             use buffer = new MemoryStream()
             let chunk = Array.zeroCreate<byte> 8192
             let mutable count = stream.Read(chunk, 0, chunk.Length)
+            let mutable tooLarge = false
 
-            while count > 0 do
-                buffer.Write(chunk, 0, count)
-                count <- stream.Read(chunk, 0, chunk.Length)
+            while count > 0 && not tooLarge do
+                if buffer.Length + int64 count > int64 limit then
+                    tooLarge <- true
+                else
+                    buffer.Write(chunk, 0, count)
+                    count <- stream.Read(chunk, 0, chunk.Length)
 
-            if buffer.Length > int64 limit then
+            if tooLarge then
                 malformed path $"the file exceeds the bounded maximum of {limit} bytes"
             else
                 Ok(buffer.ToArray())
