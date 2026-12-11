@@ -24,11 +24,13 @@ changes; do not blindly overwrite changed data. Remove only the candidate
 directory you created when rolling back. Never remove or overwrite a
 pre-existing installation.
 
-Prepare the disposable project's profile catalog from an existing pinned
-consumer/project catalog and its published digest. Do not assume a new root
-contains `.workflow/profiles/catalog.json`, invent a profile, or calculate a
-new digest as a substitute for the pinned value. Build from the repository
-into an isolated candidate directory; do not invoke release scripts:
+Prepare the disposable project's launch catalog from an existing pinned
+consumer/project catalog and its published digest. Keep that launch artifact
+outside the project's `.workflow/profiles` directory, which is the
+profile-definition discovery path: every top-level JSON there is parsed as a
+profile definition. Do not invent a profile or calculate a new digest as a
+substitute for the pinned value. Build from the repository into an isolated
+candidate directory; do not invoke release scripts:
 
 The catalog is hash-validated at launch and does not supply profile definitions.
 Place any consumer profile definitions needed by these checks under the
