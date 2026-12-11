@@ -8,9 +8,18 @@ built in and it is the default. The launch catalog is hash-validated but is not
 a profile definition source.
 
 This breaks compatibility for records using the former built-in `software` or
-`harness` profiles: those IDs must resolve to consumer-supplied definitions, and
-existing fingerprints may drift; missing or drifted profiles fail strict
-validation. No migration or compatibility aliases are supplied.
+`harness` profiles: those IDs must resolve to consumer-supplied definitions. A
+file with one of those IDs is a complete project definition, not an overlay on
+removed content, so omitted fields default to empty instead of inheriting the
+former built-ins.
+
+Inspection and enforcement stay separate. `task_get` and `task_status` read a
+structurally valid record leniently, so a missing or drifted profile remains
+visible for reconciliation. `task_ready` and `task_validate` resolve the profile
+registry and report `PROFILE_DRIFT`; normal mutations require a registered
+profile, a Draft contract absorbs a drifted profile, and a baselined task uses
+the existing reconciliation, reclassification, or reopen rules before further
+state changes. No migration or compatibility aliases are supplied.
 
 Producer source and release inputs live in this component; `workflow/dist/`
 contains generated distribution artifacts and consumer pins. Neither source
