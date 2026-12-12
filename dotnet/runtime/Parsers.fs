@@ -83,6 +83,9 @@ module Parsers =
 
         Seq.append (lines stdout) (lines stderr)
         |> Seq.choose parseLine
+        // MSBuild prints diagnostics again in its summary, so printed lines are not distinct diagnostics.
+        |> Seq.distinctBy (fun diagnostic ->
+            diagnostic.Code, diagnostic.File, diagnostic.Line, diagnostic.Column, diagnostic.Message)
         |> Seq.truncate Budgets.MaxRetainedDiagnostics
         |> Seq.toList
 
