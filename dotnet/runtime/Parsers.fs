@@ -83,9 +83,17 @@ module Parsers =
 
         Seq.append (lines stdout) (lines stderr)
         |> Seq.choose parseLine
-        // MSBuild prints diagnostics again in its summary, so printed lines are not distinct diagnostics.
+        // MSBuild prints diagnostics again in its summary, so printed lines are not distinct
+        // diagnostics. Severity is part of the identity because the two severities are counted
+        // and partitioned separately; messages are shortened before this stage, so diagnostics
+        // that differ only beyond the retained length still share an identity.
         |> Seq.distinctBy (fun diagnostic ->
-            diagnostic.Code, diagnostic.File, diagnostic.Line, diagnostic.Column, diagnostic.Message)
+            diagnostic.Severity,
+            diagnostic.Code,
+            diagnostic.File,
+            diagnostic.Line,
+            diagnostic.Column,
+            diagnostic.Message)
         |> Seq.truncate Budgets.MaxRetainedDiagnostics
         |> Seq.toList
 

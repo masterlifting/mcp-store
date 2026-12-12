@@ -1,6 +1,6 @@
 {
   "componentId": "dotnet",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "entryDll": "Mcp.Dotnet.dll",
   "publishedFiles": [
     "FSharp.Core.dll",
