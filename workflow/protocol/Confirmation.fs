@@ -128,8 +128,6 @@ let private guardLines (task: TaskModel) (guard: Guard) =
             match guard.Requirement with
             | EvidenceRequired requirement ->
                 $"Requires: {requirement.MinimumCount} evidence of kind {oneLine (evidenceKindToString requirement.Kind)}{producerDetails requirement.ProducerRole requirement.RequireIndependentProducer}"
-            | CoverageRequired requirement ->
-                $"Requires: a complete {oneLine (evidenceKindToString requirement.Mandate)} review of the tracked changes{producerDetails requirement.ProducerRole requirement.RequireIndependentProducer}"
             | ChecklistRequired mandate ->
                 $"Requires a registered checklist of mandate {oneLine (evidenceKindToString mandate)} before start and current results before completion"
 
@@ -244,7 +242,7 @@ let message (root: string) (operation: string) (task: TaskModel) (guardAdditions
             "Mark guard not applicable?"
             (guardDetails task id @ warning "the guard will no longer be required for this task.")
     | WaiveGuard (id, _) ->
-        render root task "Waive guard?" (guardDetails task id @ warning "the guard's required evidence or coverage will be waived.")
+        render root task "Waive guard?" (guardDetails task id @ warning "the guard's requirement will be waived.")
     // Commands below never require trusted confirmation.
     | ReconcileContractDrift (ReconciliationPlan.RestoreCanonicalContract _)
     | ReopenTask _
@@ -275,11 +273,4 @@ let message (root: string) (operation: string) (task: TaskModel) (guardAdditions
     | ReconcileProfileDrift
     | ProfileDriftReconciled _
     | ProfileGuardsSynced _
-    | TrackChanges _
-    | RecordCoverage _
-    | TrackingEstablished _
-    | TrackingIncluded _
-    | CoverageRecorded _
-    | EvidenceCertified _
-    | VerdictsLapsed _
     | CompleteTask _ -> render root task $"Apply {oneLine operation}?" []

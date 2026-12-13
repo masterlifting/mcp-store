@@ -86,24 +86,6 @@ let internal executeApplyWithTrustedConfirmation
         | result -> return result
     }
 
-type CoverageOperation =
-    { Root: string
-      TaskId: string
-      Mandate: string option
-      Listing: CoverageListing
-      Offset: int
-      Limit: int }
-
-let executeCoverage (request: CoverageOperation) =
-    projectCoverage
-        request.Root
-        request.TaskId
-        request.Mandate
-        request.Listing
-        request.Offset
-        request.Limit
-        (WorkflowGit.observer request.Root)
-
 let executeProjection (request: ProjectionOperation) =
     projectTask request.Root request.TaskId request.Ready request.Offset request.Limit
 
