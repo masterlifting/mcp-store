@@ -23,8 +23,8 @@ The Resolver CLI, storage, and failure contract are in
   Its archive is a flat, exact six-member closure: `FSharp.Core.dll`,
   `NOTICE.txt`, `Resolver.deps.json`, `Resolver.dll`,
   `Resolver.runtimeconfig.json`, and `distribution.json`.
-- The distribution manifest stays at schema 2. `dotnet-cli` is an additive
-  launch kind inside that schema, not a schema change. The consumer pin is
+- The distribution manifest is schema 3. `dotnet-cli` is a closed launch kind
+  inside that schema, not an additive escape. The consumer pin is
   exactly `id`, `version` and `digest`; its archive name and asset URI derive
   from the identity and the trusted Store repository.
 - An unknown launch kind, unknown field, missing member, duplicate key, or

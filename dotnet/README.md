@@ -105,17 +105,16 @@ identity, the release context, and the consumer descriptor. Packaging refuses
 to run from a dirty source tree and stamps each manifest with the clean
 `HEAD` revision it built from.
 
-The manifest is the shared distribution schema v2
-(`infrastructure/distribution/README.md`): `producer` (build provenance only),
-`launch` (`kind = dotnet-exec`, the entry DLL, and the ordered required
-`--dotnet-host` / `--artifact-root` argument descriptors with their closed value
-types), `runtime` (framework and version derived from the packaged
-`Mcp.Dotnet.runtimeconfig.json` and cross-checked against its hashed bytes),
-`sourceRepository` (the trusted Store repository used to derive the release URI),
-and `files` (`{ "path", "sha256" }` for every non-manifest archive member, `NOTICE.txt`
-included, sorted ordinally). Archive membership is exactly
-`files ∪ { "distribution.json" }`; there is no separate `archiveFiles` list.
-`path` is an exact slash-separated relative member path; paths are unique
-case-insensitively and each payload hash is lowercase SHA-256.
+The manifest is the shared distribution schema v3
+(`infrastructure/distribution/README.md`): `producer` (build provenance only:
+`sdk` and `platform`), `launch` (`kind = dotnet-exec`, the entry DLL, and the
+ordered required `--dotnet-host` / `--artifact-root` argument descriptors with
+their closed value types), and `files` (`{ "path", "sha256" }` for every
+non-manifest archive member, `NOTICE.txt` included, sorted ordinally). The
+packaged `Mcp.Dotnet.runtimeconfig.json` must be one of those members; the
+Resolver derives the runtime prerequisite from its hashed bytes. Archive
+membership is exactly `files ∪ { "distribution.json" }`; there is no separate
+`archiveFiles` list. `path` is an exact slash-separated relative member path;
+paths are unique case-insensitively and each payload hash is lowercase SHA-256.
 The local `dotnet/dist/consumer-pins.json` is a build output, not a published
 release identity.

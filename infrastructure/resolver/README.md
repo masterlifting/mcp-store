@@ -8,7 +8,7 @@ registration, permissions, routing, and guidance, and never download, verify,
 install, cache, update, or garbage-collect a distribution themselves.
 
 The pin and manifest schemas are the shared ones: the three-field `DistributionPin` (`id`, `version`, `digest`) and
-`DistributionContract` schema v2, both owned by `infrastructure/distribution`.
+`DistributionContract` schema v3, both owned by `infrastructure/distribution`.
 This project adds no competing schema, no producer-ID branch, and no consumer
 adapter.
 

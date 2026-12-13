@@ -42,7 +42,7 @@ type ComponentContract =
     { ComponentId: string
       Version: string
       ArchiveName: string
-      SourceRepository: string
+      RuntimeVersion: string
       Producer: ProducerProvenance
       Launch: LaunchDescriptor
       EntryAllowlist: string list }
@@ -63,10 +63,9 @@ let contractFromPolicy
                 { ComponentId = policy.ComponentId
                   Version = policy.Version
                   ArchiveName = archiveName
-                  SourceRepository = storeRepository
+                  RuntimeVersion = policy.RuntimeVersion
                   Producer =
                     { Sdk = policy.SdkVersion
-                      Runtime = policy.RuntimeVersion
                       Platform = policy.Platform }
                   Launch =
                     { Kind = policy.LaunchKind
@@ -100,7 +99,7 @@ let private readArchiveBytes (path: string) : Result<byte[], ReleaseError> =
     | :? UnauthorizedAccessException as error -> Error(FileFailure("read", path, error.Message))
 
 let private renderProducer (producer: ProducerProvenance) : string =
-    $"{producer.Sdk} {producer.Runtime} {producer.Platform}"
+    $"{producer.Sdk} {producer.Platform}"
 
 let private renderLaunch (launch: LaunchDescriptor) : string =
     let arguments =
@@ -110,31 +109,41 @@ let private renderLaunch (launch: LaunchDescriptor) : string =
 
     $"{LaunchKind.wireName launch.Kind} {launch.Entrypoint} [{arguments}]"
 
-// The declared runtime prerequisite must match the packaged runtime configuration
-// bytes that `files` hashes, so the manifest never states an unverified runtime.
-let private validateRuntimeConfiguration
+// The packaged runtime configuration named by the entrypoint is the authoritative
+// prerequisite; it must be an archive member and must declare the supported framework.
+let private runtimeRequirement
     (manifest: DistributionManifest)
     (observation: ArchiveObservation)
-    : Result<unit, ReleaseError> =
-    match observation.Entries |> List.tryFind (fun entry -> entry.Name = manifest.Runtime.Config) with
+    : Result<RuntimeRequirement, ReleaseError> =
+    let configName = runtimeConfigNameFor manifest.Launch.Entrypoint
+
+    match observation.Entries |> List.tryFind (fun entry -> entry.Name = configName) with
     | None ->
         Error(
             MalformedArtifact(
                 manifestEntryName,
-                $"the manifest 'runtime.config' '{manifest.Runtime.Config}' is absent from the archive"))
+                $"the packaged runtime configuration '{configName}' is absent from the archive"))
     | Some entry ->
         match DistributionArchive.decompress entry.Raw with
         | Error error -> Error error
         | Ok payload ->
-            match runtimeRequirementFromConfig manifest.Runtime.Config payload with
+            match runtimeRequirementFromConfig configName payload with
             | Error error -> Error error
-            | Ok derived when derived = manifest.Runtime -> Ok()
-            | Ok derived ->
-                Error(
-                    IdentityMismatch(
-                        "runtime",
-                        $"{manifest.Runtime.Framework} {manifest.Runtime.Version}",
-                        $"{derived.Framework} {derived.Version}"))
+            | Ok derived when derived.Framework <> runtimeFramework ->
+                Error(IdentityMismatch("runtime.framework", runtimeFramework, derived.Framework))
+            | Ok derived -> Ok derived
+
+// Candidate-only: the toolchain runtime resolved from the producer's owners must
+// equal the runtime version declared by the packaged runtime configuration.
+let runtimeMatchesToolchain
+    (expectedVersion: string)
+    (manifest: DistributionManifest)
+    (observation: ArchiveObservation)
+    : Result<unit, ReleaseError> =
+    match runtimeRequirement manifest observation with
+    | Error error -> Error error
+    | Ok derived when derived.Version = expectedVersion -> Ok()
+    | Ok derived -> Error(IdentityMismatch("runtime.version", expectedVersion, derived.Version))
 
 // Cross-checks the manifest against the actual payload bytes so declared hashes and
 // the declared runtime are never trusted on their own.
@@ -169,7 +178,7 @@ let private selfConsistency (observation: ArchiveObservation) : Result<unit, Rel
 
                 match failure with
                 | Some message -> Error(MalformedArtifact(manifestEntryName, message))
-                | None -> validateRuntimeConfiguration manifest observation
+                | None -> runtimeRequirement manifest observation |> Result.map ignore
 
 // Shared validation pipeline for both path-based and byte-based observations:
 // extracts entries, computes payload sha256, parses the embedded manifest, and
@@ -274,10 +283,6 @@ let validate (contract: ComponentContract) (observation: ArchiveObservation) (la
                     Error(IdentityMismatch("id", contract.ComponentId, manifest.Id))
                 elif manifest.Version <> contract.Version then
                     Error(IdentityMismatch("version", contract.Version, manifest.Version))
-                elif manifest.Archive <> contract.ArchiveName then
-                    Error(IdentityMismatch("archive", contract.ArchiveName, manifest.Archive))
-                elif manifest.SourceRepository <> contract.SourceRepository then
-                    Error(IdentityMismatch("sourceRepository", contract.SourceRepository, manifest.SourceRepository))
                 elif manifest.Producer <> contract.Producer then
                     Error(IdentityMismatch("producer", renderProducer contract.Producer, renderProducer manifest.Producer))
                 elif manifest.Launch <> contract.Launch then
@@ -285,17 +290,8 @@ let validate (contract: ComponentContract) (observation: ArchiveObservation) (la
                 else
                     Ok()
 
-// Candidate-only: the declared `producer.runtime` is the SDK-derived value, and the manifest's `runtime.version` is the
-// byte-derived value `selfConsistency` already proved against the packaged runtime configuration. They must agree.
-// `observe` and `selfConsistency` do not call this, because they also validate already-published remote and mirror
-// archives, and a published archive whose two values differ must not become unpublishable at its own version.
-let producerRuntimeMatchesPackaged (manifest: DistributionManifest) : Result<unit, ReleaseError> =
-    if manifest.Producer.Runtime = manifest.Runtime.Version then
-        Ok()
-    else
-        Error(IdentityMismatch("producer.runtime", manifest.Runtime.Version, manifest.Producer.Runtime))
-
-// The candidate-path validation: the shared contract validation plus the declared-versus-packaged runtime equality.
+// Candidate-path validation: the shared contract validation plus the packaged
+// runtime version against the toolchain the release resolved.
 let validateCandidate (contract: ComponentContract) (observation: ArchiveObservation) (label: string) : Result<unit, ReleaseError> =
     match validate contract observation label with
     | Error error -> Error error
@@ -305,7 +301,7 @@ let validateCandidate (contract: ComponentContract) (observation: ArchiveObserva
         | Some body ->
             match parseBytes (Encoding.UTF8.GetBytes body) with
             | Error error -> Error error
-            | Ok manifest -> producerRuntimeMatchesPackaged manifest
+            | Ok manifest -> runtimeMatchesToolchain contract.RuntimeVersion manifest observation
 
 // Excludes the derived local-header offset; every stored byte, including the compressed payload, must match.
 let private compareRawEntries (published: DistributionArchive.Entry) (candidate: DistributionArchive.Entry) : string option =

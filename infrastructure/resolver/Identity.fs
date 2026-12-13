@@ -20,8 +20,6 @@ let compare
 
     check "id" pin.Id manifest.Id
     check "version" pin.Version manifest.Version
-    check "archive" pin.ArchiveName manifest.Archive
-    check "sourceRepository" DistributionContract.storeRepository manifest.SourceRepository
 
     if failures.Count = 0 then
         Ok()

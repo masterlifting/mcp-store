@@ -142,21 +142,16 @@ let private validateStandaloneManifest
             match ReleaseCompare.contractFromPolicy projection projection.ArchiveName with
             | Error error -> Error error
             | Ok contract ->
-                // Candidate path: the declared producer runtime must equal the manifest's byte-derived runtime.
-                let packagedRuntime = ReleaseCompare.producerRuntimeMatchesPackaged manifest
-
                 let checks =
                     [ manifest.Id = contract.ComponentId, "id"
                       manifest.Version = contract.Version, "version"
-                      manifest.Archive = contract.ArchiveName, "archive"
-                      manifest.SourceRepository = contract.SourceRepository, "sourceRepository"
                       manifest.Producer = contract.Producer, "producer"
                       manifest.Launch = contract.Launch, "launch" ]
 
                 match checks |> List.tryFind (fun (matches, _) -> not matches) with
                 | Some (_, field) ->
                     Error(IdentityMismatch(field, "the trusted producer policy", "the prepared manifest"))
-                | None -> packagedRuntime
+                | None -> Ok()
 
 let private emitPreparedFailure (phase: string) (reason: string) (componentId: string) (version: string) (archiveName: string) (assetUri: string) : string =
     let node = JsonObject()

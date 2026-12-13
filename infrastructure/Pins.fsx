@@ -86,8 +86,6 @@ let writeConsumerPins
         let! manifest = embeddedManifest archivePath archive
         do! assertIdentity "id" policy.ComponentId manifest.Id
         do! assertIdentity "version" policy.Version manifest.Version
-        do! assertIdentity "archive" policy.ArchiveName manifest.Archive
-        do! assertIdentity "sourceRepository" DistributionContract.storeRepository manifest.SourceRepository
 
         do!
             (if manifest.Revision = head then

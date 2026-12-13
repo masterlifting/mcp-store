@@ -124,7 +124,6 @@ let readCandidate (candidatePath: string) (policy: ReleasePolicy.PolicyProjectio
                                                     let identityChecks =
                                                         [ manifest.Id = policy.ComponentId, "id"
                                                           manifest.Version = policy.Version, "version"
-                                                          manifest.Archive = policy.ArchiveName, "archive"
                                                           manifest.Revision = eventSha, "revision"
                                                           embeddedManifestBytes = manifestBytes, "manifest bytes" ]
 
@@ -133,7 +132,7 @@ let readCandidate (candidatePath: string) (policy: ReleasePolicy.PolicyProjectio
                                                     | None ->
                                                         match DistributionContract.parse (Encoding.UTF8.GetString manifestBytes) with
                                                         | Error error -> Error error
-                                                        | Ok standalone when standalone.Id <> policy.ComponentId || standalone.Version <> policy.Version || standalone.Archive <> policy.ArchiveName || standalone.Revision <> eventSha -> Error(MalformedArtifact(canonicalPath, "standalone manifest identity does not match trusted release policy"))
+                                                        | Ok standalone when standalone.Id <> policy.ComponentId || standalone.Version <> policy.Version || standalone.Revision <> eventSha -> Error(MalformedArtifact(canonicalPath, "standalone manifest identity does not match trusted release policy"))
                                                         | Ok _ -> Ok(CandidateArchiveSnapshot(Array.copy bytes, Array.copy manifestBytes, archivePath, sha256 bytes))
     with
     | :? IOException as error -> Error(FileFailure("read", candidatePath, error.Message))

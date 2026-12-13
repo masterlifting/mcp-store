@@ -13,7 +13,8 @@ type Member =
 
 type Verified =
     { Manifest: DistributionContract.DistributionManifest
-      Members: Member list }
+      Members: Member list
+      Runtime: DistributionContract.RuntimeRequirement }
 
 let private describe (names: string list) =
     let shown = names |> List.truncate 5 |> String.concat ", "
@@ -132,21 +133,24 @@ let verify (pin: DistributionPin.Pin) (archiveBytes: byte[]) : Result<Verified, 
                 match ResolverLaunch.requireMcpTarget manifest with
                 | Error error -> Error error
                 | Ok () ->
-                    match members |> List.tryFind (fun memberFile -> memberFile.Path = manifest.Runtime.Config) with
+                    let configName = DistributionContract.runtimeConfigNameFor manifest.Launch.Entrypoint
+
+                    match members |> List.tryFind (fun memberFile -> memberFile.Path = configName) with
                     | None ->
                         Error(
                             MalformedArtifact(
-                                manifest.Runtime.Config,
-                                "the declared runtime configuration is not a verified member"
+                                configName,
+                                "the packaged runtime configuration of 'launch.entrypoint' is not a verified member"
                             )
                         )
                     | Some config ->
                         match ResolverRuntime.requirement manifest config.Bytes with
                         | Error error -> Error error
-                        | Ok _ ->
+                        | Ok runtime ->
                             Ok
                                 { Manifest = manifest
-                                  Members = members }
+                                  Members = members
+                                  Runtime = runtime }
 
 // The first differing path or digest identifies why the installed inventory is not verified.
 let difference (verified: Verified) (present: (string * string) list) : string option =
