@@ -105,7 +105,7 @@ identity, the release context, and the consumer descriptor. Packaging refuses
 to run from a dirty source tree and stamps each manifest with the clean
 `HEAD` revision it built from.
 
-The manifest is the shared distribution schema v3
+The manifest is the shared distribution contract with no format version field
 (`infrastructure/distribution/README.md`): `producer` (build provenance only:
 `sdk` and `platform`), `launch` (`kind = dotnet-exec`, the entry DLL, and the
 ordered required `--dotnet-host` / `--artifact-root` argument descriptors with

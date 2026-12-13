@@ -6,14 +6,10 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open SharedFailure
 
-// The snapshot is a consumer contract, so a field change is a schema change.
-let schemaVersion = 2
-
-// The revision is read from the authenticated manifest, never asserted by the pin.
+// The snapshot is a consumer contract; the reader accepts exactly this shape.
 let render (pin: DistributionPin.Pin) (resolution: ResolverInstall.Resolution) : string =
     let manifest = resolution.Manifest
     let node = JsonObject()
-    node["schemaVersion"] <- JsonValue.Create schemaVersion
     node["key"] <- JsonValue.Create resolution.Key
     node["root"] <- JsonValue.Create resolution.Root
     node["install"] <- JsonValue.Create resolution.Install

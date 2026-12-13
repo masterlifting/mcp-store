@@ -353,7 +353,7 @@ Assert-Count -Name "the authored source closure is gone" -Pattern 'Sources\.json
 Assert-Count -Name "the publisher closure is gone" -Pattern 'Publisher\.(json|Closure)' -Expected 0
 Assert-Count -Name "the F# policy config is gone" -Pattern 'Config\.fsx' -Expected 0
 Assert-Count -Name "no preparation sidecar is transported" -Pattern 'preparation\.json' -Expected 0
-# The published-baseline fixture descriptor and its download prerequisite are retired with the schema-v1 archives they
+# The published-baseline fixture descriptor and its download prerequisite are retired with the earlier archives they
 # pinned: the retained baseline regression reads canonical fixtures, so no stage downloads or stages one.
 Assert-Count -Name "no historical fixture download or descriptor survives" -Pattern '(Fixtures\.json|MCP_RELEASE_HISTORICAL_ROOT)' -Expected 0
 Assert-Count -Name "no receipt document or receipt path survives" -Pattern '(?i)(trusted-receipt|receipt\.json|receiptPath|receiptRoot|InstallReceipt)' -Expected 0

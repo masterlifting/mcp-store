@@ -14,13 +14,13 @@ no processes, filesystem writes, network, credentials, or harness state.
 
 ## `Contract.fs` — `DistributionContract`
 
-Distribution schema **v3**. A future schema change must update the version
-constant, the parser, and the renderer together; there is no compatibility reader
-for an older shape.
+The manifest carries no schema or format version field. The parser accepts
+exactly this one shape and rejects every other document, so changing the shape is
+a breaking contract change that moves the parser and the renderer together; there
+is no compatibility reader for an older shape.
 
 ```json
 {
-  "schemaVersion": 3,
   "id": "dotnet",
   "version": "1.0.5",
   "revision": "<40 lowercase hex>",
@@ -48,9 +48,8 @@ Invariants enforced by `parse`/`validate`:
   itself: it identifies the verified entrypoint and runtime prerequisite and its
   `launch.arguments` must be empty. The resolver refuses a `dotnet-cli` manifest as
   an MCP launch target in both `run` and `resolve`.
-- Adding a kind is **not** a schema change: the constant, parser and renderer
-  stay at schema 3, an unknown kind is still rejected, and no manifest reader
-  changes shape. A schema change still moves all three together.
+- The launch kinds are a closed set that is part of the accepted shape: an
+  unknown kind is rejected, and no manifest reader over-accepts.
 - `producer` records build provenance only. It is not a consumer SDK requirement
   and not a supported-platform claim. Its `sdk` is the version authored once in the
   root `global.json`; its `platform` is the RID the build host observed (never

@@ -122,11 +122,10 @@ let assertDistributionContract (producer: Producer) (layout: Layout) : Async<uni
         let manifest = JsonNode.Parse(manifestText).AsObject()
 
         assertExactKeys
-            "manifest declares exactly the schema-v3 fields"
-            [ "schemaVersion"; "id"; "version"; "revision"; "producer"; "launch"; "files" ]
+            "manifest declares exactly the canonical fields"
+            [ "id"; "version"; "revision"; "producer"; "launch"; "files" ]
             (keysOf manifest)
 
-        assertEqual "manifest schemaVersion" 3 (manifest["schemaVersion"].GetValue<int>())
         assertString "manifest id" producer.ComponentId manifest["id"]
         assertString "manifest version" producer.Version manifest["version"]
 

@@ -199,8 +199,7 @@ let private buildWith
             fileEntries <- fileEntries @ [ { Path = file; Sha256 = fileHash } ]
 
         let manifest: DistributionManifest =
-            { SchemaVersion = schemaVersion
-              Id = request.ComponentId
+            { Id = request.ComponentId
               Version = request.Version
               Revision = revision
               Producer =

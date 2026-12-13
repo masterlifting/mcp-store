@@ -10,8 +10,8 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open SharedFailure
 
-// A future schema change must update this constant, the parser, and the renderer together.
-let schemaVersion = 3
+// The manifest has no version field: the reader accepts exactly one shape and
+// rejects every other field, so a shape change is a breaking contract change.
 let manifestEntryName = "distribution.json"
 let noticeEntryName = "NOTICE.txt"
 let runtimeFramework = "Microsoft.NETCore.App"
@@ -82,8 +82,7 @@ type DistributionFile =
       Sha256: string }
 
 type DistributionManifest =
-    { SchemaVersion: int
-      Id: string
+    { Id: string
       Version: string
       Revision: string
       Producer: ProducerProvenance
@@ -257,9 +256,6 @@ let validate (manifest: DistributionManifest) : Result<unit, ReleaseError> =
     let requireNonEmpty name (value: string) =
         if String.IsNullOrWhiteSpace value then fail $"the manifest '{name}' must be a non-empty string"
 
-    if manifest.SchemaVersion <> schemaVersion then
-        fail $"unsupported manifest schemaVersion {manifest.SchemaVersion}; expected {schemaVersion}"
-
     requireNonEmpty "id" manifest.Id
     requireNonEmpty "version" manifest.Version
 
@@ -401,8 +397,7 @@ type private MemberReader(ownerName: string) =
                 failure <- Some $"{ownerName} contains unknown field '{property.Name}'"
 
 let private knownTopLevelFields =
-    [ "schemaVersion"
-      "id"
+    [ "id"
       "version"
       "revision"
       "producer"
@@ -415,7 +410,6 @@ let private argumentTypeNames =
 let private parseObject (root: JsonElement) : Result<DistributionManifest, ReleaseError> =
     let reader = MemberReader "the manifest"
     reader.KnownFields(root, knownTopLevelFields)
-    let schemaVersion = reader.Int(root, "schemaVersion")
     let id = reader.String(root, "id")
     let version = reader.String(root, "version")
     let revision = reader.String(root, "revision")
@@ -527,8 +521,7 @@ let private parseObject (root: JsonElement) : Result<DistributionManifest, Relea
                       file ]
 
     let manifest =
-        { SchemaVersion = schemaVersion
-          Id = id
+        { Id = id
           Version = version
           Revision = revision
           Producer = producer
@@ -570,7 +563,6 @@ let parse (text: string) : Result<DistributionManifest, ReleaseError> =
 // indented formatting keep the standalone and embedded bytes deterministic.
 let toJsonNode (manifest: DistributionManifest) : JsonNode =
     let node = JsonObject()
-    node["schemaVersion"] <- JsonValue.Create manifest.SchemaVersion
     node["id"] <- JsonValue.Create manifest.Id
     node["version"] <- JsonValue.Create manifest.Version
     node["revision"] <- JsonValue.Create manifest.Revision
