@@ -159,10 +159,11 @@ case-folding, or aliasing. Profiles own their evidence-kind vocabulary, such as
 are validated, newly introduced lifecycle cycles and no-op changes are rejected, and removal is
 limited to an unreferenced pending leaf without checklist rounds. Baselined
 changes that weaken existing obligations need trusted User authority and fail
-closed without it. Reopen
-accepts only the singleton target `task` for completed tasks, is
-Coordinator-authorized, preserves records, and does not change
-`contractRevision`. Every reopen path (explicit reopen, profile-drift reopen,
+closed without it. Reopen applies only to a completed task. The singleton
+target `task` reopens its lifecycle; `acceptance:<AC-id>`, `workItem:<W-id>`
+and `guard:<G-id>` targets are accepted only when they invalidate at least one
+completion requirement. Reopen is Coordinator-authorized, preserves records,
+and does not change `contractRevision`. Every reopen path (explicit reopen, profile-drift reopen,
 and evidence invalidation that makes a complete task incomplete) archives the
 current handoff once into `completionHistory`. Reopen is Coordinator-authorized
 and asks no native confirmation.

@@ -359,31 +359,26 @@ let private hashPaths (repository: Repository) (paths: string list) : Async<Resu
 let private hashLinkTarget (repository: Repository) (target: string) =
     hashObject repository Arg.hashStdin (Encoding.UTF8.GetBytes(target.Replace('\\', '/')))
 
-let private inspect (repository: Repository) (path: string, modeHint: string) =
+let private inspect (repository: Repository) (path: string) =
     if not (validRelativePath path) then
         fail Code.ambiguous $"'{path}' is not a safe repository-relative path"
     elif crossesLink repository.Root (path.Split('/') |> Array.toList) then
         fail Code.ambiguous $"'{path}' crosses a symbolic link or junction"
     else
-        classify repository.Root path |> Result.map (fun leaf -> path, modeHint, leaf)
+        classify repository.Root path |> Result.map (fun leaf -> path, leaf)
 
-let private regularMode (hint: string) (executable: bool) =
-    if hint = Mode.regular || hint = Mode.executable then hint
-    elif executable then Mode.executable
-    else Mode.regular
+let private regularMode (executable: bool) =
+    if executable then Mode.executable else Mode.regular
 
 // Current content identity per path; links are hashed by target text and never followed.
-let private identify
-    (repository: Repository)
-    (entries: (string * string) list)
-    : Async<Result<Map<string, string>, RuntimeError>> =
+let private identify (repository: Repository) (paths: string list) : Async<Result<Map<string, string>, RuntimeError>> =
     asyncResult {
-        let! leaves = entries |> List.map (inspect repository) |> collectResults
+        let! leaves = paths |> List.map (inspect repository) |> collectResults
 
         let regulars =
             leaves
             |> List.choose (function
-                | path, hint, Regular executable -> Some(path, regularMode hint executable)
+                | path, Regular executable -> Some(path, regularMode executable)
                 | _ -> None)
 
         let modes = Map.ofList regulars
@@ -393,7 +388,7 @@ let private identify
         let! linkIdentities =
             leaves
             |> List.choose (function
-                | path, _, Link target -> Some(path, target)
+                | path, Link target -> Some(path, target)
                 | _ -> None)
             |> traverse (fun (path, target) ->
                 asyncResult {
@@ -404,7 +399,7 @@ let private identify
         let missing =
             leaves
             |> List.choose (function
-                | path, _, Missing -> Some(path, absent)
+                | path, Missing -> Some(path, absent)
                 | _ -> None)
 
         return Map.ofList (regularIdentities @ linkIdentities @ missing)
@@ -412,7 +407,7 @@ let private identify
 
 let private identifyPaths (repository: Repository) (paths: string list) : Async<Result<FileIdentity list, RuntimeError>> =
     asyncResult {
-        let! identities = identify repository (paths |> List.map (fun path -> path, ""))
+        let! identities = identify repository paths
 
         return
             paths
