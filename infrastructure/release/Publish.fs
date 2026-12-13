@@ -459,14 +459,7 @@ let private verifyArchiveBytes (bytes: byte[]) : Async<Result<unit, ReleaseError
 
                     match! ReleaseCompare.observe path with
                     | Error error -> return Error error
-                    | Ok observation ->
-                        // Candidate-only: the declared producer.runtime must equal the packaged runtime version.
-                        match observation.ManifestBody with
-                        | None -> return Error(MalformedArtifact(path, "the canonical embedded manifest is missing"))
-                        | Some body ->
-                            match DistributionContract.parseBytes (Encoding.UTF8.GetBytes body) with
-                            | Error error -> return Error error
-                            | Ok manifest -> return ReleaseCompare.producerRuntimeMatchesPackaged manifest
+                    | Ok _ -> return Ok()
                 with
                 | error -> return Error(FileFailure("verify", path, error.Message))
             }

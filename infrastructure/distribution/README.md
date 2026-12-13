@@ -14,25 +14,22 @@ no processes, filesystem writes, network, credentials, or harness state.
 
 ## `Contract.fs` — `DistributionContract`
 
-Distribution schema **v2**. A future schema change must update the version
-constant, the parser, and the renderer together; there is no compatibility reader
-for an older shape.
+The manifest carries no schema or format version field. The parser accepts
+exactly this one shape and rejects every other document, so changing the shape is
+a breaking contract change that moves the parser and the renderer together; there
+is no compatibility reader for an older shape.
 
 ```json
 {
-  "schemaVersion": 2,
   "id": "dotnet",
   "version": "1.0.5",
   "revision": "<40 lowercase hex>",
-  "sourceRepository": "https://github.com/masterlifting/mcp-store",
-  "producer": { "sdk": "…", "runtime": "…", "platform": "…" },
-  "archive": "v1.0.5.zip",
+  "producer": { "sdk": "…", "platform": "…" },
   "launch": {
     "kind": "dotnet-exec",
     "entrypoint": "Mcp.Dotnet.dll",
     "arguments": [ { "flag": "--dotnet-host", "input": "dotnetHost", "type": "absolute-file" } ]
   },
-  "runtime": { "framework": "Microsoft.NETCore.App", "version": "…", "config": "Mcp.Dotnet.runtimeconfig.json" },
   "files": [ { "path": "Mcp.Dotnet.dll", "sha256": "<64 lowercase hex>" } ]
 }
 ```
@@ -43,30 +40,28 @@ Invariants enforced by `parse`/`validate`:
   wrongly typed fields fail closed. `parse` rejects duplicate JSON keys anywhere
   in the document so two parses cannot silently disagree.
 - `launch.kind` accepts exactly `dotnet-exec` or `dotnet-cli`; any other kind fails
-  closed. `dotnet-exec` is an MCP launch target: `launch.arguments` is a non-empty,
-  ordered list of structured `flag`/`input`/`type` descriptors — never a shell
-  template — and `type` is one of `absolute-file`, `absolute-directory`, or
-  `sha256`. Flags must be `--`-prefixed, and flags and input names are unique
-  case-insensitively. `dotnet-cli` is a CLI-only artifact, currently the Resolver
-  itself: it identifies the verified entrypoint and runtime prerequisite and its
-  `launch.arguments` must be empty. The resolver refuses a `dotnet-cli` manifest as
-  an MCP launch target in both `run` and `resolve`.
-- Adding a kind is **not** a schema change: the constant, parser and renderer
-  stay at schema 2, an unknown kind is still rejected, and no manifest reader
-  changes shape. A schema change still moves all three together.
+  closed. `dotnet-exec` is an MCP launch target: `launch.arguments` is an ordered
+  list of structured `flag`/`input`/`type` descriptors — never a shell template —
+  and may be empty when the entrypoint takes none; `type` is one of
+  `absolute-file` or `absolute-directory`. Flags must be `--`-prefixed, and flags
+  and input names are unique case-insensitively. `dotnet-cli` is a CLI-only
+  artifact, currently the Resolver itself: it identifies the verified entrypoint
+  and runtime prerequisite and its `launch.arguments` must be empty. The resolver
+  refuses a `dotnet-cli` manifest as an MCP launch target in both `run` and
+  `resolve`.
+- The launch kinds are a closed set that is part of the accepted shape: an
+  unknown kind is rejected, and no manifest reader over-accepts.
 - `producer` records build provenance only. It is not a consumer SDK requirement
   and not a supported-platform claim. Its `sdk` is the version authored once in the
-  root `global.json`, its `runtime` is derived from that pinned SDK (the
-  `DefaultRuntimeFrameworkVersion` of its `Microsoft.NETCore.App` framework
-  reference for the owned TFM, never authored in a producer config), and its
-  `platform` is the RID the build host observed (never authored per component; the
-publisher asserts its one qualified platform in `Update.ps1 -Verify`). At publication of a candidate the
-  declared `producer.runtime` must equal the manifest's byte-derived
-  `runtime.version`; already published archives are observed without that check so a
-  published version stays addressable.
-- `runtime.framework` is `Microsoft.NETCore.App`, and `runtime.config` must be the
-  packaged runtime configuration of `launch.entrypoint`
-  (`Path.ChangeExtension(entrypoint, ".runtimeconfig.json")`).
+  root `global.json`; its `platform` is the RID the build host observed (never
+  authored per component; the publisher asserts its one qualified platform in
+  `Update.ps1 -Verify`). The toolchain runtime is not a manifest field: the release
+  gate compares the runtime derived from the pinned SDK with the packaged runtime
+  configuration of `launch.entrypoint`; already published archives are observed
+  without that check so a published version stays addressable.
+- The packaged runtime configuration of `launch.entrypoint`
+  (`Path.ChangeExtension(entrypoint, ".runtimeconfig.json")`) must be a declared
+  `files` member and must declare `Microsoft.NETCore.App`.
   `runtimeRequirementFromConfig` derives framework and version from those bytes
   and rejects duplicate keys first, so the derived prerequisite never depends on
   property order and the manifest never assumes an SDK-to-runtime correspondence.
@@ -88,8 +83,7 @@ publisher asserts its one qualified platform in `Update.ps1 -Verify`). At public
 bounded portable version; `archiveNameFor` (`v<version>.zip`) and `assetUriFor`
 (`<storeRepository>/releases/download/<componentId>/v<version>.zip`) derive the
 archive name and canonical HTTPS asset URI from that validated identity, so no
-authored archive name or asset URI exists and a source-repository claim and the
-pin cannot drift.
+authored archive name or asset URI exists and the pin cannot drift from them.
 
 `render`/`toJsonNode` produce the canonical bytes: fixed key order, sorted member
 files, and the shared indented formatting, so the standalone and embedded copies

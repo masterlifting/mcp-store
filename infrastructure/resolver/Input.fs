@@ -83,7 +83,6 @@ let inputs
                         match argument.Type with
                         | DistributionContract.LaunchArgumentType.AbsoluteFile -> file root name value
                         | DistributionContract.LaunchArgumentType.AbsoluteDirectory -> directory root name value
-                        | DistributionContract.LaunchArgumentType.Sha256 -> async { return Ok() }
                     match result with
                     | Error error -> return Error error
                     | Ok () -> return! validate rest

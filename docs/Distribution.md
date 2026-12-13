@@ -16,15 +16,16 @@ The Resolver CLI, storage, and failure contract are in
 ## Participants and artifacts
 
 - `dotnet` and `workflow` are MCP producers. Their manifests use the
-  `dotnet-exec` launch kind, name the entry DLL, and declare ordered launch
-  arguments supplied by the Resolver.
+  `dotnet-exec` launch kind and name the entry DLL. `dotnet` declares ordered
+  launch arguments supplied by the Resolver; `workflow` declares none and its
+  entrypoint rejects any argument it receives.
 - `resolver` is a release participant but not an MCP producer. Its manifest uses
   the `dotnet-cli` launch kind with entrypoint `Resolver.dll` and no arguments.
   Its archive is a flat, exact six-member closure: `FSharp.Core.dll`,
   `NOTICE.txt`, `Resolver.deps.json`, `Resolver.dll`,
   `Resolver.runtimeconfig.json`, and `distribution.json`.
-- The distribution manifest stays at schema 2. `dotnet-cli` is an additive
-  launch kind inside that schema, not a schema change. The consumer pin is
+- The distribution manifest carries no format version field; its accepted shape
+  is the contract. `dotnet-cli` is a closed launch kind. The consumer pin is
   exactly `id`, `version` and `digest`; its archive name and asset URI derive
   from the identity and the trusted Store repository.
 - An unknown launch kind, unknown field, missing member, duplicate key, or
@@ -54,9 +55,9 @@ runtime and does not discover a host.
 - The consumer supplies an absolute .NET host to the Resolver. The Resolver also
   rejects a relative, missing, or otherwise invalid host or typed input.
 - A producer may require further typed launch inputs. Dotnet requires an
-  external absolute `artifactRoot`; Workflow requires an absolute profile
-  catalog path and its lowercase SHA-256. These are validated by the producer
-  and Resolver; they are not distribution members.
+  external absolute `artifactRoot`; the Workflow declares none and rejects any
+  argument it receives. These inputs are validated by the producer and Resolver;
+  they are not distribution members.
 - The host/runtime startup prerequisite is consumer-provisioned and independent
   of any project SDK selection. A .NET host does not roll a prerelease framework
   forward to a stable one.

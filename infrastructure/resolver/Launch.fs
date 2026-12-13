@@ -11,27 +11,20 @@ let absoluteFile (input: string) (value: string) : Result<string, ReleaseError> 
     else
         Error(LaunchInputRejected(input, "the value is not an absolute file path"))
 
-// Existence and content are verified at launch; this is the typed shape check.
+// Existence and content are verified at launch; these are the typed shape checks.
 let absoluteDirectory (input: string) (value: string) : Result<string, ReleaseError> =
     if ResolverPath.isAbsolute value then
         Ok value
     else
         Error(LaunchInputRejected(input, "the value is not an absolute directory path"))
 
-let digest (input: string) (value: string) : Result<string, ReleaseError> =
-    if DistributionContract.isSha256 value then
-        Ok value
-    else
-        Error(LaunchInputRejected(input, "the value is not a lowercase 64-character SHA-256"))
-
-let private validate
+let validate
     (argument: DistributionContract.LaunchArgument)
     (value: string)
     : Result<string, ReleaseError> =
     match argument.Type with
     | DistributionContract.LaunchArgumentType.AbsoluteFile -> absoluteFile argument.Input value
     | DistributionContract.LaunchArgumentType.AbsoluteDirectory -> absoluteDirectory argument.Input value
-    | DistributionContract.LaunchArgumentType.Sha256 -> digest argument.Input value
 
 // Declared-name matching rejects incomplete or duplicate input before the child receives arguments.
 let compose

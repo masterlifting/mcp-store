@@ -109,13 +109,11 @@ Related current contracts:
   (`v<version>.zip`) and canonical HTTPS asset URI derive from the validated
   component and version and the single trusted Store repository; the policy
   declares neither, and producer build provenance stays in the manifest only.
-- The manifest schema stays at 2. The pin reader accepts only the exact
-  three-field record; any other document fails closed, including at an existing
-  version slot. `dotnet-cli` is an
-  additive launch kind inside schema 2; `dotnet-exec` remains the MCP launch
-  kind. An unknown kind, unknown field, duplicate key, missing member, or
-  malformed value fails closed. No compatibility reader or migration path
-  exists.
+- The manifest carries no format version field. The pin reader accepts only the
+  exact three-field record; any other document fails closed, including at an
+  existing version slot. `dotnet-cli` and `dotnet-exec` are closed launch kinds;
+  an unknown kind, unknown field, duplicate key, missing member, or malformed
+  value fails closed. No compatibility reader or migration path exists.
 - The Resolver refuses a `dotnet-cli` manifest as an MCP launch target in both
   `run` and `resolve`, before staging or installing, and releases the lease on
   the refusal branch.

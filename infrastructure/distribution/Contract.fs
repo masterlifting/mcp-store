@@ -10,16 +10,15 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open SharedFailure
 
-// A future schema change must update this constant, the parser, and the renderer together.
-let schemaVersion = 2
+// The manifest has no version field: the reader accepts exactly one shape and
+// rejects every other field, so a shape change is a breaking contract change.
 let manifestEntryName = "distribution.json"
 let noticeEntryName = "NOTICE.txt"
 let runtimeFramework = "Microsoft.NETCore.App"
 
-// The launch kinds are a closed set added additively to schema 2: an unknown kind is rejected by
-// the reader, so the fail-closed guarantee is unchanged and no schema advance is required.
-// `DotnetExec` is an MCP launch target with required arguments; `DotnetCli` is a host-run
-// command-line tool that declares no arguments and is never an MCP launch target.
+// The launch kinds are a closed set: an unknown kind is rejected by the reader.
+// `DotnetExec` is an MCP launch target; `DotnetCli` is a host-run command-line tool
+// that is never an MCP launch target.
 type LaunchKind =
     | DotnetExec
     | DotnetCli
@@ -42,19 +41,19 @@ module LaunchKind =
 type LaunchArgumentType =
     | AbsoluteFile
     | AbsoluteDirectory
-    | Sha256
 
 module LaunchArgumentType =
     let wireName (value: LaunchArgumentType) : string =
         match value with
         | AbsoluteFile -> "absolute-file"
         | AbsoluteDirectory -> "absolute-directory"
-        | Sha256 -> "sha256"
 
-    let private names = [ AbsoluteFile; AbsoluteDirectory; Sha256 ]
+    let private names = [ AbsoluteFile; AbsoluteDirectory ]
 
     let tryParse (value: string) : LaunchArgumentType option =
         names |> List.tryFind (fun candidate -> wireName candidate = value)
+
+    let allNames: string = names |> List.map wireName |> String.concat ", "
 
 type LaunchArgument =
     { Flag: string
@@ -69,7 +68,6 @@ type LaunchDescriptor =
 // Build provenance only: it is not a consumer SDK requirement or a supported-platform claim.
 type ProducerProvenance =
     { Sdk: string
-      Runtime: string
       Platform: string }
 
 // The packaged runtime prerequisite; framework and version are derived from the
@@ -84,15 +82,11 @@ type DistributionFile =
       Sha256: string }
 
 type DistributionManifest =
-    { SchemaVersion: int
-      Id: string
+    { Id: string
       Version: string
       Revision: string
-      SourceRepository: string
       Producer: ProducerProvenance
-      Archive: string
       Launch: LaunchDescriptor
-      Runtime: RuntimeRequirement
       Files: DistributionFile list }
 
 // F# generic string comparison is ordinal; the contract states the ordering
@@ -262,34 +256,21 @@ let validate (manifest: DistributionManifest) : Result<unit, ReleaseError> =
     let requireNonEmpty name (value: string) =
         if String.IsNullOrWhiteSpace value then fail $"the manifest '{name}' must be a non-empty string"
 
-    if manifest.SchemaVersion <> schemaVersion then
-        fail $"unsupported manifest schemaVersion {manifest.SchemaVersion}; expected {schemaVersion}"
-
     requireNonEmpty "id" manifest.Id
     requireNonEmpty "version" manifest.Version
-    requireNonEmpty "archive" manifest.Archive
-    requireNonEmpty "sourceRepository" manifest.SourceRepository
 
     if not (isRevision manifest.Revision) then
         fail "the manifest 'revision' is not a 40-character lowercase hex revision"
 
-    if not (isSafeRelativePath manifest.Archive) then
-        fail "the manifest 'archive' is not a safe slash-free single file name"
-    elif manifest.Archive.Contains '/' then
-        fail "the manifest 'archive' must be a single slash-free file name"
-
     requireNonEmpty "producer.sdk" manifest.Producer.Sdk
-    requireNonEmpty "producer.runtime" manifest.Producer.Runtime
     requireNonEmpty "producer.platform" manifest.Producer.Platform
 
     if not (isSafeRelativePath manifest.Launch.Entrypoint) then
         fail "the manifest 'launch.entrypoint' is not a safe slash-separated relative path"
 
-    // Kind-specific argument rule: an MCP launch target needs its required arguments; a CLI tool declares none.
+    // Kind-specific argument rule: only a CLI tool is argument-free by contract.
     match manifest.Launch.Kind with
-    | DotnetExec ->
-        if List.isEmpty manifest.Launch.Arguments then
-            fail "the manifest 'launch.arguments' must declare at least one required argument for 'dotnet-exec'"
+    | DotnetExec -> ()
     | DotnetCli ->
         if not (List.isEmpty manifest.Launch.Arguments) then
             fail "the manifest 'launch.arguments' must be empty for 'dotnet-cli'"
@@ -308,17 +289,6 @@ let validate (manifest: DistributionManifest) : Result<unit, ReleaseError> =
 
         if String.IsNullOrWhiteSpace argument.Input then
             fail "the manifest 'launch.arguments' declares an empty input name"
-
-    requireNonEmpty "runtime.framework" manifest.Runtime.Framework
-    requireNonEmpty "runtime.version" manifest.Runtime.Version
-
-    if not (String.IsNullOrWhiteSpace manifest.Runtime.Framework) && manifest.Runtime.Framework <> runtimeFramework then
-        fail $"the manifest 'runtime.framework' '{manifest.Runtime.Framework}' is not '{runtimeFramework}'"
-
-    if not (isSafeRelativePath manifest.Runtime.Config) then
-        fail "the manifest 'runtime.config' is not a safe slash-separated relative path"
-    elif manifest.Runtime.Config <> runtimeConfigNameFor manifest.Launch.Entrypoint then
-        fail "the manifest 'runtime.config' is not the packaged runtime configuration of 'launch.entrypoint'"
 
     if List.isEmpty manifest.Files then
         fail "the manifest 'files' must declare at least one member"
@@ -346,8 +316,10 @@ let validate (manifest: DistributionManifest) : Result<unit, ReleaseError> =
     if paths |> List.forall (fun path -> path <> manifest.Launch.Entrypoint) then
         fail "the manifest 'launch.entrypoint' is not a member of 'files'"
 
-    if paths |> List.forall (fun path -> path <> manifest.Runtime.Config) then
-        fail "the manifest 'runtime.config' is not a member of 'files'"
+    let expectedConfig = runtimeConfigNameFor manifest.Launch.Entrypoint
+
+    if paths |> List.forall (fun path -> path <> expectedConfig) then
+        fail $"the packaged runtime configuration '{expectedConfig}' is not a member of 'files'"
 
     if paths |> List.forall (fun path -> path <> noticeEntryName) then
         fail $"the manifest 'files' must include the '{noticeEntryName}' member"
@@ -423,42 +395,30 @@ type private MemberReader(ownerName: string) =
                 failure <- Some $"{ownerName} contains unknown field '{property.Name}'"
 
 let private knownTopLevelFields =
-    [ "schemaVersion"
-      "id"
+    [ "id"
       "version"
       "revision"
-      "sourceRepository"
       "producer"
-      "archive"
       "launch"
-      "runtime"
       "files" ]
-
-let private argumentTypeNames =
-    [ AbsoluteFile; AbsoluteDirectory; Sha256 ] |> List.map LaunchArgumentType.wireName |> String.concat ", "
 
 let private parseObject (root: JsonElement) : Result<DistributionManifest, ReleaseError> =
     let reader = MemberReader "the manifest"
     reader.KnownFields(root, knownTopLevelFields)
-    let schemaVersion = reader.Int(root, "schemaVersion")
     let id = reader.String(root, "id")
     let version = reader.String(root, "version")
     let revision = reader.String(root, "revision")
-    let sourceRepository = reader.String(root, "sourceRepository")
-    let archive = reader.String(root, "archive")
 
     let producer =
         match reader.Object(root, "producer") with
         | None ->
             { Sdk = ""
-              Runtime = ""
               Platform = "" }
         | Some element ->
             let producerReader = MemberReader "the manifest 'producer'"
-            producerReader.KnownFields(element, [ "sdk"; "runtime"; "platform" ])
+            producerReader.KnownFields(element, [ "sdk"; "platform" ])
             let produced =
                 { Sdk = producerReader.String(element, "sdk")
-                  Runtime = producerReader.String(element, "runtime")
                   Platform = producerReader.String(element, "platform") }
 
             match producerReader.Failure with
@@ -511,7 +471,7 @@ let private parseObject (root: JsonElement) : Result<DistributionManifest, Relea
                                   | Some parsed -> parsed
                                   | None ->
                                       argumentReader.Fail
-                                          $"the manifest 'launch.arguments' type '{typeName}' is not one of {argumentTypeNames}"
+                                          $"the manifest 'launch.arguments' type '{typeName}' is not one of {LaunchArgumentType.allNames}"
 
                                       LaunchArgumentType.AbsoluteFile
 
@@ -530,26 +490,6 @@ let private parseObject (root: JsonElement) : Result<DistributionManifest, Relea
             { Kind = kind
               Entrypoint = entrypoint
               Arguments = arguments }
-
-    let runtime =
-        match reader.Object(root, "runtime") with
-        | None ->
-            { Framework = ""
-              Version = ""
-              Config = "" }
-        | Some element ->
-            let runtimeReader = MemberReader "the manifest 'runtime'"
-            runtimeReader.KnownFields(element, [ "framework"; "version"; "config" ])
-            let requirement =
-                { Framework = runtimeReader.String(element, "framework")
-                  Version = runtimeReader.String(element, "version")
-                  Config = runtimeReader.String(element, "config") }
-
-            match runtimeReader.Failure with
-            | Some detail -> reader.Fail detail
-            | None -> ()
-
-            requirement
 
     let files =
         match reader.Array(root, "files") with
@@ -576,15 +516,11 @@ let private parseObject (root: JsonElement) : Result<DistributionManifest, Relea
                       file ]
 
     let manifest =
-        { SchemaVersion = schemaVersion
-          Id = id
+        { Id = id
           Version = version
           Revision = revision
-          SourceRepository = sourceRepository
           Producer = producer
-          Archive = archive
           Launch = launch
-          Runtime = runtime
           Files = files }
 
     match reader.Failure with
@@ -622,17 +558,13 @@ let parse (text: string) : Result<DistributionManifest, ReleaseError> =
 // indented formatting keep the standalone and embedded bytes deterministic.
 let toJsonNode (manifest: DistributionManifest) : JsonNode =
     let node = JsonObject()
-    node["schemaVersion"] <- JsonValue.Create manifest.SchemaVersion
     node["id"] <- JsonValue.Create manifest.Id
     node["version"] <- JsonValue.Create manifest.Version
     node["revision"] <- JsonValue.Create manifest.Revision
-    node["sourceRepository"] <- JsonValue.Create manifest.SourceRepository
     let producer = JsonObject()
     producer["sdk"] <- JsonValue.Create manifest.Producer.Sdk
-    producer["runtime"] <- JsonValue.Create manifest.Producer.Runtime
     producer["platform"] <- JsonValue.Create manifest.Producer.Platform
     node["producer"] <- producer
-    node["archive"] <- JsonValue.Create manifest.Archive
     let launch = JsonObject()
     launch["kind"] <- JsonValue.Create(LaunchKind.wireName manifest.Launch.Kind)
     launch["entrypoint"] <- JsonValue.Create manifest.Launch.Entrypoint
@@ -647,11 +579,6 @@ let toJsonNode (manifest: DistributionManifest) : JsonNode =
 
     launch["arguments"] <- arguments
     node["launch"] <- launch
-    let runtime = JsonObject()
-    runtime["framework"] <- JsonValue.Create manifest.Runtime.Framework
-    runtime["version"] <- JsonValue.Create manifest.Runtime.Version
-    runtime["config"] <- JsonValue.Create manifest.Runtime.Config
-    node["runtime"] <- runtime
     let files = JsonArray()
 
     for file in manifest.Files do

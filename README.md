@@ -17,7 +17,7 @@ workflows; that exclusion is not a Telegram CI.
 
 The Resolver is a third release participant but not an MCP producer: it is published
 through the same release transaction as a CLI-only artifact with the `dotnet-cli`
-launch kind, an additive kind inside manifest schema 2. A consumer must verify its pin
+launch kind, a closed kind in the manifest contract, which carries no format version. A consumer must verify its pin
 and archive before first executing it, and the Resolver does not install itself.
 
 ## Installer and resolver

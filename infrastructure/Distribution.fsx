@@ -30,9 +30,7 @@ type Request =
       ComponentId: string
       Version: string
       SdkVersion: string
-      RuntimeVersion: string
       Platform: string
-      SourceRepository: string
       EntryDll: string
       ArchiveName: string
       PublishedFiles: string list
@@ -189,9 +187,10 @@ let private buildWith
                 stagedFiles
 
         // The packaged runtime configuration is the authoritative prerequisite
-        // source, so framework and version are derived from its bytes.
+        // source; deriving it here rejects a malformed configuration before the
+        // manifest is written.
         let! runtimeConfigText = readAllTextAsync (Path.Combine(destination, runtimeConfigName))
-        let! runtime = runtimeRequirementFromConfig runtimeConfigName (Encoding.UTF8.GetBytes runtimeConfigText)
+        let! _ = runtimeRequirementFromConfig runtimeConfigName (Encoding.UTF8.GetBytes runtimeConfigText)
 
         let mutable fileEntries : DistributionFile list = []
 
@@ -200,21 +199,16 @@ let private buildWith
             fileEntries <- fileEntries @ [ { Path = file; Sha256 = fileHash } ]
 
         let manifest: DistributionManifest =
-            { SchemaVersion = schemaVersion
-              Id = request.ComponentId
+            { Id = request.ComponentId
               Version = request.Version
               Revision = revision
-              SourceRepository = request.SourceRepository
               Producer =
                 { Sdk = request.SdkVersion
-                  Runtime = request.RuntimeVersion
                   Platform = request.Platform }
-              Archive = request.ArchiveName
               Launch =
                 { Kind = request.LaunchKind
                   Entrypoint = request.EntryDll
                   Arguments = request.LaunchArguments }
-              Runtime = runtime
               Files = fileEntries }
 
         do! validate manifest

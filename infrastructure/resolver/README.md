@@ -8,7 +8,7 @@ registration, permissions, routing, and guidance, and never download, verify,
 install, cache, update, or garbage-collect a distribution themselves.
 
 The pin and manifest schemas are the shared ones: the three-field `DistributionPin` (`id`, `version`, `digest`) and
-`DistributionContract` schema v2, both owned by `infrastructure/distribution`.
+`DistributionContract` (no format version field), both owned by `infrastructure/distribution`.
 This project adds no competing schema, no producer-ID branch, and no consumer
 adapter.
 
@@ -88,12 +88,10 @@ one command that writes a snapshot to stdout, because it launches no child.
 
 ## Resolution snapshot
 
-`resolve` prints one JSON object (schema **2**; a field change is a schema change).
-Its top-level key order is stable:
+`resolve` prints one JSON object with a stable top-level key order:
 
 ```json
 {
-  "schemaVersion": 2,
   "key": "<sha256 of the canonical pin>",
   "root": "<absolute install root>",
   "install": "<absolute installed revision directory>",

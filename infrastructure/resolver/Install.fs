@@ -275,7 +275,7 @@ let private outcome
               Install = storage.Install
               Entrypoint = entrypoint
               Manifest = verified.Manifest
-              Runtime = verified.Manifest.Runtime
+              Runtime = verified.Runtime
               Lease = lease }
 
 let resolve

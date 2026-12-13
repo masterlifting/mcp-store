@@ -198,12 +198,10 @@ module VerifiedCandidate =
                     let revisionCheck = ensure (manifest.Revision = evaluatedHead) (RevisionMismatch(evaluatedHead, manifest.Revision))
                     let idCheck = ensure (manifest.Id = policy.ComponentId) (IdentityMismatch("id", policy.ComponentId, manifest.Id))
                     let versionCheck = ensure (manifest.Version = policy.Version) (IdentityMismatch("version", policy.Version, manifest.Version))
-                    let archiveCheck = ensure (manifest.Archive = archiveName) (IdentityMismatch("archive", archiveName, manifest.Archive))
                     revisionCheck
                     |> Result.bind (fun _ -> idCheck)
                     |> Result.bind (fun _ -> versionCheck)
-                    |> Result.bind (fun _ -> archiveCheck)
-                    |> Result.bind (fun _ -> ReleaseCompare.producerRuntimeMatchesPackaged manifest)
+                    |> Result.bind (fun _ -> ReleaseCompare.runtimeMatchesToolchain policy.RuntimeVersion manifest observation)
                 manifestBytesCheck
                 |> Result.bind (fun _ -> manifestShaCheck)
                 |> Result.bind (fun _ -> archiveShaCheck)
@@ -352,12 +350,10 @@ module VerifiedCandidate =
                         let revisionCheck = ensure (manifest.Revision = evaluatedHead) (RevisionMismatch(evaluatedHead, manifest.Revision))
                         let idCheck = ensure (manifest.Id = policy.ComponentId) (IdentityMismatch("id", policy.ComponentId, manifest.Id))
                         let versionCheck = ensure (manifest.Version = policy.Version) (IdentityMismatch("version", policy.Version, manifest.Version))
-                        let archiveCheck = ensure (manifest.Archive = archiveName) (IdentityMismatch("archive", archiveName, manifest.Archive))
                         revisionCheck
                         |> Result.bind (fun _ -> idCheck)
                         |> Result.bind (fun _ -> versionCheck)
-                        |> Result.bind (fun _ -> archiveCheck)
-                        |> Result.bind (fun _ -> ReleaseCompare.producerRuntimeMatchesPackaged manifest)
+                        |> Result.bind (fun _ -> ReleaseCompare.runtimeMatchesToolchain policy.RuntimeVersion manifest observation)
                         |> Result.map (fun _ -> manifest)
                     manifestBytesCheck
                     |> Result.bind (fun _ -> manifestShaCheck)

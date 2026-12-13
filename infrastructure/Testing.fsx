@@ -18,7 +18,7 @@ open System.Threading
 open SharedFailure
 open BuildProvenance
 
-// Producer-supplied identity for the shared v2 distribution contract. The launch
+// Producer-supplied identity for the shared distribution contract. The launch
 // descriptor is asserted structurally rather than re-declared here, and the launch kind
 // crosses as its contract wire name so entrypoints that already load the contract keep a
 // single contract type identity per script session.
@@ -107,7 +107,7 @@ let private assertString (label: string) (expected: string) (node: JsonNode) =
     assertTrue $"{label} is a JSON string" (not (isNull node) && node.GetValueKind() = JsonValueKind.String)
     assertEqual label expected (node.GetValue<string>())
 
-let private launchArgumentTypes = [ "absolute-file"; "absolute-directory"; "sha256" ]
+let private launchArgumentTypes = [ "absolute-file"; "absolute-directory" ]
 
 let assertDistributionContract (producer: Producer) (layout: Layout) : Async<unit> =
     async {
@@ -122,14 +122,12 @@ let assertDistributionContract (producer: Producer) (layout: Layout) : Async<uni
         let manifest = JsonNode.Parse(manifestText).AsObject()
 
         assertExactKeys
-            "manifest declares exactly the schema-v2 fields"
-            [ "schemaVersion"; "id"; "version"; "revision"; "sourceRepository"; "producer"; "archive"; "launch"; "runtime"; "files" ]
+            "manifest declares exactly the canonical fields"
+            [ "id"; "version"; "revision"; "producer"; "launch"; "files" ]
             (keysOf manifest)
 
-        assertEqual "manifest schemaVersion" 2 (manifest["schemaVersion"].GetValue<int>())
         assertString "manifest id" producer.ComponentId manifest["id"]
         assertString "manifest version" producer.Version manifest["version"]
-        assertString "manifest archive" producer.ArchiveName manifest["archive"]
 
         let manifestRevision = manifest["revision"].GetValue<string>()
 
@@ -139,9 +137,8 @@ let assertDistributionContract (producer: Producer) (layout: Layout) : Async<uni
         assertEqual "manifest revision equals the committed HEAD" headRevision manifestRevision
 
         let producerNode = manifest["producer"].AsObject()
-        assertExactKeys "manifest producer fields" [ "sdk"; "runtime"; "platform" ] (keysOf producerNode)
+        assertExactKeys "manifest producer fields" [ "sdk"; "platform" ] (keysOf producerNode)
         assertString "manifest producer sdk" producer.SdkVersion producerNode["sdk"]
-        assertString "manifest producer runtime" producer.RuntimeVersion producerNode["runtime"]
         assertString "manifest producer platform" producer.Platform producerNode["platform"]
 
         let launchNode = manifest["launch"].AsObject()
@@ -151,11 +148,10 @@ let assertDistributionContract (producer: Producer) (layout: Layout) : Async<uni
 
         let arguments = launchNode["arguments"].AsArray()
 
-        // The kind fixes the argument rule: an MCP launch target requires its inputs, while a host-run CLI declares
-        // none. These are the contract's wire names, and an unexpected value fails rather than skipping the rule.
+        // The kind fixes the argument rule: an MCP launch target may declare its required inputs or none, while a
+        // host-run CLI declares none. These are the contract's wire names, and an unexpected value fails the check.
         match producer.LaunchKind with
-        | "dotnet-exec" ->
-            assertTrue "manifest launch declares at least one required argument" (arguments.Count > 0)
+        | "dotnet-exec" -> ()
         | "dotnet-cli" ->
             assertEqual "manifest launch declares no arguments for a host-run CLI" 0 arguments.Count
         | other -> failwithf "manifest launch kind is not a closed contract value: %s" other
@@ -171,14 +167,6 @@ let assertDistributionContract (producer: Producer) (layout: Layout) : Async<uni
             assertTrue
                 $"launch argument type is a closed value kind: {flag}"
                 (List.contains (argument["type"].GetValue<string>()) launchArgumentTypes)
-
-        let runtimeNode = manifest["runtime"].AsObject()
-        assertExactKeys "manifest runtime fields" [ "framework"; "version"; "config" ] (keysOf runtimeNode)
-        assertString "manifest runtime framework" "Microsoft.NETCore.App" runtimeNode["framework"]
-        assertString "manifest runtime config is the entrypoint runtime configuration" runtimeConfigName runtimeNode["config"]
-
-        let declaredRuntimeVersion = runtimeNode["version"].GetValue<string>()
-        assertTrue "manifest runtime version is non-empty" (not (String.IsNullOrWhiteSpace declaredRuntimeVersion))
 
         let manifestEntries =
             manifest["files"].AsArray()
@@ -220,12 +208,13 @@ let assertDistributionContract (producer: Producer) (layout: Layout) : Async<uni
         let frameworkNode = runtimeOptions.["framework"].AsObject()
 
         assertString "packaged runtime configuration framework" "Microsoft.NETCore.App" frameworkNode.["name"]
-        assertString "packaged runtime configuration version matches the manifest runtime" declaredRuntimeVersion frameworkNode.["version"]
 
-        // The producer runtime is the SDK-derived value; it must equal the packaged runtime requirement, so a declared
-        // runtime the payload does not actually require cannot pass the producer-distribution gate.
+        let declaredRuntimeVersion = frameworkNode.["version"].GetValue<string>()
+        assertTrue "packaged runtime configuration version is non-empty" (not (String.IsNullOrWhiteSpace declaredRuntimeVersion))
+
+        // The producer runtime is the SDK-derived toolchain value; it must equal the runtime the packaged
+        // configuration requires, so a declared runtime the payload does not require cannot pass the gate.
         assertEqual "producer runtime equals the packaged runtime requirement" producer.RuntimeVersion declaredRuntimeVersion
-        assertEqual "manifest producer runtime equals the packaged runtime requirement" (producerNode["runtime"].GetValue<string>()) declaredRuntimeVersion
 
         let archive = ZipFile.OpenRead layout.ArchivePath
         let entries = archive.Entries |> Seq.map (fun entry -> entry.FullName.Replace('\\', '/')) |> Seq.toList
