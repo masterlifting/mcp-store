@@ -2952,6 +2952,14 @@ module private Dto =
             let! checkpoint = stringProperty "checkpoint" props
             let! origin = stringProperty "origin" props
             let! requirement = stringProperty "requirement" props
+
+            // The persisted requirement set is closed; a retired requirement is a schema error.
+            do!
+                if requirement = WireKeys.EvidenceRequired || requirement = WireKeys.ChecklistRequired then
+                    Ok()
+                else
+                    Error(InvalidInput $"guard '{id}' has an unknown requirement '{requirement}'")
+
             let! evidenceKind = stringProperty "evidenceKind" props
             let! minimumCount = intProperty "minimumCount" props
             let! producerRole = stringProperty "producerRole" props
