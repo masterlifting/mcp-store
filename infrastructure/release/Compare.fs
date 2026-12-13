@@ -401,9 +401,13 @@ type private BodyComparison =
     | BodyDiffers of reason: string
 
 let private compareManifestBodies (publishedBytes: byte[]) (candidateBytes: byte[]) : Result<BodyComparison, ReleaseError> =
+    // The side that failed is named, so a rejected document is never attributed to the wrong manifest.
+    let side label (error: ReleaseError) =
+        MalformedArtifact(manifestEntryName, $"the {label} manifest could not be parsed: {ReleaseError.message error}")
+
     match parseBytes publishedBytes, parseBytes candidateBytes with
-    | Error error, _ -> Error error
-    | _, Error error -> Error error
+    | Error error, _ -> Error(side "published" error)
+    | _, Error error -> Error(side "candidate" error)
     | Ok published, Ok candidate ->
         let publishedText = Encoding.UTF8.GetString publishedBytes
         let candidateText = Encoding.UTF8.GetString candidateBytes
