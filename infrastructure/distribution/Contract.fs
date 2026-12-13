@@ -541,10 +541,24 @@ let parseBytes (bytes: byte[]) : Result<DistributionManifest, ReleaseError> =
 
         let root = document.RootElement
 
+        // Diagnostic: a rejected document names its size and leading keys, so a failure
+        // can be attributed to the document that actually carries the offending field.
+        let described detail =
+            let shape =
+                if root.ValueKind = JsonValueKind.Object then
+                    root.EnumerateObject() |> Seq.map (fun property -> property.Name) |> Seq.truncate 3 |> String.concat ", "
+                else
+                    string root.ValueKind
+
+            $"{detail} [document {bytes.Length} bytes; first keys: {shape}]"
+
         if root.ValueKind <> JsonValueKind.Object then
-            malformed "the manifest is not a JSON object"
+            malformed (described "the manifest is not a JSON object")
         else
-            parseObject root
+            match parseObject root with
+            | Ok manifest -> Ok manifest
+            | Error(MalformedArtifact(label, detail)) -> Error(MalformedArtifact(label, described detail))
+            | Error other -> Error other
     with :? JsonException as error ->
         malformed $"the embedded manifest is not valid JSON: {error.Message}"
 
