@@ -34,10 +34,10 @@ $script:PolicyFields = @(
 # The one publisher qualification: the platform the release is produced and verified on.
 $script:QualifiedPlatform = "win-x64"
 # The launch descriptors are authored policy with the same closed shape the compiled reader accepts: an ordered
-# non-empty list of flag/input/type triples, a closed input-type set, and unique flags and input names.
+# list of flag/input/type triples, a closed input-type set, and unique flags and input names.
 $script:LaunchArgumentFields = @("flag"; "input"; "type")
-$script:LaunchArgumentTypes = @("absolute-file"; "absolute-directory"; "sha256")
-# The closed launch-kind set, with a kind-specific argument rule: dotnet-exec needs at least one required argument,
+$script:LaunchArgumentTypes = @("absolute-file"; "absolute-directory")
+# The closed launch-kind set, with a kind-specific argument rule: only the host-run CLI is argument-free by contract,
 # dotnet-cli declares none. An unknown kind is rejected, matching the compiled reader.
 $script:LaunchKinds = @("dotnet-exec"; "dotnet-cli")
 
@@ -87,9 +87,6 @@ function Read-Policy {
     $launchArguments = $document.launchArguments
     if ($null -eq $launchArguments -or $launchArguments -isnot [System.Array]) {
         throw "policy '$ConfigPath' launchArguments must be an array"
-    }
-    if ($launchKind -ceq "dotnet-exec" -and $launchArguments.Count -eq 0) {
-        throw "policy '$ConfigPath' must declare at least one launchArguments entry for 'dotnet-exec'"
     }
     if ($launchKind -ceq "dotnet-cli" -and $launchArguments.Count -ne 0) {
         throw "policy '$ConfigPath' launchArguments must be empty for 'dotnet-cli'"
