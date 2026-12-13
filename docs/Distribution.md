@@ -55,9 +55,9 @@ runtime and does not discover a host.
 - The consumer supplies an absolute .NET host to the Resolver. The Resolver also
   rejects a relative, missing, or otherwise invalid host or typed input.
 - A producer may require further typed launch inputs. Dotnet requires an
-  external absolute `artifactRoot`; Workflow requires an absolute profile
-  catalog path and its lowercase SHA-256. These are validated by the producer
-  and Resolver; they are not distribution members.
+  external absolute `artifactRoot`; the Workflow declares none and rejects any
+  argument it receives. These inputs are validated by the producer and Resolver;
+  they are not distribution members.
 - The host/runtime startup prerequisite is consumer-provisioned and independent
   of any project SDK selection. A .NET host does not roll a prerelease framework
   forward to a stable one.

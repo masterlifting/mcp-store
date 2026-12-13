@@ -160,7 +160,7 @@ let parseBytes (toolchain: ReleaseToolchain.Toolchain) (sourcePath: string) (bou
                                             | Some argumentType -> values.Add { Flag = flag; Input = input; Type = argumentType }
                                             | None ->
                                                 failure <-
-                                                    Some $"field 'launchArguments' type '{typeName}' is not one of absolute-file, absolute-directory, sha256"
+                                                    Some $"field 'launchArguments' type '{typeName}' is not one of {LaunchArgumentType.allNames}"
                                         | _ -> ()
 
                             let parsed = values |> Seq.toList

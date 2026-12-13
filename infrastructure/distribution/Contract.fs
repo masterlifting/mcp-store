@@ -53,6 +53,8 @@ module LaunchArgumentType =
     let tryParse (value: string) : LaunchArgumentType option =
         names |> List.tryFind (fun candidate -> wireName candidate = value)
 
+    let allNames: string = names |> List.map wireName |> String.concat ", "
+
 type LaunchArgument =
     { Flag: string
       Input: string
@@ -400,9 +402,6 @@ let private knownTopLevelFields =
       "launch"
       "files" ]
 
-let private argumentTypeNames =
-    [ AbsoluteFile; AbsoluteDirectory ] |> List.map LaunchArgumentType.wireName |> String.concat ", "
-
 let private parseObject (root: JsonElement) : Result<DistributionManifest, ReleaseError> =
     let reader = MemberReader "the manifest"
     reader.KnownFields(root, knownTopLevelFields)
@@ -472,7 +471,7 @@ let private parseObject (root: JsonElement) : Result<DistributionManifest, Relea
                                   | Some parsed -> parsed
                                   | None ->
                                       argumentReader.Fail
-                                          $"the manifest 'launch.arguments' type '{typeName}' is not one of {argumentTypeNames}"
+                                          $"the manifest 'launch.arguments' type '{typeName}' is not one of {LaunchArgumentType.allNames}"
 
                                       LaunchArgumentType.AbsoluteFile
 
