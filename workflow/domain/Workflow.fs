@@ -7377,9 +7377,9 @@ module private Domain =
             Error [ InvalidInput "tracking, coverage, checklist and certification events are produced by decide and cannot be applied as commands" ]
 
     // the registry is required for reclassification and profile
-    // reconciliation; a task whose profile is no longer registered cannot mutate.
-    // The bare messages are shared with read-only validation so the drift markers
-    // stay a single reporting protocol; mutation errors append the remedy.
+    // reconciliation. The bare messages are shared with read-only validation so
+    // the drift markers stay a single reporting protocol; the reconcile command
+    // appends its remedy. Mutation itself no longer refuses on drift.
     let private profileUnavailableMessage (task: TaskModel) =
         $"PROFILE_DRIFT: profile '{task.Profile}' is not available in the current registry"
 
@@ -7391,9 +7391,6 @@ module private Domain =
 
     let private profileUnavailableError (task: TaskModel) =
         InvalidTransition (profileUnavailableMessage task + "; restore the profile before mutating state")
-
-    let private profileDriftError (task: TaskModel) =
-        InvalidTransition (profileDriftMessage task + "; reconcile before mutating state")
 
     // read-only validation findings. Structural parsing stays
     // lenient so getTask can always surface state; validateTask must still fail
@@ -7615,9 +7612,10 @@ module private Domain =
             snd (draftProfileSync profile task)
         | _ -> task
 
-    // profile availability/drift gates every mutation. Draft absorbs
-    // the current profile by replacement, baselined drift blocks until explicit
-    // reconciliation, and reopening syncs atomically with the current profile.
+    // A missing or drifted profile no longer refuses mutation. The guards
+    // materialized when the task was created remain the policy; a Draft contract
+    // still absorbs the current profile so its guards are materialized before the
+    // command is validated, and an explicit reconcile remains available.
     let private decideCore (profiles: Map<string, EffectiveProfile>) (now: DateTimeOffset) (trustedContext: TrustedDecisionContext option) (observed: Observed) (task: TaskModel) command =
         match command with
         | ReconcileProfileDrift -> decideProfileReconciliation profiles now trustedContext task
@@ -7625,7 +7623,7 @@ module private Domain =
             decideReclassification profiles now trustedContext task request |> Result.mapError List.singleton
         | _ ->
             match Map.tryFind task.Profile profiles with
-            | None -> Error [ profileUnavailableError task ]
+            | None -> decideCommand now trustedContext observed task command
             | Some profile ->
                 let drift = profile.Fingerprint <> task.ProfileFingerprint
 
@@ -7650,9 +7648,7 @@ module private Domain =
                                 )
                                 ProfileDriftReconciled profile.Fingerprint ]
                         )
-                | _ when drift && (contractStateOf task) = Baselined ->
-                    Error [ profileDriftError task ]
-                | _ when drift ->
+                | _ when drift && (contractStateOf task) = Draft ->
                     // a Draft contract absorbs the current
                     // Profile, and its mandatory guards must be materialized before
                     // the command is validated so the command cannot bypass the
