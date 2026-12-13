@@ -171,11 +171,9 @@ let parseBytes (toolchain: ReleaseToolchain.Toolchain) (sourcePath: string) (bou
                             if parsed.Length <> (parsed |> List.map (fun argument -> argument.Input) |> List.distinct |> List.length) then
                                 failure <- Some "field 'launchArguments' repeats an argument input name"
 
-                            // Kind-specific rule: an MCP launch target declares required arguments; a CLI tool declares none.
+                            // Kind-specific rule: only a CLI tool is argument-free by contract.
                             match kind with
-                            | DotnetExec ->
-                                if parsed.IsEmpty && failure.IsNone then
-                                    failure <- Some "field 'launchArguments' must declare at least one required argument for 'dotnet-exec'"
+                            | DotnetExec -> ()
                             | DotnetCli ->
                                 if not parsed.IsEmpty && failure.IsNone then
                                     failure <- Some "field 'launchArguments' must be empty for 'dotnet-cli'"
