@@ -12,8 +12,5 @@
     "ModelContextProtocol.Core.dll"
   ],
   "launchKind": "dotnet-exec",
-  "launchArguments": [
-    { "flag": "--profile-catalog", "input": "profileCatalog", "type": "absolute-file" },
-    { "flag": "--profile-catalog-sha256", "input": "profileCatalogSha256", "type": "sha256" }
-  ]
+  "launchArguments": []
 }

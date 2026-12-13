@@ -41,16 +41,14 @@ module LaunchKind =
 type LaunchArgumentType =
     | AbsoluteFile
     | AbsoluteDirectory
-    | Sha256
 
 module LaunchArgumentType =
     let wireName (value: LaunchArgumentType) : string =
         match value with
         | AbsoluteFile -> "absolute-file"
         | AbsoluteDirectory -> "absolute-directory"
-        | Sha256 -> "sha256"
 
-    let private names = [ AbsoluteFile; AbsoluteDirectory; Sha256 ]
+    let private names = [ AbsoluteFile; AbsoluteDirectory ]
 
     let tryParse (value: string) : LaunchArgumentType option =
         names |> List.tryFind (fun candidate -> wireName candidate = value)
@@ -268,11 +266,9 @@ let validate (manifest: DistributionManifest) : Result<unit, ReleaseError> =
     if not (isSafeRelativePath manifest.Launch.Entrypoint) then
         fail "the manifest 'launch.entrypoint' is not a safe slash-separated relative path"
 
-    // Kind-specific argument rule: an MCP launch target needs its required arguments; a CLI tool declares none.
+    // Kind-specific argument rule: only a CLI tool is argument-free by contract.
     match manifest.Launch.Kind with
-    | DotnetExec ->
-        if List.isEmpty manifest.Launch.Arguments then
-            fail "the manifest 'launch.arguments' must declare at least one required argument for 'dotnet-exec'"
+    | DotnetExec -> ()
     | DotnetCli ->
         if not (List.isEmpty manifest.Launch.Arguments) then
             fail "the manifest 'launch.arguments' must be empty for 'dotnet-cli'"
@@ -405,7 +401,7 @@ let private knownTopLevelFields =
       "files" ]
 
 let private argumentTypeNames =
-    [ AbsoluteFile; AbsoluteDirectory; Sha256 ] |> List.map LaunchArgumentType.wireName |> String.concat ", "
+    [ AbsoluteFile; AbsoluteDirectory ] |> List.map LaunchArgumentType.wireName |> String.concat ", "
 
 let private parseObject (root: JsonElement) : Result<DistributionManifest, ReleaseError> =
     let reader = MemberReader "the manifest"

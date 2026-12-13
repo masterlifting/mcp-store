@@ -6,10 +6,8 @@ module WorkflowMcp
 
 open System
 open System.IO
-open System.Security.Cryptography
 open System.Text.Json
 open System.Text.Json.Nodes
-open System.Text.RegularExpressions
 open System.Threading
 open ModelContextProtocol.Protocol
 open ModelContextProtocol.Server
@@ -907,30 +905,14 @@ let private tools =
             Async.StartAsTask(invokeTool request cancellationToken name)))
     |> Seq.toList
 
-let private validateCatalog args =
-    match args with
-    | [| "--profile-catalog"; path; "--profile-catalog-sha256"; expected |]
-        when Path.IsPathFullyQualified path
-             && Regex.IsMatch(expected, "^[0-9a-f]{64}$", RegexOptions.CultureInvariant) ->
-        try
-            if not (File.Exists path) then Error "the canonical profile catalog does not exist"
-            elif (File.GetAttributes path).HasFlag FileAttributes.ReparsePoint then Error "the canonical profile catalog must not be a reparse point"
-            else
-                let actual = SHA256.HashData(File.ReadAllBytes path) |> Convert.ToHexStringLower
-                if actual <> expected then Error "the canonical profile catalog hash does not match"
-                else Ok()
-        with
-        | :? IOException -> Error "the canonical profile catalog could not be validated"
-        | :? UnauthorizedAccessException -> Error "the canonical profile catalog could not be validated"
-    | _ -> Error "the Workflow requires --profile-catalog <absolute path> --profile-catalog-sha256 <sha256>"
-
 [<EntryPoint>]
 let main args =
-    match validateCatalog args with
-    | Error message ->
-        Console.Error.WriteLine($"workflow startup failed: {message}")
+    // The producer declares no launch arguments, so any supplied argument is a
+    // retired or unknown flag and fails the startup instead of being ignored.
+    if args.Length > 0 then
+        Console.Error.WriteLine("workflow startup failed: the Workflow accepts no launch arguments")
         1
-    | Ok() ->
+    else
         // Standalone entry bridge. Pinning 2025-11-25 keeps clients on the qualified
         // server-to-client elicitation path instead of the 2026-07-28 round-trip form.
         McpAdapter.runStdio "mcp-store-workflow" "1" (Some "2025-11-25") tools

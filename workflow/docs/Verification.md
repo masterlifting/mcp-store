@@ -24,17 +24,10 @@ changes; do not blindly overwrite changed data. Remove only the candidate
 directory you created when rolling back. Never remove or overwrite a
 pre-existing installation.
 
-Prepare the disposable project's launch catalog from an existing pinned
-consumer/project catalog and its published digest. Keep that launch artifact
-outside the project's `.workflow/profiles` directory, which is the
-profile-definition discovery path: every top-level JSON there is parsed as a
-profile definition. Do not invent a profile or calculate a new digest as a
-substitute for the pinned value. Build from the repository into an isolated
-candidate directory; do not invoke release scripts:
-
-The catalog is hash-validated at launch and does not supply profile definitions.
-Place any consumer profile definitions needed by these checks under the
-disposable project's `.workflow/profiles`; `general` is built in and is the
+Build from the repository into an isolated candidate directory; do not invoke
+release scripts. The entrypoint takes no launch artifact and accepts no
+arguments; consumer profile definitions needed by these checks go under the
+disposable project's `.workflow/profiles`, where `general` is built in and is the
 default.
 
 ```powershell
@@ -49,10 +42,10 @@ Pop-Location
 
 Configure an MCP client to launch the candidate with the disposable root as its
 working directory (the server trusts `Environment.CurrentDirectory` as the
-workspace boundary). Use the actual pinned catalog path and lowercase digest:
+workspace boundary). The entrypoint accepts no launch arguments:
 
 ```text
-dotnet exec <absolute-candidate-path>/Mcp.Workflow.dll --profile-catalog <absolute-pinned-catalog-path> --profile-catalog-sha256 <pinned-lowercase-sha256>
+dotnet exec <absolute-candidate-path>/Mcp.Workflow.dll
 ```
 
 Keep the server attached to that client. The examples below are **MCP tool
@@ -209,8 +202,8 @@ or treat these instructions as executed verification evidence.
 ## Native User confirmation (disposable only)
 
 This section qualifies the candidate only. Do not use a real project, task or
-installed runtime. Use a disposable workspace, the pinned profile catalog and
-digest, and attach only the candidate server to the client.
+installed runtime. Use a disposable workspace and attach only the candidate
+server to the client.
 
 For the protected path, use the client's actual native `task_apply` confirmation
 flow with a canonical operation that requires User authority. An actual
@@ -293,7 +286,7 @@ two WorkItems (one depending on the other) and three task-design guards (one
 ## Review coverage (disposable only)
 
 Use a disposable Git repository as the project root (its top level must be the
-root) with a pinned launch catalog and any needed consumer profile definitions.
+root) with any needed consumer profile definitions.
 Use a mandate kind such as `review`. These steps are candidate instructions, not execution evidence; the
 feature has no automated tests.
 

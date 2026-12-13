@@ -40,14 +40,15 @@ Invariants enforced by `parse`/`validate`:
   wrongly typed fields fail closed. `parse` rejects duplicate JSON keys anywhere
   in the document so two parses cannot silently disagree.
 - `launch.kind` accepts exactly `dotnet-exec` or `dotnet-cli`; any other kind fails
-  closed. `dotnet-exec` is an MCP launch target: `launch.arguments` is a non-empty,
-  ordered list of structured `flag`/`input`/`type` descriptors — never a shell
-  template — and `type` is one of `absolute-file`, `absolute-directory`, or
-  `sha256`. Flags must be `--`-prefixed, and flags and input names are unique
-  case-insensitively. `dotnet-cli` is a CLI-only artifact, currently the Resolver
-  itself: it identifies the verified entrypoint and runtime prerequisite and its
-  `launch.arguments` must be empty. The resolver refuses a `dotnet-cli` manifest as
-  an MCP launch target in both `run` and `resolve`.
+  closed. `dotnet-exec` is an MCP launch target: `launch.arguments` is an ordered
+  list of structured `flag`/`input`/`type` descriptors — never a shell template —
+  and may be empty when the entrypoint takes none; `type` is one of
+  `absolute-file` or `absolute-directory`. Flags must be `--`-prefixed, and flags
+  and input names are unique case-insensitively. `dotnet-cli` is a CLI-only
+  artifact, currently the Resolver itself: it identifies the verified entrypoint
+  and runtime prerequisite and its `launch.arguments` must be empty. The resolver
+  refuses a `dotnet-cli` manifest as an MCP launch target in both `run` and
+  `resolve`.
 - The launch kinds are a closed set that is part of the accepted shape: an
   unknown kind is rejected, and no manifest reader over-accepts.
 - `producer` records build provenance only. It is not a consumer SDK requirement

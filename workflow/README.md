@@ -4,8 +4,8 @@
 stdio MCP host, and Workflow distribution. Downstream harnesses own their
 coordination and consumer pins. Project profiles and overlays live under
 `<project-root>/.workflow/profiles`. Only the neutral `general` profile is
-built in and it is the default. The launch catalog is hash-validated but is not
-a profile definition source.
+built in and it is the default. The entrypoint accepts no launch arguments and
+reads no launch artifact.
 
 This breaks compatibility for records using the former built-in `software` or
 `harness` profiles: those IDs must resolve to consumer-supplied definitions. A
@@ -568,7 +568,6 @@ The producer targets `net11.0`. Build, package gates and the no-automated-tests
 rule are in the repository `AGENTS.md`; the manual smoke is in
 [Verification.md](docs/Verification.md). The shared resolver
 (`infrastructure/resolver/README.md`) installs, verifies and launches the archive
-with `dotnet exec`, supplying the manifest-declared
-`--profile-catalog <absolute path>` and
-`--profile-catalog-sha256 <lowercase SHA-256>` arguments. Consumers use the
-published immutable archive and verified pin, never producer source.
+with `dotnet exec` and supplies no launch arguments: the entrypoint rejects any
+argument it receives. Consumers use the published immutable archive and verified
+pin, never producer source.

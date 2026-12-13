@@ -16,8 +16,9 @@ The Resolver CLI, storage, and failure contract are in
 ## Participants and artifacts
 
 - `dotnet` and `workflow` are MCP producers. Their manifests use the
-  `dotnet-exec` launch kind, name the entry DLL, and declare ordered launch
-  arguments supplied by the Resolver.
+  `dotnet-exec` launch kind and name the entry DLL. `dotnet` declares ordered
+  launch arguments supplied by the Resolver; `workflow` declares none and its
+  entrypoint rejects any argument it receives.
 - `resolver` is a release participant but not an MCP producer. Its manifest uses
   the `dotnet-cli` launch kind with entrypoint `Resolver.dll` and no arguments.
   Its archive is a flat, exact six-member closure: `FSharp.Core.dll`,

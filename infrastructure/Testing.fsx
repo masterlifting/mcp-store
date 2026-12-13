@@ -18,7 +18,7 @@ open System.Threading
 open SharedFailure
 open BuildProvenance
 
-// Producer-supplied identity for the shared v2 distribution contract. The launch
+// Producer-supplied identity for the shared distribution contract. The launch
 // descriptor is asserted structurally rather than re-declared here, and the launch kind
 // crosses as its contract wire name so entrypoints that already load the contract keep a
 // single contract type identity per script session.
@@ -107,7 +107,7 @@ let private assertString (label: string) (expected: string) (node: JsonNode) =
     assertTrue $"{label} is a JSON string" (not (isNull node) && node.GetValueKind() = JsonValueKind.String)
     assertEqual label expected (node.GetValue<string>())
 
-let private launchArgumentTypes = [ "absolute-file"; "absolute-directory"; "sha256" ]
+let private launchArgumentTypes = [ "absolute-file"; "absolute-directory" ]
 
 let assertDistributionContract (producer: Producer) (layout: Layout) : Async<unit> =
     async {
@@ -148,11 +148,10 @@ let assertDistributionContract (producer: Producer) (layout: Layout) : Async<uni
 
         let arguments = launchNode["arguments"].AsArray()
 
-        // The kind fixes the argument rule: an MCP launch target requires its inputs, while a host-run CLI declares
-        // none. These are the contract's wire names, and an unexpected value fails rather than skipping the rule.
+        // The kind fixes the argument rule: an MCP launch target may declare its required inputs or none, while a
+        // host-run CLI declares none. These are the contract's wire names, and an unexpected value fails the check.
         match producer.LaunchKind with
-        | "dotnet-exec" ->
-            assertTrue "manifest launch declares at least one required argument" (arguments.Count > 0)
+        | "dotnet-exec" -> ()
         | "dotnet-cli" ->
             assertEqual "manifest launch declares no arguments for a host-run CLI" 0 arguments.Count
         | other -> failwithf "manifest launch kind is not a closed contract value: %s" other
