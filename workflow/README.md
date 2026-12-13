@@ -40,6 +40,12 @@ complete while it has a terminal handoff and Draft while `contractFingerprint`
 is empty; sidecars containing either removed key (all 5.x task files) are
 rejected and the task must be recreated.
 
+Since 8.0.0 the sidecar has no `tracking` or `coverage` keys, Evidence records
+carry no `certifiedBindingId` or `certifiedSnapshotId`, and no guard has the
+`coverageRequired` requirement. A sidecar with any of these shapes is rejected
+by every tool, `task_clean` included, so finish and archive such tasks with
+the 7.2.0 producer before switching; otherwise recreate them.
+
 The task root permits only four entries: a regular `runtime.json` file and
 optional `docs/`, `scripts/`, and `temp/` directories. Their nested contents
 are opaque to ordinary task operations.
@@ -124,7 +130,7 @@ recorded fingerprint); Draft has no recorded fingerprint. It returns `validation
 pending WorkItems in tree order with `startable` and typed blockers. Blocker
 fields by type:
 
-- `dependency`, `guard`, `question`, `trackingRequired`:
+- `dependency`, `guard`, `question`:
   `type`, `id`.
 - `planApprovalRequired`: `type` only.
 - `lifecycle`: `type`, `state`.
@@ -153,10 +159,11 @@ case-folding, or aliasing. Profiles own their evidence-kind vocabulary, such as
 are validated, newly introduced lifecycle cycles and no-op changes are rejected, and removal is
 limited to an unreferenced pending leaf without checklist rounds. Baselined
 changes that weaken existing obligations need trusted User authority and fail
-closed without it. Reopen
-accepts only the singleton target `task` for completed tasks, is
-Coordinator-authorized, preserves records, and does not change
-`contractRevision`. Every reopen path (explicit reopen, profile-drift reopen,
+closed without it. Reopen applies only to a completed task. The singleton
+target `task` reopens its lifecycle; `acceptance:<AC-id>`, `workItem:<W-id>`
+and `guard:<G-id>` targets are accepted only when they invalidate at least one
+completion requirement. Reopen is Coordinator-authorized, preserves records,
+and does not change `contractRevision`. Every reopen path (explicit reopen, profile-drift reopen,
 and evidence invalidation that makes a complete task incomplete) archives the
 current handoff once into `completionHistory`. Reopen is Coordinator-authorized
 and asks no native confirmation.
@@ -171,9 +178,8 @@ repair them incrementally, subject to the existing authority rules.
 
 An execution task starts no WorkItem until its plan is approved; `start` and
 `task_ready` report `planApprovalRequired`. Research tasks are unchanged and
-baseline on their first start. Planning (patches, guards, `track-changes`,
-evidence, questions) stays available before approval. A baselined contract
-counts as started work, so `track-changes` set up after approval needs `baseRef`.
+baseline on their first start. Planning (patches, guards, evidence, questions)
+stays available before approval.
 
 `task_apply` command `approve-plan` takes optional `notApplicable` and `waive`
 lists of `{guardId, reason}` entries. Each named guard must exist, be
@@ -215,8 +221,7 @@ pass it again.
 
 A task-target `evidenceRequired` guard with `independent: true` can never be
 satisfied, because independence is proven against a WorkItem owner. Authoring
-(`add-guard`, `addGuard`, profile guards) rejects it; coverage guards are
-unaffected. A baselined guard cannot be removed. In a Draft, a guard that any
+(`add-guard`, `addGuard`, profile guards) rejects it. A baselined guard cannot be removed. In a Draft, a guard that any
 Decision references (a `guardDisposition:` target, or a `guard:` entry inside a
 `reopenTask:` target) cannot be removed either, because Decisions are kept as
 history; such a guard needs a disposition, or the task is recreated.
@@ -227,249 +232,18 @@ Cleanup and archive behavior is summarized in [Cleaner.md](docs/Cleaner.md).
 These documents are instructions, not execution evidence or authorization to
 install or activate a producer.
 
-## Review coverage
+## Review evidence
 
-A task can bind review to the files it changes. Operator procedure:
-[Verification.md](docs/Verification.md#review-coverage-disposable-only).
+Review is ordinary evidence. Workflow stores no review-specific inventory, receipt
+or staleness state. A `review` Evidence record is added, verified, superseded and
+attached like any other Evidence, and an evidence guard constrains it only through
+the declared `kind`, `minimumCount`, `producerRole` and `independent` fields.
 
-- `add-guard` and the `addGuard` contract patch accept an optional
-  `requirement`: `evidenceRequired` (default) or `coverageRequired`. A coverage
-  guard carries its mandate (an evidence-kind identifier) in `kind`, must apply at
-  `beforeComplete`, and has a fixed `minimumCount` of 1. Its target is `task` or an
-  existing `workItem:<id>`. The target, not a title, result, evidence reference or
-  agent identity, declares a WorkItem a review WorkItem (see
-  [Review WorkItems](#review-workitems)). Coverage scope stays task-wide per
-  mandate. `producerRole` and `independent` apply to the recording producer and to
-  the verdict producer.
-- `task_apply` `track-changes` (`baseRef?`, `includes?`) captures the baseline
-  once.
-- Authoring, profile guard sync and targeted restoration reject newly introduced
-  conflicts between applicable producer roles for a mandate. An applicable
-  evidence guard of the governed kind also constrains its certified verdict.
-  Omitted roles are unconstrained. Existing conflicts remain readable and are
-  not repaired automatically; dispositions remain available under their policies.
-- `task_apply` `record-coverage` (`mandate`, `bindingId`, `snapshotId`, `receipts`,
-  optional `producerRole`, `producerId`) records receipts
-  `{item, contentId, disposition: reviewed|notApplicable, reason?, findings?}`.
-  `bindingId` and `snapshotId` are copied from `task_coverage`; a mismatch with
-  the live values fails with `COVERAGE_STALE` before any receipt is validated.
-  `notApplicable` requires a `reason`; `reviewed` forbids one. `findings` must be
-  valid Evidence IDs. A call takes at most 200 receipts and is all-or-nothing. An
-  empty batch fails with `COVERAGE_EMPTY_BATCH` unless the live inventory is
-  empty. Each `contentId` must equal the item's current `contentId`, and an item
-  that already has a current receipt fails with `COVERAGE_DUPLICATE_RECEIPT`.
-- Read-only `task_coverage` takes `projectRoot`, `taskId`, optional `mandate`
-  (omit only when exactly one coverage mandate exists; it must name an applicable
-  coverage guard), `view` (`remaining` default, or `all`), `offset` (default 0)
-  and `limit` (1–100, default 25). It loads the task strictly like `task_ready`,
-  so contract or profile drift and validation findings are errors. It returns
-  `taskId`, `stateRevision`, `mandate`, `tracking` (`base`, `baseRef`,
-  `dirtyCount`, `includes`), `baselineId`, `snapshotId`, `bindingId`, `counts`
-  (`reviewed`, `notApplicable`, `remaining`, `stale`, `preexisting`,
-  `preexistingUnchanged`), `complete` (no remaining item and a current eligible
-  complete record; this is required for an empty inventory too), `clean`
-  (complete and no blocker), `blockers` (`incomplete`, `findingsOpen`,
-  `divergent`), `divergent` paths, `findingsOpen` Evidence IDs, paged `items`
-  (`path`, `contentId`, `preexisting`, `state`, `findings`), `total`, `offset`,
-  `limit` and `nextOffset`. It observes live and persists nothing. It is advisory:
-  the gates below re-check at apply, using the same completeness predicate.
-- A governed verdict Evidence record carries read-only `certifiedBindingId` and
-  `certifiedSnapshotId` fields in `task_get` once it was certified (see
-  [Certification](#certification)). They are not `add-evidence` input.
-
-**Baseline.** `track-changes` runs against the project root, which must be the
-Git top level; Workflow never runs `git init`. Without `baseRef`, Base is `HEAD`
-(or the empty tree for an unborn `HEAD`). With `baseRef`, Base is
-`merge-base <baseRef> HEAD`; the ref must resolve to a commit, and a leading `-`
-or whitespace is rejected. A task whose work already started needs `baseRef`.
-Paths with uncommitted changes at capture are stored as `Dirty` identities, at
-most 200. Base and `Dirty` are write-once; later calls may only append `includes`
-(at most 32 literal repository-relative paths or directories, with no `:`,
-absolute, `..` or `.git` segment). A `.tasks` include must lie under this task's
-`.tasks/<ID>/docs` or `.tasks/<ID>/scripts`; `runtime.json`, `temp`, any other
-location under `.tasks` and any other task's directory fail with
-`TRACKING_INVALID_INCLUDE` (the `.tasks` segment is compared case-insensitively).
-Appending includes changes the baseline ID and so rebinds coverage. Includes
-outside `.tasks` given with the first `track-changes` are also checked for
-ignored files, which are recorded in `Dirty`. Files under the allowed
-`.tasks/<ID>/docs` and `.tasks/<ID>/scripts` includes are never recorded in
-`Dirty`, so they are always items that need review.
-
-**Inventory.** Each observation compares the working tree with Base: committed,
-staged, unstaged and untracked files, with `--no-renames` (a rename is a deletion
-plus an addition). A file's identity is `<mode>:<object id>` or `absent`, hashed
-without filters; symbolic links hash their target text and are never followed.
-`.tasks/**` is excluded unless an include names a durable `docs` or `scripts`
-path of this task; ignored files appear only when an include names them. Every
-diff requests full object IDs (40 or 64 hexadecimal characters, never mixed in
-one output). A `Dirty` path whose current identity equals its captured identity
-is `preexistingUnchanged` and needs no receipt; a `Dirty` path whose current
-identity differs from the captured one is always an item with `preexisting: true`,
-including a restore to Base or a deletion. Items are sorted ordinally. Git calls
-use a scrubbed `GIT_*` environment, no optional locks, no fsmonitor, a 30 s
-timeout and bounded output (32 MiB).
-
-**Divergence.** A path is divergent when its staged or committed delivery differs
-from the working tree: it appears in both `diff --cached <Base>` and `diff`
-(index against working tree), or in both `diff <Base> HEAD` and `diff HEAD`
-(skipped for an unborn `HEAD`). Only path membership is compared, so line-ending
-conversion never produces divergence. A path that Base-diff shows as deleted but
-that is present in the working tree (an untracked recreation) is also divergent,
-in its staged and committed forms, even when the path intersections above miss it.
-Unchanged pre-existing paths are exempt, and so is any path outside the inventory's
-inclusion boundary. Divergence is not part of `snapshotId`; it only blocks the
-clean gate.
-
-The exemption is an accepted risk: a pre-existing worktree file that is unchanged
-from its captured identity is not reviewed, and that does not prove that the index
-or `HEAD` state of the file stayed unchanged. There is no delivery-state model. The
-trusted operator inspects how those files will be delivered.
-
-**Freshness.** A receipt counts only when its record carries the live binding and
-`snapshotId` and its producer is eligible under every current guard of the
-mandate. The binding hashes the live contract content, the profile fingerprint,
-the mandate, the baseline ID and the producer constraints of the mandate's
-coverage guards. `snapshotId` hashes the baseline ID and the inventory, so any
-inventory change (content or membership) invalidates all receipts, while a
-commit that leaves content identical keeps them. Receipts are write-once per
-item within one binding and snapshot. `record-coverage` marks its record complete
-when every live item then has a current receipt. An empty inventory is certified
-by exactly one empty `record-coverage` submission per binding and snapshot; a
-second one fails with `COVERAGE_DUPLICATE_RECEIPT`, and an empty submission never
-overwrites existing coverage. Without that current eligible complete record,
-coverage is not complete even when no item remains.
-
-**Independence.** `independent: true` and `producerRole` on a coverage guard
-constrain the producers of both coverage records and verdicts. The independence
-check compares the producer's asserted `producerId` with the effective owner
-agent IDs of the task's WorkItems, except the exact targets of applicable coverage
-guards for the same mandate (their children stay ordinary owners). An identity
-that owns both a review WorkItem and an implementation WorkItem is therefore
-excluded. All applicable guards of the mandate must accept the producer. The same
-eligibility applies when a record is submitted, when a verdict is certified and
-when either is used. Producer roles and IDs are asserted by the single trusted
-operator; they are not authenticated.
-
-**Open findings.** The finding Evidence IDs referenced by any receipt of a
-mandate stay open while their Evidence is valid; `supersede-evidence` is the
-disposition.
-
-**Gates.** `start` and `task_ready` block a pending WorkItem (`trackingRequired`
-blocker) while an applicable coverage guard exists and no baseline was captured.
-A mandate is governed when an applicable coverage guard names it; by convention
-the mandate equals the review evidence kind. Two gate levels apply, and each runs
-for every `task_apply` path against a live observation, persists nothing on
-failure, and fails with `TRACKING_REQUIRED` when no baseline exists:
-- Discovery: every live item has a current receipt from an eligible producer
-  (`COVERAGE_INCOMPLETE`, or `COVERAGE_STALE` when older receipts exist).
-- Clean: Discovery, no open finding (`COVERAGE_FINDINGS_OPEN`) and no divergent
-  path (`COVERAGE_DIVERGENT`).
-
-Clean applies to `add-evidence` of a governed kind, `verify` with a governed-kind
-reference, `complete-work` with an attached governed-kind reference, and
-`complete-task` for every governed mandate. `complete-work` that attaches only a
-finding referenced by a receipt of a governed mandate needs Discovery for that
-mandate. Freshness-dependent commands observe before and after the decision and
-reject a changed snapshot with `COVERAGE_STALE`. A waived or not-applicable guard
-imposes no coverage requirement.
-
-### Review WorkItems
-
-A `coverageRequired` guard on `workItem:<id>` at `beforeComplete` makes that
-WorkItem a review WorkItem for the guard's mandate. Completing it with
-`complete-work` requires, for every applicable guard targeting it:
-
-- Discovery or better: current complete coverage for the mandate; and
-- an attached certified, current, eligible verdict of the mandate (Clean), or an
-  attached still-valid finding referenced by a current eligible record of the
-  mandate (Discovery). If both are attached, Clean is the stronger gate. Empty,
-  unrelated, stale or uncertified attachments never substitute, even when coverage
-  is complete.
-
-A missing, unrelated or uncertified attachment fails with
-`COVERAGE_REVIEW_REQUIRED`; an attached stale verdict, or a finding that no
-current record references, fails with `COVERAGE_STALE`. A historical Complete
-receipt alone never satisfies a review WorkItem. A Discovery completion may remain
-Done for remediation, while the finding still blocks Clean while it is valid. For
-other WorkItems the existing gated-reference behavior applies, requiring current
-eligible receipts and certified verdicts.
-
-There is no implicit review mandate. Author an applicable coverage guard to
-require governed review, including certification, freshness and any desired
-producer independence. Without such a guard, review evidence is ordinary evidence
-and those governed gates do not apply.
-
-### Certification
-
-A governed verdict is certified when `add-evidence` of the mandate's kind passes
-its Clean gate and the producer is eligible: the producer writes the inseparable
-`certifiedBindingId` and `certifiedSnapshotId` onto that Evidence record. There
-is no public input for them. Ordinary Evidence
-has none. A stamp matches the live coverage binding (contract, profile, mandate and
-guard policy) and snapshot; divergence stays a gate-only condition. Governed
-Evidence that is unstamped, or whose producer is no longer eligible, cannot satisfy
-a governed requirement or guard. Fresh receipts at a later snapshot do not certify an
-earlier semantic verdict: using a verdict (`verify`, `complete-work`, and
-`complete-task` for any valid stamped Evidence) needs a stamp matching the live
-binding and snapshot, otherwise `COVERAGE_STALE`.
-
-### Checkpoints
-
-Observation (before and after the decision, under the task lock, with one
-atomic write) applies to the gated commands, `record-coverage`,
-`resume`, and ordinary `complete-work` while tracking and an applicable coverage
-guard exist, even without verdict references. It applies to nothing else; there is
-no watcher or scheduled scan, and generic `start` and trusted-confirmation paths
-are not observed. A rejected command persists nothing, so staleness found by it is
-not recorded.
-
-An accepted observed checkpoint on an open task also supersedes every valid
-certified verdict whose binding or snapshot is no longer live, in the same write:
-criteria that were Verified are reset to Pending when any certified verdict lapsed
-(not only those citing it), review WorkItems completed on a lapsed verdict are
-reopened, and readiness cascades normally. Old receipts, finding Evidence,
-completion history and explicit finding resolutions are kept; an already
-superseded stamp does not trigger a second reset. Explicitly superseding a
-certified verdict through `supersede-evidence` likewise resets any criterion that
-relied on it, even when it also cites other references. A content-identical commit
-leaves certification and receipts current.
-
-`task_ready` is a read-only projection of persisted state and does not observe.
-Persisted staleness appears only after an accepted observed checkpoint (for example
-recording fresh receipts), so re-read after one. The authoritative final readiness
-checks use the live observation.
-
-**Errors.** Messages start with a code:
-`TRACKING_REQUIRED`, `TRACKING_NOT_REPOSITORY`, `TRACKING_AMBIGUOUS`,
-`TRACKING_INVALID_INCLUDE`, `TRACKING_INVALID_BASE`, `TRACKING_BASE_REQUIRED`,
-`TRACKING_BASE_IMMUTABLE`, `TRACKING_TOO_MANY_DIRTY` (200),
-`TRACKING_TOO_MANY_ITEMS` (1000 items), `TRACKING_OUTPUT_TOO_LARGE`,
-`TRACKING_GIT_UNAVAILABLE`, `TRACKING_GIT_FAILED`, `TRACKING_GIT_TIMEOUT`,
-`COVERAGE_OBSERVER_UNAVAILABLE`, `COVERAGE_STALE`, `COVERAGE_INCOMPLETE`,
-`COVERAGE_NO_GUARD`, `COVERAGE_REVIEW_REQUIRED`, `COVERAGE_MANDATE_REQUIRED`, `COVERAGE_PRODUCER_MISMATCH`,
-`COVERAGE_UNKNOWN_ITEM`, `COVERAGE_DUPLICATE_RECEIPT`, `COVERAGE_EMPTY_BATCH`,
-`COVERAGE_REASON_REQUIRED`, `COVERAGE_INVALID_FINDING`, `COVERAGE_FINDINGS_OPEN`,
-`COVERAGE_DIVERGENT` and `COVERAGE_TOO_MANY_RECEIPTS` (200). `TRACKING_AMBIGUOUS` covers
-assume-unchanged, skip-worktree and unmerged index entries,
-submodule changes, unsafe or link-crossing paths, and directories where a file is
-expected; it fails closed instead of guessing.
-
-**Limitations.**
-- Git may run repository-configured clean filters while comparing the working
-  tree; this residual is accepted under the same-account threat model above.
-- Base is write-once; there is no rebaseline.
-- Stale receipts are only reported and ignored; there is no refresh command.
-  Certified verdicts lapse only at accepted observed checkpoints, and `reopen`
-  reopens a completed task when invalidation makes it incomplete.
-- `task_ready` cannot show staleness that no accepted checkpoint has persisted.
-- Only a single repository whose top level is the project root is supported;
-  there is no rename pairing or non-Git mode.
-- A coverage record proves that a producer submitted receipts for the observed
-  content, not that the review was correct.
-- Independence is judged between asserted identities of one trusted operator; it is
-  not authentication and does not defend against a hostile producer.
-- Unchanged pre-existing worktree content is exempt from divergence, and later
-  index or `HEAD` changes to it are not detected.
+`independent: true` on a WorkItem-target evidence guard requires at least one matching
+Evidence record whose `producerId` differs from the guarded WorkItem's effective
+owner `AgentId`. Producer identities are asserted by the single trusted operator; they
+are not authenticated. A `task`-target guard cannot require independence, because it
+has no owner identity to differ from.
 
 ## Checklists
 
@@ -528,8 +302,7 @@ Operator procedure:
   history); to recover, record fresh results on that round (allowed while the
   WorkItem is done and the task is open). It
   also reports `CHECKLIST_FINDINGS_OPEN` while a failed result's finding
-  Evidence remains valid; use `supersede-evidence` to disposition it. Failed
-  refs also count as open findings for coverage Clean gates. Superseding Evidence
+  Evidence remains valid; use `supersede-evidence` to disposition it. Superseding Evidence
   referenced by a latest-round `passed` result reopens a completed task and
   archives its handoff once; re-verify on the done WorkItem. `removeWorkItem`
   is refused when it has checklist rounds.
@@ -546,9 +319,26 @@ Operator procedure:
   with the live identities at submission; Workflow cannot prove which bytes the
   producer read.
 
+**Errors.** Declared paths are identified against the project root, which must be
+the Git top level; otherwise the call fails with `CHECKLIST_NOT_REPOSITORY`, and
+with `CHECKLIST_GIT_UNAVAILABLE` when `git` is not found on an absolute `PATH`
+entry. A failed or timed-out Git call reports `CHECKLIST_GIT_FAILED` or
+`CHECKLIST_GIT_TIMEOUT`, oversized output reports `CHECKLIST_OUTPUT_TOO_LARGE`,
+and a path that is unsafe, non-repository-relative, link-crossing, a directory
+where a file is expected or an unreadable reparse point fails with
+`CHECKLIST_AMBIGUOUS`; the check fails closed instead of guessing. A command that
+needs identities without an observation reports `CHECKLIST_OBSERVER_UNAVAILABLE`.
+A `.tasks` file is accepted only under this task's `.tasks/<ID>/docs` or
+`.tasks/<ID>/scripts`; any other `.tasks` location fails with
+`CHECKLIST_INVALID_INCLUDE`.
+
+**Limitations.** Only one repository whose top level is the project root is
+supported; there is no non-Git mode. Identities hash the working-tree bytes with
+Git filters disabled, so they describe the bytes Workflow read.
+
 ## MCP host
 
-The eight tools are served over stdio by the official MCP SDK through the shared
+The seven tools are served over stdio by the official MCP SDK through the shared
 [`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter; schemas,
 validation and payloads are unchanged. The runtime closure adds
 `DiffPlex.dll`, `ModelContextProtocol.Core.dll` and

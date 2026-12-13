@@ -11,15 +11,12 @@ open Common.CE
 open Workflow
 
 module private Code =
-    let failed = "TRACKING_GIT_FAILED"
-    let timeout = "TRACKING_GIT_TIMEOUT"
-    let unavailable = "TRACKING_GIT_UNAVAILABLE"
-    let notRepository = "TRACKING_NOT_REPOSITORY"
-    let outputTooLarge = "TRACKING_OUTPUT_TOO_LARGE"
-    let ambiguous = "TRACKING_AMBIGUOUS"
-    let tooManyItems = "TRACKING_TOO_MANY_ITEMS"
-    let tooManyDirty = "TRACKING_TOO_MANY_DIRTY"
-    let invalidBase = CoverageCodes.invalidBase
+    let failed = "CHECKLIST_GIT_FAILED"
+    let timeout = "CHECKLIST_GIT_TIMEOUT"
+    let unavailable = "CHECKLIST_GIT_UNAVAILABLE"
+    let notRepository = "CHECKLIST_NOT_REPOSITORY"
+    let outputTooLarge = "CHECKLIST_OUTPUT_TOO_LARGE"
+    let ambiguous = "CHECKLIST_AMBIGUOUS"
 
 module private Limit =
     let callTimeout = TimeSpan.FromSeconds 30.0
@@ -27,62 +24,26 @@ module private Limit =
     let diagnosticsRead = 16 * 1024
     let diagnosticsShown = 300
     let readChunk = 8192
-    let dirty = 200
-    let items = 1000
-    let candidatesPerItem = 4
     let hashBatchCharacters = 24000
     let hashBatchCount = 200
 
 module private Mode =
-    let none = "000000"
     let regular = "100644"
     let executable = "100755"
     let link = "120000"
-    let gitlink = "160000"
 
 module private Arg =
     let hardening = [ "--no-pager"; "-c"; "core.fsmonitor=false"; "--literal-pathspecs" ]
     let topLevel = [ "rev-parse"; "--show-toplevel" ]
-    let verifyCommit = [ "rev-parse"; "--verify"; "--quiet" ]
-    let mergeBase = "merge-base"
-    let indexFlags = [ "ls-files"; "-v"; "-z" ]
-    let untracked = [ "ls-files"; "--others"; "--exclude-standard"; "-z" ]
-    let ignored = [ "ls-files"; "--others"; "--ignored"; "--exclude-standard"; "-z"; "--" ]
-
-    let diff =
-        [ "diff"; "--raw"; "--no-abbrev"; "-z"; "--no-renames"; "--no-ext-diff"; "--no-textconv"; "--ignore-submodules=none" ]
-
-    let cached = "--cached"
-    let head = "HEAD"
-
-    let status = [ "status"; "--porcelain=v2"; "-z"; "--untracked-files=all"; "--no-renames" ]
     let hashFiles = [ "hash-object"; "--no-filters"; "--" ]
     let hashStdin = [ "hash-object"; "--no-filters"; "--stdin" ]
-    let emptyTree = [ "hash-object"; "-t"; "tree"; "--stdin" ]
-    let endOfOptions = "--"
 
 module private Env =
     let pathVariable = "PATH"
     let scrubbedPrefix = "GIT_"
     let fixedValues = [ "GIT_OPTIONAL_LOCKS", "0"; "GIT_NO_LAZY_FETCH", "1"; "GIT_TERMINAL_PROMPT", "0" ]
 
-module private Format =
-    // `ls-files -v` prefixes each path with a one-letter tag and a space.
-    let indexPathOffset = 2
-    let skipWorktreeTag = 'S'
-    let unmergedTag = 'M'
-    let untrackedStatus = "? "
-    let ordinaryStatus = "1 "
-    let statusFieldCount = 9
-    let statusModeField = 5
-    let statusPathField = 8
-    let diffHeaderPrefix = ":"
-    let unmergedStatus = "U"
-    let notFoundExitCode = 1
-    // SHA-1 and SHA-256 object formats; one diff output never mixes them.
-    let objectIdLengths = [ 40; 64 ]
-
-let private gitDirectory = CoverageRules.gitDirectory
+let private gitDirectory = RepositoryLayout.gitDirectory
 let private absent = "absent"
 
 type private ProcessOutcome =
@@ -98,24 +59,10 @@ type private Leaf =
     | Link of target: string
     | Regular of executable: bool
 
-type private DiffEntry =
-    { SourceMode: string
-      DestinationMode: string
-      SourceOid: string
-      DestinationOid: string
-      Status: string
-      Path: string }
-
 let private fail code (message: string) : Result<'a, RuntimeError> = Error(codedTransition code message)
 
 let private identitySeparator = ':'
 let private objectIdentity (mode: string) (oid: string) = $"{mode}{identitySeparator}{oid}"
-
-// The recorded mode is the hint for re-identifying a path; an absent identity has none.
-let private modeOf (contentId: string) =
-    match contentId.IndexOf identitySeparator with
-    | -1 -> ""
-    | index -> contentId.Substring(0, index)
 
 let private text (bytes: byte array) = Encoding.UTF8.GetString bytes
 
@@ -317,18 +264,6 @@ let private validRelativePath (path: string) =
             segment = "" || segment = "." || segment = ".." || String.Equals(segment, gitDirectory, StringComparison.OrdinalIgnoreCase))
     )
 
-let private isUnder (root: string) (path: string) =
-    path = root || path.StartsWith(root + "/", StringComparison.Ordinal)
-
-// The runtime root is matched case-insensitively because case-folding file systems alias it.
-let private isRuntimePath (path: string) =
-    String.Equals(path, CoverageRules.runtimeRoot, StringComparison.OrdinalIgnoreCase)
-    || path.StartsWith(CoverageRules.runtimeRoot + "/", StringComparison.OrdinalIgnoreCase)
-
-// Runtime files stay outside inventories unless an include names them.
-let private isIncluded (includes: string list) (path: string) =
-    not (isRuntimePath path) || includes |> List.exists (fun item -> isUnder item path)
-
 let rec private crossesLink (current: string) (segments: string list) =
     match segments with
     | []
@@ -424,31 +359,26 @@ let private hashPaths (repository: Repository) (paths: string list) : Async<Resu
 let private hashLinkTarget (repository: Repository) (target: string) =
     hashObject repository Arg.hashStdin (Encoding.UTF8.GetBytes(target.Replace('\\', '/')))
 
-let private inspect (repository: Repository) (path: string, modeHint: string) =
+let private inspect (repository: Repository) (path: string) =
     if not (validRelativePath path) then
         fail Code.ambiguous $"'{path}' is not a safe repository-relative path"
     elif crossesLink repository.Root (path.Split('/') |> Array.toList) then
         fail Code.ambiguous $"'{path}' crosses a symbolic link or junction"
     else
-        classify repository.Root path |> Result.map (fun leaf -> path, modeHint, leaf)
+        classify repository.Root path |> Result.map (fun leaf -> path, leaf)
 
-let private regularMode (hint: string) (executable: bool) =
-    if hint = Mode.regular || hint = Mode.executable then hint
-    elif executable then Mode.executable
-    else Mode.regular
+let private regularMode (executable: bool) =
+    if executable then Mode.executable else Mode.regular
 
 // Current content identity per path; links are hashed by target text and never followed.
-let private identify
-    (repository: Repository)
-    (entries: (string * string) list)
-    : Async<Result<Map<string, string>, RuntimeError>> =
+let private identify (repository: Repository) (paths: string list) : Async<Result<Map<string, string>, RuntimeError>> =
     asyncResult {
-        let! leaves = entries |> List.map (inspect repository) |> collectResults
+        let! leaves = paths |> List.map (inspect repository) |> collectResults
 
         let regulars =
             leaves
             |> List.choose (function
-                | path, hint, Regular executable -> Some(path, regularMode hint executable)
+                | path, Regular executable -> Some(path, regularMode executable)
                 | _ -> None)
 
         let modes = Map.ofList regulars
@@ -458,7 +388,7 @@ let private identify
         let! linkIdentities =
             leaves
             |> List.choose (function
-                | path, _, Link target -> Some(path, target)
+                | path, Link target -> Some(path, target)
                 | _ -> None)
             |> traverse (fun (path, target) ->
                 asyncResult {
@@ -469,7 +399,7 @@ let private identify
         let missing =
             leaves
             |> List.choose (function
-                | path, _, Missing -> Some(path, absent)
+                | path, Missing -> Some(path, absent)
                 | _ -> None)
 
         return Map.ofList (regularIdentities @ linkIdentities @ missing)
@@ -477,302 +407,19 @@ let private identify
 
 let private identifyPaths (repository: Repository) (paths: string list) : Async<Result<FileIdentity list, RuntimeError>> =
     asyncResult {
-        let! identities = identify repository (paths |> List.map (fun path -> path, ""))
+        let! identities = identify repository paths
 
         return
             paths
             |> List.map (fun path -> ({ Path = path; ContentId = identities[path] }: FileIdentity))
     }
 
-// Assume-unchanged, skip-worktree and unmerged entries hide or confuse edits, so they fail closed.
-let private rejectAmbiguousIndex (repository: Repository) : Async<Result<unit, RuntimeError>> =
-    asyncResult {
-        let! output = run repository Arg.indexFlags [||]
-
-        let ambiguous =
-            splitNul output
-            |> List.tryFind (fun entry ->
-                entry.Length > Format.indexPathOffset
-                && (Char.IsLower entry[0] || entry[0] = Format.skipWorktreeTag || entry[0] = Format.unmergedTag)
-                && not (isRuntimePath (entry.Substring Format.indexPathOffset)))
-
-        match ambiguous with
-        | Some entry ->
-            return!
-                fail
-                    Code.ambiguous
-                    $"index entry '{entry.Substring Format.indexPathOffset}' is assume-unchanged, skip-worktree, fsmonitor-valid or unmerged"
-        | None -> return ()
-    }
-
-let private parseDiff (output: byte array) : Result<DiffEntry list, RuntimeError> =
-    let unrecognized () = fail Code.failed "git diff produced an unrecognized record"
-
-    let rec loop tokens (acc: DiffEntry list) =
-        match tokens with
-        | [] -> Ok(List.rev acc)
-        | (header: string) :: path :: rest when header.StartsWith Format.diffHeaderPrefix ->
-            match header.Substring(1).Split(' ') with
-            | [| sourceMode; destinationMode; sourceOid; destinationOid; status |] ->
-                if status = Format.unmergedStatus || sourceMode = Mode.gitlink || destinationMode = Mode.gitlink then
-                    fail Code.ambiguous $"'{path}' is unmerged or a submodule (gitlink) change"
-                else
-                    let entry =
-                        { SourceMode = sourceMode
-                          DestinationMode = destinationMode
-                          SourceOid = sourceOid
-                          DestinationOid = destinationOid
-                          Status = status
-                          Path = path }
-
-                    loop rest (entry :: acc)
-            | _ -> unrecognized ()
-        | _ -> unrecognized ()
-
-    let consistentLengths (entries: DiffEntry list) =
-        match entries |> List.collect (fun entry -> [ entry.SourceOid.Length; entry.DestinationOid.Length ]) |> List.distinct with
-        | [] -> true
-        | [ length ] -> List.contains length Format.objectIdLengths
-        | _ -> false
-
-    loop (splitNul output) []
-    |> Result.bind (fun entries ->
-        if consistentLengths entries then Ok entries else fail Code.failed "git diff produced object ids of an unexpected length")
-
-let private baseIdentityOf (entry: DiffEntry) =
-    if entry.SourceMode = Mode.none then absent else objectIdentity entry.SourceMode entry.SourceOid
-
-// Splits changed paths into those still equal to pre-existing dirty work and genuinely new items.
-let private inventory
-    (baseline: TrackingBaseline)
-    (diffBase: Map<string, string>)
-    (others: Set<string>)
-    (current: Map<string, string>)
-    (candidates: string list)
-    =
-    let dirty =
-        baseline.Dirty
-        |> List.map (fun (identity: FileIdentity) -> identity.Path, identity.ContentId)
-        |> Map.ofList
-
-    let unchanged, rest = candidates |> List.partition (fun path -> Map.tryFind path dirty = Some current[path])
-
-    // A pre-existing path that left its captured identity is task work, whatever Base holds.
-    let changed (path: string) (now: string) =
-        let before =
-            match Map.tryFind path diffBase with
-            | Some value -> value
-            | None when others.Contains path -> absent
-            | None -> now
-
-        dirty.ContainsKey path || now <> before
-
-    let items =
-        rest
-        |> List.choose (fun path ->
-            let now = current[path]
-
-            if changed path now then
-                Some
-                    { Identity = ({ Path = path; ContentId = now }: FileIdentity)
-                      Preexisting = dirty.ContainsKey path }
-            else
-                None)
-
-    items, unchanged
-
-// None when the reference does not name a commit.
-let private resolveCommit (repository: Repository) (reference: string) : Async<Result<string option, RuntimeError>> =
-    asyncResult {
-        let! outcome = git repository (Arg.verifyCommit @ [ reference + "^{commit}" ]) [||]
-
-        if outcome.ExitCode = 0 then
-            return Some(trimmed outcome.Output)
-        elif outcome.ExitCode = Format.notFoundExitCode && outcome.Diagnostics = "" then
-            return None
-        else
-            return! fail Code.failed $"git rev-parse exited {outcome.ExitCode}: {outcome.Diagnostics}"
-    }
-
-let private diffPaths (repository: Repository) (comparison: string list) : Async<Result<Set<string>, RuntimeError>> =
-    asyncResult {
-        let! output = run repository (Arg.diff @ comparison @ [ Arg.endOfOptions ]) [||]
-        let! entries = parseDiff output
-        return entries |> List.map _.Path |> Set.ofList
-    }
-
-// A path whose staged or committed delivery differs from the working tree is delivered unreviewed.
-// Only path membership is compared: content ids and Git object ids are different identities.
-let private divergentPaths
-    (repository: Repository)
-    (baseline: TrackingBaseline)
-    (included: string -> bool)
-    (exempt: Set<string>)
-    (recreated: Set<string>)
-    : Async<Result<string list, RuntimeError>> =
-    asyncResult {
-        let! staged = diffPaths repository [ Arg.cached; baseline.Base ]
-        let! unstaged = diffPaths repository []
-        let! head = resolveCommit repository Arg.head
-
-        let! committed, headToWorktree =
-            match head with
-            | None -> asyncResult { return Set.empty, Set.empty }
-            | Some _ ->
-                asyncResult {
-                    let! committed = diffPaths repository [ baseline.Base; Arg.head ]
-                    let! headToWorktree = diffPaths repository [ Arg.head ]
-                    return committed, headToWorktree
-                }
-
-        return
-            Set.unionMany [ Set.intersect staged unstaged; Set.intersect committed headToWorktree; recreated ]
-            |> Set.filter (fun path -> included path && not (exempt.Contains path))
-            |> Set.toList
-    }
-
-let private observe (repository: Repository) (baseline: TrackingBaseline) : Async<Result<Observation, RuntimeError>> =
-    asyncResult {
-        do! rejectAmbiguousIndex repository
-
-        let! diffOutput = run repository (Arg.diff @ [ baseline.Base; Arg.endOfOptions ]) [||]
-        let! diff = parseDiff diffOutput
-        let! untrackedOutput = run repository Arg.untracked [||]
-
-        let! ignoredOutput =
-            if baseline.Includes.IsEmpty then
-                asyncResult { return [||] }
-            else
-                run repository (Arg.ignored @ baseline.Includes) [||]
-
-        let included = isIncluded baseline.Includes
-        let diffEntries = diff |> List.filter (fun entry -> included entry.Path)
-        let untracked = splitNul untrackedOutput |> List.filter included
-        let ignored = splitNul ignoredOutput |> List.filter included
-        // Dirty paths stay candidates so a pre-existing edit is reported even when it matches Base.
-        let dirtyPaths =
-            baseline.Dirty
-            |> List.filter (fun identity -> included identity.Path)
-            |> List.map (fun identity -> identity.Path, modeOf identity.ContentId)
-        let diffBase = diffEntries |> List.map (fun entry -> entry.Path, baseIdentityOf entry) |> Map.ofList
-
-        let candidates =
-            (diffEntries |> List.map (fun entry -> entry.Path, entry.DestinationMode))
-            @ ((untracked @ ignored) |> List.map (fun path -> path, ""))
-            @ dirtyPaths
-            |> List.distinctBy fst
-
-        if candidates.Length > Limit.items * Limit.candidatesPerItem then
-            return! fail Code.tooManyItems "the working tree has too many changed candidates to inventory"
-        else
-            let! current = identify repository candidates
-            let items, unchanged = inventory baseline diffBase (Set.ofList (untracked @ ignored)) current (List.map fst candidates)
-
-            if items.Length > Limit.items then
-                return! fail Code.tooManyItems $"more than {Limit.items} changed items; narrow the task or split it"
-            else
-                // Deleted from the delivery yet present in the worktree: the untracked recreation is delivered as a deletion.
-                let recreated =
-                    diffEntries
-                    |> List.filter (fun entry -> entry.DestinationMode = Mode.none && current[entry.Path] <> absent)
-                    |> List.map _.Path
-                    |> Set.ofList
-
-                let! divergent = divergentPaths repository baseline included (Set.ofList unchanged) recreated
-                return observationOf baseline items unchanged divergent
-    }
-
-// An unborn HEAD is compared against the empty tree, derived from empty input without writing an object.
-let private resolveBase (repository: Repository) (baseRef: string option) : Async<Result<string, RuntimeError>> =
-    asyncResult {
-        let! head = resolveCommit repository "HEAD"
-
-        match head, baseRef with
-        | None, None -> return! hashObject repository Arg.emptyTree [||]
-        | None, Some _ -> return! fail Code.invalidBase "baseRef needs a HEAD commit"
-        | Some commit, None -> return commit
-        | Some headCommit, Some reference ->
-            match! resolveCommit repository reference with
-            | None -> return! fail Code.invalidBase $"'{reference}' is not a local commit-ish"
-            | Some commit ->
-                let! outcome = git repository [ Arg.mergeBase; commit; headCommit ] [||]
-
-                if outcome.ExitCode = 0 then
-                    return trimmed outcome.Output
-                else
-                    return! fail Code.invalidBase $"'{reference}' has no merge base with HEAD"
-    }
-
-// Each status record yields a path and its worktree mode hint.
-let private parseStatus (output: byte array) : Result<(string * string) list, RuntimeError> =
-    splitNul output
-    |> List.map (fun (token: string) ->
-        if token.StartsWith Format.untrackedStatus then
-            Ok(token.Substring Format.untrackedStatus.Length, "")
-        elif token.StartsWith Format.ordinaryStatus then
-            let fields = token.Split(' ', Format.statusFieldCount)
-            Ok(fields[Format.statusPathField], fields[Format.statusModeField])
-        else
-            fail Code.ambiguous "the working tree has unmerged, renamed or otherwise unsupported status entries")
-    |> collectResults
-
-// Paths with pending changes at capture time, including ignored files named by the first includes,
-// are recorded as pre-existing work.
-let private captureDirty (repository: Repository) (includes: string list) : Async<Result<FileIdentity list, RuntimeError>> =
-    asyncResult {
-        let! output = run repository Arg.status [||]
-        let! entries = parseStatus output
-
-        let ignoredIncludes = includes |> List.filter (isRuntimePath >> not)
-
-        let! ignoredOutput =
-            if ignoredIncludes.IsEmpty then
-                asyncResult { return [||] }
-            else
-                run repository (Arg.ignored @ ignoredIncludes) [||]
-
-        let ignored = splitNul ignoredOutput |> List.map (fun path -> path, "")
-
-        let paths =
-            entries @ ignored
-            |> List.filter (fun (path, _) -> not (isRuntimePath path))
-            |> List.distinctBy fst
-
-        if paths.Length > Limit.dirty then
-            return! fail Code.tooManyDirty $"more than {Limit.dirty} paths are already modified; commit or stash first"
-        else
-            let! identities = identify repository paths
-
-            return
-                paths
-                |> List.map (fun (path, _) -> ({ Path = path; ContentId = identities[path] }: FileIdentity))
-                |> List.sortBy _.Path
-    }
-
-let private capture
-    (repository: Repository)
-    (baseRef: string option)
-    (includes: string list)
-    : Async<Result<TrackingBaseline, RuntimeError>> =
-    asyncResult {
-        do! rejectAmbiguousIndex repository
-        let! baseCommit = resolveBase repository baseRef
-        let! dirty = captureDirty repository includes
-
-        return
-            ({ Base = baseCommit
-               BaseRef = baseRef
-               Dirty = dirty
-               Includes = [] }: TrackingBaseline)
-    }
-
-let observer (root: string) : CoverageObserver =
+// Declared checklist paths are re-identified around a command; no baseline is involved.
+let observer (root: string) : PathObserver =
     let inRepository (operation: Repository -> Async<Result<'a, RuntimeError>>) =
         asyncResult {
             let! repository = openRepository root
             return! operation repository
         }
 
-    { Capture = fun baseRef includes -> inRepository (fun repository -> capture repository baseRef includes)
-      Observe = fun baseline -> inRepository (fun repository -> observe repository baseline)
-      Identify = fun paths -> inRepository (fun repository -> identifyPaths repository paths) }
+    { Identify = fun paths -> inRepository (fun repository -> identifyPaths repository paths) }

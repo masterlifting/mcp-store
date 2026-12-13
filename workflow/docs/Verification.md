@@ -215,13 +215,12 @@ verify `runtime.json` is byte-identical, with no Decision/revision/disposition
 change. Human approval/rejection is later operator evidence, not established by
 these instructions.
 
-On a disposable task, add a valid `beforeComplete` coverage guard with
-`"waiver":"waivableBy:user"`, using the profile's approved mandate and a
-configured `producerRole` with `"independent":true`. Call `waive-guard` for it
-and read the native form: it must show the `Waive guard?` action, the guard id,
-target and checkpoint, the coverage mandate, producer role and independence
-criteria, and that the required coverage will be waived. Decline, then verify
-the same revision and bytes.
+On a disposable task, add a valid `beforeComplete` WorkItem evidence guard of
+kind `review` with `"waiver":"waivableBy:user"`, a configured `producerRole` and
+`"independent":true`. Call `waive-guard` for it and read the native form: it
+must show the `Waive guard?` action, the guard id, target and checkpoint, the
+evidence kind, producer role and independence criteria, and that the guard's
+requirement will be waived. Decline, then verify the same revision and bytes.
 
 On a disposable copy of a task file that does not match the strict format,
 invoke a read and verify the `task schema is invalid` error and no write. Copy a
@@ -264,15 +263,15 @@ two WorkItems (one depending on the other) and three task-design guards (one
   `userDecision` on `planApproval:<taskId>`, a User `applicabilityDecision` for
   G1 and `waiverDecision` for G2 with the same `confirmationRef` and the given
   reasons as rationale, and both dispositions set. `start` then succeeds; a
-  repeated `approve-plan` is refused, and `track-changes` without `baseRef` is
-  refused (`TRACKING_BASE_REQUIRED`).
+  repeated `approve-plan` is refused.
 - On another task, approve with an exception for an `explicitDecision:coordinator`
   guard: the disposition counts as satisfied and the task stays readable.
 - After approval, `addWorkItem`, evidence, a failed and retried verification and
   `complete-work` need no prompt; a weakening patch still asks its own
   confirmation.
 - `add-guard` with `"target":"task"`, `"independent":true` and the default
-  evidence requirement is rejected; a coverage guard of that shape is accepted.
+  evidence requirement is rejected; `"requirement":"coverageRequired"` is
+  rejected as an unsupported requirement.
 - In a Draft, removing a guard that a Decision references, directly or inside a
   `reopenTask:` target, is refused with no write; a baselined guard removal is
   refused as before.
@@ -283,44 +282,34 @@ two WorkItems (one depending on the other) and three task-design guards (one
 - Dependency changes show only removed and added dependencies; removal shows the removed member. Warnings are retained.
 - Weakening reclassification shows only changed values, reason, warning and added guards.
 
-## Review coverage (disposable only)
+## Review evidence (disposable only)
 
-Use a disposable Git repository as the project root (its top level must be the
-root) with any needed consumer profile definitions.
-Use a mandate kind such as `review`. These steps are candidate instructions, not execution evidence; the
-feature has no automated tests.
+Review is ordinary evidence; these are candidate instructions, not execution
+evidence. Use a disposable root, distinct engineer and reviewer `agentId` owners
+(for example `rebind-owner` on the implementation and review WorkItems), and pass
+the matching `producerId`. Identities are asserted by the operator, not
+authenticated.
 
-1. Create a task, then add a guard `{"type":"add-guard","id":"G1","target":"task","checkpoint":"beforeComplete","kind":"review","requirement":"coverageRequired"}`. Verify `start` and `task_ready` report a `trackingRequired` blocker, and that a `beforeStart` coverage guard is rejected (a `workItem:<id>` target at `beforeComplete` is accepted; see scenarios 14–20).
-2. With uncommitted edits present, call `{"type":"track-changes"}`. Verify `task_coverage` shows `dirtyCount`, and that a second call with `baseRef` is rejected (`TRACKING_BASE_IMMUTABLE`). Repeat on a started task without `baseRef` (`TRACKING_BASE_REQUIRED`), on a non-repository root, and with a subdirectory root (`TRACKING_NOT_REPOSITORY`).
-3. Change files: one committed, one staged, one unstaged, one untracked, one renamed with `git mv`. Verify `task_coverage` with `view: all` lists each (the rename as a deletion plus an addition), excludes `.tasks/**`, and lists an ignored file only after `includes` names it. Verify an unchanged pre-existing edit is counted as `preexistingUnchanged`, and a later edit to it is an item with `preexisting: true`.
-4. Mark one file `git update-index --assume-unchanged` and verify observation fails with `TRACKING_AMBIGUOUS`; restore it.
-5. Call `complete-task` after all work and acceptance are done: expect `COVERAGE_INCOMPLETE`. Submit `record-coverage` with `bindingId`, `snapshotId` and receipts copied from `task_coverage` (`contentId` as read). Verify rejection and no persistence for unknown item, wrong `contentId`, duplicate item, `notApplicable` without `reason`, a finding that is not valid Evidence, and a producer that violates `producerRole` or independence.
-6. Record a complete batch, then `complete-task`: expect success. On a second fixture, edit a reviewed file before `complete-task` and expect `COVERAGE_STALE`; commit identical content and verify coverage is kept; change the contract, the profile or the guard's producer constraints, or append an `include`, and verify receipts no longer count.
-7. Confirm rejected calls leave `runtime.json` bytes and `stateRevision` unchanged, and that `task_coverage` itself persists nothing.
-8. Gates: with one changed file unreviewed, expect `COVERAGE_INCOMPLETE` from `add-evidence` of kind `review`, `verify` referencing that evidence, `complete-work` attaching it, and `complete-task`, each with unchanged `runtime.json`. With no baseline expect `TRACKING_REQUIRED` from the same commands. With every item reviewed and a finding Evidence referenced by a receipt, expect `add-evidence` of `review` to fail with `COVERAGE_FINDINGS_OPEN`, `complete-work` attaching only the finding to succeed (Discovery), and `add-evidence` of `review` to succeed after `supersede-evidence` of the finding.
-9. Stale binding and snapshot: call `record-coverage` with a `bindingId` or `snapshotId` copied before an edit to a file, a contract change or an include append; expect `COVERAGE_STALE` with nothing persisted. Submit a receipt for an item that already has a current receipt (`COVERAGE_DUPLICATE_RECEIPT`) and an empty batch while items exist (`COVERAGE_EMPTY_BATCH`). Edit any file after a complete record and verify every earlier receipt is listed as remaining.
-10. Divergence: stage a change to a file, restore the working tree to Base without unstaging, record complete coverage and expect `COVERAGE_DIVERGENT` naming that path on the clean gate while `record-coverage` and a `complete-work` that attaches only a finding still succeed. Repeat with the change committed and the working tree restored. On a repository with `core.autocrlf=true`, stage a CRLF file and verify no divergence is reported.
-11. Pre-existing work: start with a modified pre-existing file, restore it to Base or delete it, and verify it is listed with `preexisting: true`. Start with an ignored file named in the first `includes` and verify an edit to it is listed.
-12. Runtime includes: through `task_apply`, expect `TRACKING_INVALID_INCLUDE` for `.tasks/<ID>`, `.tasks/<ID>/runtime.json`, `.tasks/<ID>/temp`, another task's directory and a differently cased `.TASKS` form of each, and success for `.tasks/<ID>/docs` and `.tasks/<ID>/scripts`.
-13. `task_coverage` with a mandate that no applicable coverage guard names must fail with `COVERAGE_NO_GUARD`; on a drifted profile or contract it must fail instead of reporting `complete`; with a finding open or a divergent path it must report `clean: false` and the matching `blockers`.
-
-The scenarios below cover the typed review WorkItem, certification, checkpoint,
-empty-scope and Git deletion behavior. Use separate disposable repositories, assign
-distinct engineer and reviewer `agentId` owners (for example `rebind-owner` on the
-implementation and review WorkItems), and pass the matching `producerId` and
-`producerRole`. Independent identities are asserted by the operator, not
-authenticated. Each expected outcome is a candidate expectation, not evidence;
-record any mismatch as a producer finding rather than adjusting the expectation.
-
-14. Typed review WorkItem (AC-002): add `{"type":"add-guard","id":"G2","target":"workItem:W2","checkpoint":"beforeComplete","kind":"review","requirement":"coverageRequired","independent":true}` for a review WorkItem `W2` and start/complete the implementation work. Directly `complete-work` `W2` with no `evidenceRefs`, with an unrelated Evidence reference and with incomplete coverage; expect `COVERAGE_INCOMPLETE`, `COVERAGE_STALE` or `COVERAGE_REVIEW_REQUIRED` as applicable, `W2` still Active, dependents not startable and `runtime.json` unchanged. With complete coverage and still no attachment, or an uncertified or unrelated attachment, expect `COVERAGE_REVIEW_REQUIRED`. Record a receipt-backed finding and expect `complete-work` attaching only that finding to succeed without a Clean verdict; the finding must still block a later Clean `add-evidence`.
-15. Explicit guard and regression observation (AC-002): on a separate task without any applicable coverage guard, expect no automatic review-mandate refusal from readiness, start, evidence, verification or completion solely because review coverage is absent; other guards and gates still apply. Author an applicable WorkItem coverage guard and verify the governed review gates in scenarios 14 and 16–20 apply, including the requested producer independence.
-16. Certification and staleness (AC-003): at snapshot A, with complete coverage, `add-evidence` of `review`; verify `task_get` shows `certifiedBindingId` and `certifiedSnapshotId` on that record and none on ordinary Evidence. Verify acceptance and complete the review WorkItem. Change content to snapshot B and record complete B receipts; expect `verify`, `complete-work` and `complete-task` that use the A verdict to fail with `COVERAGE_STALE`, and a verdict-free review completion to fail with `COVERAGE_REVIEW_REQUIRED`. Record a fresh verdict and fresh acceptance and expect success. Control: a commit with identical content leaves the verdict and receipts current.
-17. Checkpoints (AC-004): with a certified verdict and a completed review WorkItem, change content and call `resume` on a waiting WorkItem, then repeat with ordinary `complete-work` of an unrelated WorkItem. Each accepted call should persist, in one revision, the superseded verdict, Pending criteria and a reopened review WorkItem; repeat on an already superseded stamp and expect no second reset. Repeat with unchanged content and expect no invalidation. `task_ready` before the accepted checkpoint shows persisted state only; re-read after it. Rejected commands persist nothing. Edit a file between the two observations, if the harness allows, and expect `COVERAGE_STALE`.
-18. Explicit supersede (AC-003): `supersede-evidence` a certified verdict that acceptance cites together with an unrelated reference; expect the criterion to be Pending, not Verified through the unrelated reference.
-19. Independence (AC-005): with distinct engineer `E` and reviewer `R` owners, expect `record-coverage` and the verdict from `R` to be accepted and the same from `E` to fail with `COVERAGE_PRODUCER_MISMATCH`. Give `R` an additional implementation WorkItem and expect `R` to be rejected. With two guards for the mandate, expect a producer to be accepted only when every guard accepts it.
-20. Empty scope (AC-006): with an empty inventory (baseline taken and no change), expect `task_coverage` `complete: false`, `complete-task` or a Clean `add-evidence` to fail with `COVERAGE_INCOMPLETE`, a single empty `record-coverage` to succeed, `complete: true` thereafter, and a second empty submission to fail with `COVERAGE_DUPLICATE_RECEIPT`. After a later content change, expect the old record to be reported stale and an empty submission with items present to fail with `COVERAGE_EMPTY_BATCH`.
-21. Deletion and recreation (AC-007): remove a file that exists at Base from the index (`git rm --cached`), recreate it in the working tree as an untracked file, and record complete coverage. Expect `COVERAGE_DIVERGENT` naming the path on the clean gate. Repeat with the deletion committed instead of staged. Expect `record-coverage` and a finding-only `complete-work` to still succeed. If the result differs, record the precise behavior as a known limit and regression evidence. Also verify that an unchanged pre-existing worktree file is not reported, and note that this does not prove its index or `HEAD` state.
-
+1. Add `{"type":"add-guard","id":"G2","target":"workItem:W2","checkpoint":"beforeComplete","kind":"review","independent":true}`
+   for review WorkItem `W2`, owned by reviewer `R`; implementation `W1` is owned
+   by engineer `E`. Add `review` Evidence with `producerId` `R` and complete `W2`
+   with it in `evidenceRefs`: expect success.
+2. On a fresh fixture, add the same Evidence with `producerId` equal to `W2`'s
+   effective owner and complete `W2` with it: expect the guard to deny
+   completion with `runtime.json` bytes and `stateRevision` unchanged. Repeat
+   with no `producerId`: also denied.
+3. Retired surface: `tools/list` shows exactly seven tools and no
+   `task_coverage`; `task_apply` rejects `track-changes` and `record-coverage`
+   as unknown command types; `add-guard` with `"requirement":"coverageRequired"`
+   is rejected. Each rejection persists nothing.
+4. Retired persisted shapes: on disposable copies of a valid task, add a
+   top-level `tracking` property, a top-level `coverage` property, a
+   `certifiedBindingId`/`certifiedSnapshotId` pair on an Evidence record, or a
+   guard with `"requirement":"coverageRequired"`. Each copy must fail
+   `task_get`, `task_status`, `task_ready`, `task_validate`, `task_apply` and
+   `task_clean` with `task schema is invalid` and no write. There is no
+   migration: finish or archive such tasks with the 7.2.0 producer before
+   switching, because `task_clean` fails closed on them too.
 ## Frozen checklists (disposable only)
 
 Use a disposable project root and candidate build. These are candidate
@@ -362,7 +351,7 @@ current revision before each `task_apply`.
 8. Record a failed result referencing valid finding Evidence. Verify
    `complete-work` accepts the completed discovery result, but `complete-task`
    reports `CHECKLIST_FINDINGS_OPEN` until `supersede-evidence` dispositions
-   the finding. Confirm failed refs also block coverage Clean. After all
+   the finding. After all
    findings are dispositioned, make the latest round stale and expect
    `complete-task` to deny with `CHECKLIST_STALE`; record fresh results on
    the done WorkItem's latest round and verify `complete-task` succeeds.
@@ -377,8 +366,8 @@ current revision before each `task_apply`.
     compaction retains each criterion's latest result and every older failed result
     with any valid finding, in order, without changing earlier rounds. Confirm
     unchanged criteria carry forward, a newer stale or failed result never falls
-    back to an older pass, and open findings still block checklist and coverage
-    Clean. Supersede findings and retry. Separately fill the round with retained
+    back to an older pass, and open findings still block checklist completion.
+    Supersede findings and retry. Separately fill the round with retained
     open findings so an append cannot fit: expect `CHECKLIST_INVALID` and unchanged
     bytes and revision. Check a below-limit append leaves all history intact.
 
