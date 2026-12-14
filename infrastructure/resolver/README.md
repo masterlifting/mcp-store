@@ -55,6 +55,9 @@ is not yet published or verified (see `docs/Distribution.md`).
 | `--host <absolute file>` | `run` | The .NET host that runs the entrypoint. Supplied by the caller, never discovered. |
 | `--input <name>=<value>` | no, repeatable | Value for one manifest-declared launch input, matched by its declared `input` name. |
 
+Every launch input declared by the manifest is required for `run`. It refuses
+missing, undeclared, or repeated inputs.
+
 `run` composes the child command line as
 `<host> exec <install>/<entrypoint> <flag> <value>...` from the manifest's ordered
 argument descriptors plus the supplied inputs. Arguments go through
@@ -66,8 +69,8 @@ cannot select a different program.
 ### Exit codes
 
 - `0`: `resolve` printed a snapshot, or the child exited `0`.
-- `1`: resolver failure, including transport, integrity, install, lease, and
-  start failures.
+- `1`: resolver failure, including launch input refusal, transport, integrity,
+  install, lease, and start failures.
 - `2`: the command line was refused (unknown or repeated option, missing value,
   non-absolute path, missing required option).
 - any other value: the child's own exit status, reported unchanged. When the

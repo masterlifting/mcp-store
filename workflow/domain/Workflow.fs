@@ -2060,21 +2060,37 @@ module private ProfileSource =
                   SemanticGuidance = guidance }
         }
 
+let private profileFileSizeLimit = 262144
+
 // Focused acquisition boundary for one project profile: async read, then pure
 // JSON parse/validation. Expected absence/parse rejection stays typed.
-let private readProjectProfile (path: string) : Async<Result<string * ProfileOverlay, RuntimeError>> =
+let private readProjectProfile layer (path: string) : Async<Result<string * ProfileOverlay, RuntimeError>> =
     async {
         let! textResult =
             async {
                 try
-                    let! text = awaitOperational (File.ReadAllTextAsync path)
-                    return Ok text
+                    use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+                    let buffer = Array.zeroCreate<byte> (profileFileSizeLimit + 1)
+                    let mutable count = 0
+                    let mutable finished = false
+
+                    while count < buffer.Length && not finished do
+                        let! read = awaitOperational (stream.ReadAsync(buffer, count, buffer.Length - count))
+                        if read = 0 then finished <- true else count <- count + read
+
+                    if count > profileFileSizeLimit then
+                        return Error(InvalidInput $"{layer} profile '{path}' exceeds the {profileFileSizeLimit} byte limit")
+                    else
+                        use contents = new MemoryStream(buffer, 0, count)
+                        use reader = new StreamReader(contents, Encoding.UTF8, true)
+                        let! text = awaitOperational (reader.ReadToEndAsync())
+                        return Ok text
                 with
                 | :? OperationCanceledException as error -> return raise error
                 | :? IOException as error ->
-                    return Error(PersistenceFailure $"could not read project profile '{path}': {error.Message}")
+                    return Error(PersistenceFailure $"could not read {layer} profile '{path}': {error.Message}")
                 | :? UnauthorizedAccessException as error ->
-                    return Error(PersistenceFailure $"could not read project profile '{path}': {error.Message}")
+                    return Error(PersistenceFailure $"could not read {layer} profile '{path}': {error.Message}")
             }
 
         match textResult with
@@ -2088,11 +2104,11 @@ let private readProjectProfile (path: string) : Async<Result<string * ProfileOve
                 | Ok overlay -> return Ok(path, overlay)
             with
             | :? JsonException as error ->
-                return Error(InvalidInput $"project profile '{path}' is not valid JSON: {error.Message}")
+                return Error(InvalidInput $"{layer} profile '{path}' is not valid JSON: {error.Message}")
             | :? FormatException as error ->
-                return Error(PersistenceFailure $"could not parse project profile '{path}': {error.Message}")
+                return Error(PersistenceFailure $"could not parse {layer} profile '{path}': {error.Message}")
             | :? InvalidOperationException as error ->
-                return Error(PersistenceFailure $"could not parse project profile '{path}': {error.Message}")
+                return Error(PersistenceFailure $"could not parse {layer} profile '{path}': {error.Message}")
     }
 
 // Apply one layer in ordinal file order. Only the local directory is optional.
@@ -2120,7 +2136,8 @@ let private loadProfilesFrom directory origin isRequired profiles : Async<Result
             match filesResult with
             | Error error -> return Error error
             | Ok files ->
-                let! parsedResults = files |> List.map readProjectProfile |> Async.Sequential
+                let layer = if origin = Global then "runtime" else "project"
+                let! parsedResults = files |> List.map (readProjectProfile layer) |> Async.Sequential
 
                 match collectResults (List.ofArray parsedResults) with
                 | Error error -> return Error error

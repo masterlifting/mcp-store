@@ -11,6 +11,7 @@ Both directories use the same strict JSON and ordinal file order. An existing ID
 overlays its prior definition; a new ID introduces a definition. Duplicate IDs
 within a layer, malformed files and invalid overlays reject resolution. A missing
 local directory is optional; a configured runtime directory must exist.
+Each profile file in either layer is limited to 256 KiB (262144 bytes).
 Overlays retain absent sections, merge routing and structured policy under
 existing validation, and replace supplied nonempty semantic guidance fields.
 
