@@ -287,7 +287,7 @@ let command =
 
 // Standalone entry bridge: the only synchronous wait in this CLI's flow.
 match
-    execute
+    execute None
         (ApplyTask
             { Root = args.[0]
               TaskId = args.[1]

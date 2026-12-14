@@ -236,10 +236,10 @@ type ProfileDefinition =
       Policy: ProfilePolicy
       SemanticGuidance: SemanticGuidance }
 
-// Built-in profiles are compiled in; project profiles/overlays are discovered
-// from the project root. Origin records how the effective profile was formed.
+// Origin records how the effective profile was formed.
 type ProfileOrigin =
     | BuiltIn
+    | Global
     | Project
     | Overlay
 
@@ -1493,6 +1493,7 @@ let private builtinProfiles =
 let private profileOriginToString origin =
     match origin with
     | BuiltIn -> "builtIn"
+    | Global -> "global"
     | Project -> "project"
     | Overlay -> "overlay"
 
@@ -1795,9 +1796,7 @@ let private definitionFromOverlay (overlay: ProfileOverlay) =
 
     validateProfileDefinition definition
 
-// project profile files are strict JSON read from
-// <project-root>/.workflow/profiles. A file whose id matches an existing
-// shared profile is an overlay; an unknown id introduces a project profile.
+// Both external layers use the same strict profile JSON.
 module private ProfileSource =
     open System.Text.Json
 
@@ -2061,21 +2060,37 @@ module private ProfileSource =
                   SemanticGuidance = guidance }
         }
 
+let private profileFileSizeLimit = 262144
+
 // Focused acquisition boundary for one project profile: async read, then pure
 // JSON parse/validation. Expected absence/parse rejection stays typed.
-let private readProjectProfile (path: string) : Async<Result<string * ProfileOverlay, RuntimeError>> =
+let private readProjectProfile layer (path: string) : Async<Result<string * ProfileOverlay, RuntimeError>> =
     async {
         let! textResult =
             async {
                 try
-                    let! text = awaitOperational (File.ReadAllTextAsync path)
-                    return Ok text
+                    use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+                    let buffer = Array.zeroCreate<byte> (profileFileSizeLimit + 1)
+                    let mutable count = 0
+                    let mutable finished = false
+
+                    while count < buffer.Length && not finished do
+                        let! read = awaitOperational (stream.ReadAsync(buffer, count, buffer.Length - count))
+                        if read = 0 then finished <- true else count <- count + read
+
+                    if count > profileFileSizeLimit then
+                        return Error(InvalidInput $"{layer} profile '{path}' exceeds the {profileFileSizeLimit} byte limit")
+                    else
+                        use contents = new MemoryStream(buffer, 0, count)
+                        use reader = new StreamReader(contents, Encoding.UTF8, true)
+                        let! text = awaitOperational (reader.ReadToEndAsync())
+                        return Ok text
                 with
                 | :? OperationCanceledException as error -> return raise error
                 | :? IOException as error ->
-                    return Error(PersistenceFailure $"could not read project profile '{path}': {error.Message}")
+                    return Error(PersistenceFailure $"could not read {layer} profile '{path}': {error.Message}")
                 | :? UnauthorizedAccessException as error ->
-                    return Error(PersistenceFailure $"could not read project profile '{path}': {error.Message}")
+                    return Error(PersistenceFailure $"could not read {layer} profile '{path}': {error.Message}")
             }
 
         match textResult with
@@ -2089,23 +2104,21 @@ let private readProjectProfile (path: string) : Async<Result<string * ProfileOve
                 | Ok overlay -> return Ok(path, overlay)
             with
             | :? JsonException as error ->
-                return Error(InvalidInput $"project profile '{path}' is not valid JSON: {error.Message}")
+                return Error(InvalidInput $"{layer} profile '{path}' is not valid JSON: {error.Message}")
             | :? FormatException as error ->
-                return Error(PersistenceFailure $"could not parse project profile '{path}': {error.Message}")
+                return Error(PersistenceFailure $"could not parse {layer} profile '{path}': {error.Message}")
             | :? InvalidOperationException as error ->
-                return Error(PersistenceFailure $"could not parse project profile '{path}': {error.Message}")
+                return Error(PersistenceFailure $"could not parse {layer} profile '{path}': {error.Message}")
     }
 
-// deterministic ordinal file order. A missing directory means only
-// the compiled-in builtins are active. Malformed files, duplicate IDs, invalid
-// new profiles, and weakening same-ID overlays all fail resolution; the platform
-// composition.json is never consulted here.
-let resolveProfiles root : Async<Result<Map<string, EffectiveProfile>, RuntimeError>> =
+// Apply one layer in ordinal file order. Only the local directory is optional.
+let private loadProfilesFrom directory origin isRequired profiles : Async<Result<Map<string, EffectiveProfile>, RuntimeError>> =
     async {
-        let directory = Path.Combine(Path.GetFullPath root, ".workflow", "profiles")
-
         if not (Directory.Exists directory) then
-            return Ok builtinProfiles
+            if isRequired || File.Exists directory then
+                return Error(InvalidInput $"profile directory '{directory}' does not exist or is not a directory")
+            else
+                return Ok profiles
         else
             let filesResult =
                 try
@@ -2116,14 +2129,15 @@ let resolveProfiles root : Async<Result<Map<string, EffectiveProfile>, RuntimeEr
                     )
                 with
                 | :? IOException as error ->
-                    Error(PersistenceFailure $"could not enumerate project profiles: {error.Message}")
+                    Error(PersistenceFailure $"could not enumerate profiles in '{directory}': {error.Message}")
                 | :? UnauthorizedAccessException as error ->
-                    Error(PersistenceFailure $"could not enumerate project profiles: {error.Message}")
+                    Error(PersistenceFailure $"could not enumerate profiles in '{directory}': {error.Message}")
 
             match filesResult with
             | Error error -> return Error error
             | Ok files ->
-                let! parsedResults = files |> List.map readProjectProfile |> Async.Sequential
+                let layer = if origin = Global then "runtime" else "project"
+                let! parsedResults = files |> List.map (readProjectProfile layer) |> Async.Sequential
 
                 match collectResults (List.ofArray parsedResults) with
                 | Error error -> return Error error
@@ -2135,7 +2149,7 @@ let resolveProfiles root : Async<Result<Map<string, EffectiveProfile>, RuntimeEr
                         |> List.tryFind (fun (_, matches) -> matches.Length > 1)
 
                     match duplicate with
-                    | Some (id, _) -> return Error(InvalidInput $"duplicate project profile id '{id}'")
+                    | Some (id, _) -> return Error(InvalidInput $"duplicate profile id '{id}' in '{directory}'")
                     | None ->
                         // Pure deterministic overlay resolution over the acquired snapshots.
                         return
@@ -2151,9 +2165,23 @@ let resolveProfiles root : Async<Result<Map<string, EffectiveProfile>, RuntimeEr
                                             return Map.add overlay.Id (makeEffectiveProfile merged Overlay) current
                                         | None ->
                                             let! definition = definitionFromOverlay overlay
-                                            return Map.add overlay.Id (makeEffectiveProfile definition Project) current
+                                            return Map.add overlay.Id (makeEffectiveProfile definition origin) current
                                     })
-                                (Ok builtinProfiles)
+                                (Ok profiles)
+    }
+
+let resolveProfiles profilesDirectory root : Async<Result<Map<string, EffectiveProfile>, RuntimeError>> =
+    async {
+        let! shared =
+            match profilesDirectory with
+            | Some directory -> loadProfilesFrom directory Global true builtinProfiles
+            | None -> async { return Ok builtinProfiles }
+
+        match shared with
+        | Error error -> return Error error
+        | Ok profiles ->
+            let directory = Path.Combine(Path.GetFullPath root, ".workflow", "profiles")
+            return! loadProfilesFrom directory Project false profiles
     }
 
 let private nextGuardNumber (guards: Guard list) =
@@ -2325,30 +2353,39 @@ let effectiveCapabilities (profile: EffectiveProfile) (activated: string list) =
 
     (envelope.Required @ envelope.Default @ selected) |> List.distinct
 
-let renderProfile (profile: EffectiveProfile) =
+let profileSummary (profile: EffectiveProfile) =
+    let definition = profile.Definition
+    {| id = definition.Id
+       description = definition.Description
+       fingerprint = profile.Fingerprint
+       origin = profileOriginToString profile.Origin
+       routing = {| positive = definition.Routing.Positive; negative = definition.Routing.Negative |} |}
+
+let profileDetails (profile: EffectiveProfile) =
     let definition = profile.Definition
     let envelope = definition.CapabilityEnvelope
-
-    let idPrefix = definition.IdPrefix |> Option.defaultValue ""
-    let join values = String.concat ", " values
-
-    let lines =
-        [ $"id: {definition.Id}"
-          $"fingerprint: {profile.Fingerprint}"
-          $"origin: {profileOriginToString profile.Origin}"
-          $"description: {definition.Description}"
-          $"idPrefix: {idPrefix}"
-          $"routing.positive: {join definition.Routing.Positive}"
-          $"routing.negative: {join definition.Routing.Negative}"
-          $"capability.required: {join envelope.Required}"
-          $"capability.default: {join envelope.Default}"
-          $"capability.allowed: {join envelope.Allowed}"
-          $"guards: {definition.Policy.Guards.Length}"
-          $"requiredSections: {join definition.Policy.RequiredSections}" ]
-        @ (definition.Policy.Guards
-           |> List.map (fun guard -> $"guard {guard.Key}: {profileGuardSignature guard}"))
-
-    lines |> String.concat "\n"
+    let policy = definition.Policy
+    let guidance = definition.SemanticGuidance
+    {| summary = profileSummary profile
+       idPrefix = definition.IdPrefix |> Option.defaultValue null
+       capabilityEnvelope = {| required = envelope.Required; ``default`` = envelope.Default; allowed = envelope.Allowed |}
+       policy =
+           {| guards =
+                  policy.Guards
+                  |> List.map (fun guard ->
+                      {| key = guard.Key
+                         target = guardTargetToString guard.Target
+                         checkpoint = guardCheckpointToString guard.Checkpoint
+                         evidenceKind = evidenceKindToString guard.Requirement.Kind
+                         minimumCount = guard.Requirement.MinimumCount
+                         producerRole = guard.Requirement.ProducerRole |> Option.defaultValue null
+                         requireIndependentProducer = guard.Requirement.RequireIndependentProducer
+                         applicability = applicabilityToString guard.Applicability
+                         waiver = waiverToString guard.Waiver
+                         kind = guard.TaskKind |> Option.map kindToString |> Option.defaultValue null |})
+              requiredSections = policy.RequiredSections
+              roleDefaults = policy.RoleDefaults |> List.map (fun role -> {| purpose = role.Purpose; role = role.Role |}) |}
+       semanticGuidance = {| common = guidance.Common; research = guidance.Research; execution = guidance.Execution |} |}
 
 module private Dto =
     let private acceptanceDto (acceptance: Acceptance) =
@@ -7771,12 +7808,12 @@ let private persist root requestedId path (expectedBytes: byte array option) (cr
 
 // the caller may name an explicit active profile; an omitted profile
 // falls back to general and an unknown id fails before any sidecar is written.
-let createTaskWithProfile root profileId request : Async<Result<TaskModel, RuntimeError>> =
+let createTaskWithProfile profilesDirectory root profileId request : Async<Result<TaskModel, RuntimeError>> =
     async {
         match sidecarPath root request.Id with
         | Error error -> return Error error
         | Ok(path, taskDirectory) ->
-            let! profilesResult = resolveProfiles root
+            let! profilesResult = resolveProfiles profilesDirectory root
 
             match profilesResult with
             | Error error -> return Error error
@@ -7844,7 +7881,7 @@ let createTaskWithProfile root profileId request : Async<Result<TaskModel, Runti
                         | Error error -> return Error error
     }
 
-let createTask root request = createTaskWithProfile root None request
+let createTask profilesDirectory root request = createTaskWithProfile profilesDirectory root None request
 
 let getTask root id : Async<Result<TaskModel, RuntimeError>> =
     async {
@@ -7925,12 +7962,12 @@ let private decideWithObservation
                     return events
             })
 
-let private applyCore root id expectedRevision command (observer: PathObserver option) : Async<Result<TaskModel, RuntimeError>> =
+let private applyCore profilesDirectory root id expectedRevision command (observer: PathObserver option) : Async<Result<TaskModel, RuntimeError>> =
     async {
         match sidecarPath root id with
         | Error error -> return Error error
         | Ok(path, taskDirectory) ->
-            let! profilesResult = resolveProfiles root
+            let! profilesResult = resolveProfiles profilesDirectory root
 
             match profilesResult with
             | Error error -> return Error error
@@ -7978,14 +8015,15 @@ let private applyCore root id expectedRevision command (observer: PathObserver o
 // Ordinary CLI/model apply boundary. Invocation is Coordinator-only: there is no
 // authority parameter, receipt factory, or User ingress, so User-required
 // operations fail closed inside decide without a signed-attestation bridge.
-let applyTask root id expectedRevision command : Async<Result<TaskModel, RuntimeError>> =
-    applyCore root id expectedRevision command None
+let applyTask profilesDirectory root id expectedRevision command : Async<Result<TaskModel, RuntimeError>> =
+    applyCore profilesDirectory root id expectedRevision command None
 
-let internal applyObservedTask root id expectedRevision command (observer: PathObserver) =
-    applyCore root id expectedRevision command (Some observer)
+let internal applyObservedTask profilesDirectory root id expectedRevision command (observer: PathObserver) =
+    applyCore profilesDirectory root id expectedRevision command (Some observer)
 
 // Await confirmation outside the task lock so user interaction cannot hold synchronization resources.
 let internal applyTrustedTask
+    profilesDirectory
     root
     id
     expectedRevision
@@ -8002,7 +8040,7 @@ let internal applyTrustedTask
             let! prepared =
                 withExistingSidecar root taskDirectory path (fun () ->
                     async {
-                        let! profilesResult = resolveProfiles root
+                        let! profilesResult = resolveProfiles profilesDirectory root
 
                         match profilesResult with
                         | Error error -> return Error error
@@ -8050,7 +8088,7 @@ let internal applyTrustedTask
                     return!
                         withExistingSidecar root taskDirectory path (fun () ->
                             async {
-                                let! currentProfilesResult = resolveProfiles root
+                                let! currentProfilesResult = resolveProfiles profilesDirectory root
 
                                 match currentProfilesResult with
                                 | Error error -> return Error error
@@ -8093,12 +8131,12 @@ let internal applyTrustedTask
                             })
       }
 
-let validateTask root id : Async<Result<TaskModel, RuntimeError>> =
+let validateTask profilesDirectory root id : Async<Result<TaskModel, RuntimeError>> =
     async {
         match sidecarPath root id with
         | Error error -> return Error error
         | Ok(path, taskDirectory) ->
-            let! profilesResult = resolveProfiles root
+            let! profilesResult = resolveProfiles profilesDirectory root
 
             match profilesResult with
             | Error error -> return Error error
@@ -8220,13 +8258,13 @@ let private readyProjection (task: TaskModel) (offset: int) (limit: int) =
             null
     result
 
-let projectTask root id ready offset limit : Async<Result<JsonNode, RuntimeError>> =
+let projectTask profilesDirectory root id ready offset limit : Async<Result<JsonNode, RuntimeError>> =
     async {
         if offset < 0 then return Error(InvalidInput "offset must be non-negative")
         elif limit < 1 || limit > 100 then return Error(InvalidInput "limit must be between 1 and 100")
         else
             if ready then
-                let! loaded = validateTask root id
+                let! loaded = validateTask profilesDirectory root id
                 return loaded |> Result.map (fun task -> readyProjection task offset limit :> JsonNode)
             else
                 match sidecarPath root id with

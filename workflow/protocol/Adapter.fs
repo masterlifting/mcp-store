@@ -40,29 +40,30 @@ type Operation =
     | ApplyTask of ApplyOperation
     | ValidateTask of ValidateOperation
 
-let private applyObserved (request: ApplyOperation) =
-    applyObservedTask request.Root request.TaskId request.ExpectedStateRevision request.Command (WorkflowGit.observer request.Root)
+let private applyObserved profilesDirectory (request: ApplyOperation) =
+    applyObservedTask profilesDirectory request.Root request.TaskId request.ExpectedStateRevision request.Command (WorkflowGit.observer request.Root)
 
 // Effectful dispatch is asynchronous end-to-end; the transport host is the only
 // place that bridges this to its native Task-based loop.
-let execute operation : Async<Result<TaskModel, RuntimeError>> =
+let execute profilesDirectory operation : Async<Result<TaskModel, RuntimeError>> =
     match operation with
-    | CreateTask request -> createTaskWithProfile request.Root request.ProfileId request.Request
+    | CreateTask request -> createTaskWithProfile profilesDirectory request.Root request.ProfileId request.Request
     | GetTask request -> getTask request.Root request.TaskId
-    | ApplyTask request -> applyObserved request
-    | ValidateTask request -> validateTask request.Root request.TaskId
+    | ApplyTask request -> applyObserved profilesDirectory request
+    | ValidateTask request -> validateTask profilesDirectory request.Root request.TaskId
 
 let executeGet (request: GetOperation) =
     getTaskWithChecklistStatus request.Root request.TaskId (Some (WorkflowGit.observer request.Root))
 
 // Limiting prompts to canonical denials avoids changing routine Coordinator applies.
 let internal executeApplyWithTrustedConfirmation
+    profilesDirectory
     (request: ApplyOperation)
     (nativeConfirmationSupported: bool)
     (confirm: TrustedConfirmationCallback)
     : Async<Result<TaskModel, RuntimeError>> =
     async {
-        let! ordinary = applyObserved request
+        let! ordinary = applyObserved profilesDirectory request
 
         match ordinary with
         | Error(AuthorityDenied (metadata, _))
@@ -78,6 +79,7 @@ let internal executeApplyWithTrustedConfirmation
             else
                 return!
                     applyTrustedTask
+                        profilesDirectory
                         request.Root
                         request.TaskId
                         request.ExpectedStateRevision
@@ -86,8 +88,8 @@ let internal executeApplyWithTrustedConfirmation
         | result -> return result
     }
 
-let executeProjection (request: ProjectionOperation) =
-    projectTask request.Root request.TaskId request.Ready request.Offset request.Limit
+let executeProjection profilesDirectory (request: ProjectionOperation) =
+    projectTask profilesDirectory request.Root request.TaskId request.Ready request.Offset request.Limit
 
 let executeClean (request: CleanRequest) : Async<Result<CleanResult, RuntimeError>> =
     // Cleanup has an operation-specific result rather than a task snapshot.
