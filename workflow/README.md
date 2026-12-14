@@ -1,17 +1,23 @@
 # Mcp.Workflow producer
 
-`workflow/` owns the Workflow producer: the deterministic state machine, native
-stdio MCP host, and Workflow distribution. Downstream harnesses own their
-coordination and consumer pins. Project profiles and overlays live under
-`<project-root>/.workflow/profiles`. Only the neutral `general` profile is
-built in and it is the default. The entrypoint accepts no launch arguments and
-reads no launch artifact.
+`workflow/` owns the deterministic Workflow state machine, native stdio MCP host,
+and distribution. Consumers own coordination, profile content and pins.
 
-This breaks compatibility for records using the former built-in `software` or
-`harness` profiles: those IDs must resolve to consumer-supplied definitions. A
-file with one of those IDs is a complete project definition, not an overlay on
-removed content, so omitted fields default to empty instead of inheriting the
-former built-ins.
+## Profiles
+
+The registry resolves in order: built-in neutral `general` (default), an optional
+explicit runtime directory, then `<project-root>/.workflow/profiles/*.json`.
+Both directories use the same strict JSON and ordinal file order. An existing ID
+overlays its prior definition; a new ID introduces a definition. Duplicate IDs
+within a layer, malformed files and invalid overlays reject resolution. A missing
+local directory is optional; a configured runtime directory must exist.
+Overlays retain absent sections, merge routing and structured policy under
+existing validation, and replace supplied nonempty semantic guidance fields.
+
+`profile_list` takes `projectRoot` and returns compact effective summaries.
+`profile_get` additionally takes `profile` and returns the selected effective
+policy, capability envelope and semantic guidance. Both use the same resolver
+as strict task operations and do not mutate task state.
 
 Inspection and enforcement stay separate. `task_get` and `task_status` read a
 structurally valid record leniently, so a missing or drifted profile remains
@@ -358,6 +364,7 @@ The producer targets `net11.0`. Build, package gates and the no-automated-tests
 rule are in the repository `AGENTS.md`; the manual smoke is in
 [Verification.md](docs/Verification.md). The shared resolver
 (`infrastructure/resolver/README.md`) installs, verifies and launches the archive
-with `dotnet exec` and supplies no launch arguments: the entrypoint rejects any
-argument it receives. Consumers use the published immutable archive and verified
-pin, never producer source.
+with `dotnet exec <entry-dll> --profiles-directory <absolute-directory>`.
+The Resolver input is `profilesDirectory`, an existing absolute directory.
+Direct standalone execution may omit the flag. Consumers use the published
+immutable archive and verified pin, never producer source.

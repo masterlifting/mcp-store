@@ -62,7 +62,7 @@ let request =
           | values -> values }
 
 // Standalone entry bridge: the only synchronous wait in this CLI's flow.
-match execute (CreateTask { Root = root; ProfileId = profile; Request = request }) |> Async.RunSynchronously with
+match execute None (CreateTask { Root = root; ProfileId = profile; Request = request }) |> Async.RunSynchronously with
 | Ok task ->
     printfn "%s" (serialize task)
 | Error error ->

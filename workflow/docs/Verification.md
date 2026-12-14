@@ -25,10 +25,9 @@ directory you created when rolling back. Never remove or overwrite a
 pre-existing installation.
 
 Build from the repository into an isolated candidate directory; do not invoke
-release scripts. The entrypoint takes no launch artifact and accepts no
-arguments; consumer profile definitions needed by these checks go under the
-disposable project's `.workflow/profiles`, where `general` is built in and is the
-default.
+release scripts. Direct standalone execution may omit the explicit
+`--profiles-directory <existing absolute directory>` flag. Local profiles go
+under the disposable project's `.workflow/profiles`; `general` is the default.
 
 ```powershell
 $repo = 'D:\repos\private\mcp-store'
@@ -42,7 +41,7 @@ Pop-Location
 
 Configure an MCP client to launch the candidate with the disposable root as its
 working directory (the server trusts `Environment.CurrentDirectory` as the
-workspace boundary). The entrypoint accepts no launch arguments:
+workspace boundary). For standalone verification:
 
 ```text
 dotnet exec <absolute-candidate-path>/Mcp.Workflow.dll
@@ -60,7 +59,22 @@ be created with:
 ```
 
 Omit `profile` to use the default; to test a selected consumer profile, supply
-the exact ID of its definition under `.workflow/profiles`.
+the exact ID of a resolved definition.
+
+## Profile layers and discovery
+
+Use a disposable shared directory outside the projects with a profile
+`{"id":"example","description":"Shared example","semanticGuidance":{"common":"Shared guidance"}}`.
+Launch with `--profiles-directory <absolute-directory>` in two disposable
+workspaces. Call `profile_list` and `profile_get` for `example`; confirm matching
+fingerprints, selected guidance only in `profile_get`, and no per-project copy.
+Add `{"id":"example","semanticGuidance":{"common":"Local guidance"}}` and a new
+local profile to one root. Verify local-only IDs, retained shared description,
+replacement guidance, and fingerprint changes only in that root. Create a task
+using `example`; compare its fingerprint, validate and check readiness. Edit the
+profile and verify strict validation reports drift. Reject malformed files,
+duplicate IDs within either layer, and missing explicitly configured directories.
+Repeat standalone without the flag for `general` and project-only profiles.
 
 ## Compact projections
 

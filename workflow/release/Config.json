@@ -1,6 +1,6 @@
 {
   "componentId": "workflow",
-  "version": "8.0.0",
+  "version": "9.0.0",
   "entryDll": "Mcp.Workflow.dll",
   "publishedFiles": [
     "DiffPlex.dll",
@@ -12,5 +12,7 @@
     "ModelContextProtocol.Core.dll"
   ],
   "launchKind": "dotnet-exec",
-  "launchArguments": []
+  "launchArguments": [
+    { "flag": "--profiles-directory", "input": "profilesDirectory", "type": "absolute-directory" }
+  ]
 }
