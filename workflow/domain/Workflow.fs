@@ -6124,9 +6124,15 @@ module private Domain =
         | ReviewStale -> "changed"
 
     // A path stays in the remaining view until its current working-tree identity is reviewed and it is
-    // not divergent. Divergent covers index/working-tree and commits/working-tree divergence; other
-    // index/working-tree differences are documented limits, not hidden by this predicate.
+    // not divergent.
     let isRemaining (entry: ClassifiedChange) = entry.Review <> ReviewCurrent || entry.Divergent
+
+    // A path with an index or HEAD entry is divergent exactly when its index identity differs from the
+    // working-tree identity, so the next commit of the index would not contain the reviewed bytes. A path
+    // with neither entry has nothing in the index to disagree and is not divergent.
+    let isDivergent (change: ObservedChange) =
+        let absent = "absent"
+        (change.IndexId <> absent || change.HeadId <> absent) && change.IndexId <> change.Identity.ContentId
 
     // Review state is exact-identity per scope against the one latest reviewed identity of each path.
     let classifyChanges (tracking: ChangeTracking) (scope: EvidenceKind) (observation: ChangeObservation) : ChangeSummary =
@@ -6160,7 +6166,7 @@ module private Domain =
                   Review = review
                   DirtyAtBaseline = captured.IsSome
                   UnchangedSinceBaseline = unchanged
-                  Divergent = (change.Staged && change.Unstaged) || (change.Committed && change.HeadChanged) })
+                  Divergent = isDivergent change })
 
         let present = observation.Changes |> List.map (fun change -> change.Identity.Path) |> Set.ofList
 
