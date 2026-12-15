@@ -98,6 +98,52 @@ type EvidenceRequirement =
 // Content identity of one repository path: "<mode>:<oid>", or "absent".
 type FileIdentity = { Path: string; ContentId: string }
 
+// The latest reviewed identity of a changed path, one per evidence-kind scope and path.
+type ReviewedChange =
+    { ReviewScope: EvidenceKind
+      Identity: FileIdentity }
+
+// A path that was dirty when the baseline was captured, with its identities in the working
+// tree, the index and HEAD. Git cannot say whether the dirt belongs to the task.
+type DirtyPath =
+    { Identity: FileIdentity
+      IndexId: string
+      HeadId: string }
+
+// Captured once: the diff base (a commit or the computed empty tree), the paths that were
+// already dirty at capture, and the literal file paths added to the inventory.
+type ChangeBaseline =
+    { Base: string
+      BaseRef: string option
+      DirtyAtBaseline: DirtyPath list
+      Includes: string list }
+
+type ChangeTracking =
+    { Baseline: ChangeBaseline
+      Reviewed: ReviewedChange list }
+
+type ChangeBaselineRequest =
+    { BaseRef: string option
+      Includes: string list }
+
+type ReviewSubmission =
+    { ReviewScope: EvidenceKind
+      Items: FileIdentity list }
+
+// Git facts about one inventory path: its working-tree, index and HEAD identities and which comparisons contain it.
+type ObservedChange =
+    { Identity: FileIdentity
+      IndexId: string
+      HeadId: string
+      Staged: bool
+      Committed: bool
+      Unstaged: bool
+      HeadChanged: bool }
+
+type ChangeObservation =
+    { Changes: ObservedChange list
+      Excluded: string list }
+
 type ChecklistCriterion =
     { Id: string
       Text: string
@@ -510,7 +556,9 @@ type TaskModel =
       // in CompletionHistory so a reopen never deletes completion prose.
       TerminalHandoff: TerminalHandoff option
       CompletionHistory: TerminalHandoff list
-      Checklists: ChecklistRound list }
+      Checklists: ChecklistRound list
+      // Task-specific review facts Git cannot express; absent until a baseline is captured.
+      ChangeTracking: ChangeTracking option }
 
 type WorkItemCompletion =
     { Result: string
@@ -600,6 +648,11 @@ type TaskCommand =
     | RecordChecklistResults of ChecklistSubmission
     | ChecklistRegistered of ChecklistRound
     | ChecklistResultsRecorded of workItemId: string * mandate: EvidenceKind * results: ChecklistResult list
+    // Change tracking is observed through Git before it is decided, like checklist freshness.
+    | EstablishChangeBaseline of ChangeBaselineRequest
+    | ChangeBaselineEstablished of ChangeBaseline
+    | RecordReview of ReviewSubmission
+    | ReviewRecorded of recorded: ReviewedChange list * pruned: ReviewedChange list
 
 // Binding confirmation to command, revision, and requirement prevents reuse for another operation.
 type internal TrustedDecisionContext =
@@ -766,6 +819,25 @@ type ChecklistRoundDto =
       Criteria: ChecklistCriterionDto list
       Results: ChecklistResultDto list }
 
+type ReviewedChangeDto =
+    { ReviewScope: string
+      Identity: FileIdentityDto }
+
+type DirtyPathDto =
+    { Identity: FileIdentityDto
+      IndexId: string
+      HeadId: string }
+
+type ChangeBaselineDto =
+    { Base: string
+      BaseRef: string
+      DirtyAtBaseline: DirtyPathDto list
+      Includes: string list }
+
+type ChangeTrackingDto =
+    { Baseline: ChangeBaselineDto
+      Reviewed: ReviewedChangeDto list }
+
 type TaskDto =
     { Id: string
       Title: string
@@ -788,7 +860,8 @@ type TaskDto =
       WorkItems: WorkItemDto list
       TerminalHandoff: TerminalHandoffDto option
       CompletionHistory: TerminalHandoffDto list
-      Checklists: ChecklistRoundDto list }
+      Checklists: ChecklistRoundDto list
+      ChangeTracking: ChangeTrackingDto option }
 
 type CreateRequest =
     { Id: string
@@ -1258,6 +1331,101 @@ module internal ChecklistRules =
     let maxResults = 1000
     let maxBatch = 100
 
+[<RequireQualifiedAccess>]
+module internal ChangesCodes =
+    let invalid = "CHANGES_INVALID"
+    let invalidInclude = "CHANGES_INVALID_INCLUDE"
+    let invalidBaseRef = "CHANGES_INVALID_BASE_REF"
+    let baselineRequired = "CHANGES_BASELINE_REQUIRED"
+    let baselineExists = "CHANGES_BASELINE_EXISTS"
+    let unknownPath = "CHANGES_UNKNOWN_PATH"
+    let stale = "CHANGES_STALE"
+    let noop = "CHANGES_NOOP"
+    let limit = "CHANGES_LIMIT"
+    let inventoryTooLarge = "CHANGES_INVENTORY_TOO_LARGE"
+    let baselineTooLarge = "CHANGES_BASELINE_TOO_LARGE"
+    let observerUnavailable = "CHANGES_OBSERVER_UNAVAILABLE"
+    let gitFailed = "CHANGES_GIT_FAILED"
+    let gitTimeout = "CHANGES_GIT_TIMEOUT"
+    let gitUnavailable = "CHANGES_GIT_UNAVAILABLE"
+    let notRepository = "CHANGES_NOT_REPOSITORY"
+    let outputTooLarge = "CHANGES_OUTPUT_TOO_LARGE"
+    let ambiguous = "CHANGES_AMBIGUOUS"
+
+[<RequireQualifiedAccess>]
+module internal ChangesRules =
+    let maxIncludes = 32
+    let maxDirty = 200
+    let maxInventory = 1000
+    let maxReviewed = 2000
+    let maxReviewItems = 200
+    let maxBaseRefLength = 256
+    let maxPageLimit = 100
+
+// Name-based path rules shared by baseline validation and the Git observer. The secret filter is
+// a conservative name check, not a content scan: matching paths are never read, hashed or recorded.
+[<RequireQualifiedAccess>]
+module internal ChangePaths =
+    let private reservedDevices =
+        set [ "con"; "prn"; "aux"; "nul"; "com1"; "com2"; "com3"; "com4"; "com5"; "com6"; "com7"; "com8"; "com9"; "lpt1"; "lpt2"; "lpt3"; "lpt4"; "lpt5"; "lpt6"; "lpt7"; "lpt8"; "lpt9" ]
+
+    let private aliasCharacters = [| '<'; '>'; ':'; '"'; '|'; '?'; '*'; '\\' |]
+
+    let private aliasedSegment (segment: string) =
+        let stem = (segment.Split('.')[0]).TrimEnd(' ').ToLowerInvariant()
+
+        segment.IndexOfAny aliasCharacters >= 0
+        || segment.EndsWith('.')
+        || segment.EndsWith(' ')
+        || reservedDevices.Contains stem
+        // 8.3 short names (NAME~1) can alias another file on Windows.
+        || Regex.IsMatch(segment, "~[0-9]", RegexOptions.CultureInvariant)
+
+    // Applied on every platform so a persisted path means the same thing wherever it is read.
+    let safe (path: string) =
+        let segments = if isNull path then [||] else path.Split('/')
+
+        not (String.IsNullOrEmpty path)
+        && not (path.StartsWith '/')
+        && not (path |> Seq.exists Char.IsControl)
+        && segments
+           |> Array.forall (fun segment ->
+               segment <> ""
+               && segment <> "."
+               && segment <> ".."
+               && not (String.Equals(segment, RepositoryLayout.gitDirectory, StringComparison.OrdinalIgnoreCase))
+               && not (aliasedSegment segment))
+
+    let private secretDirectories =
+        set [ ".ssh"; ".gnupg"; ".aws"; ".kube"; ".azure"; "secret"; "secrets"; "credential"; "credentials" ]
+
+    let private secretNames =
+        set [ ".envrc"; ".netrc"; ".npmrc"; ".pypirc"; ".pgpass"; ".git-credentials"; "token"; "tokens"; "cookies"; "cookies.sqlite"; "logins.json"; "key3.db"; "key4.db"; "login data"; "web data"; "local state" ]
+
+    let private secretPrefixes =
+        [ ".env."; ".env_"; "id_rsa"; "id_dsa"; "id_ecdsa"; "id_ed25519"; "credential"; ".credential"; "secret"; ".secret"; "token."; "tokens."; ".token" ]
+
+    let private secretSuffixes =
+        [ ".env"; ".pem"; ".key"; ".p12"; ".pfx"; ".ppk"; ".jks"; ".keystore"; ".kdbx"; ".session"; ".token"; ".tokens"; ".secret"; ".secrets"; "_token"; "-token"; "_secret"; "-secret" ]
+
+    let private secretFragments =
+        [ "credential"; "private-key"; "private_key"; "privatekey"; "sessionstore"; "session-store"; "session_store" ]
+
+    let secretLike (path: string) =
+        let segments = path.ToLowerInvariant().Split('/')
+        let name = Array.last segments
+
+        segments |> Array.exists secretDirectories.Contains
+        || name = ".env"
+        || secretNames.Contains name
+        || secretPrefixes |> List.exists (fun prefix -> name.StartsWith(prefix, StringComparison.Ordinal))
+        || secretSuffixes |> List.exists (fun suffix -> name.EndsWith(suffix, StringComparison.Ordinal))
+        || secretFragments |> List.exists (fun fragment -> name.Contains(fragment, StringComparison.Ordinal))
+
+    // Discovered runtime state is never part of the inventory; only explicit includes reach it.
+    let runtimeState (path: string) =
+        String.Equals(path.Split('/')[0], RepositoryLayout.runtimeRoot, StringComparison.OrdinalIgnoreCase)
+
 // JSON property names and discriminator values shared by checklist rounds, file
 // identities and guard requirements.
 [<RequireQualifiedAccess>]
@@ -1280,6 +1448,16 @@ module internal WireKeys =
     let RecordedAt = "recordedAt"
     let CriterionId = "id"
     let Requirement = "requirement"
+    let ChangeTracking = "changeTracking"
+    let Baseline = "baseline"
+    let Base = "base"
+    let BaseRef = "baseRef"
+    let DirtyAtBaseline = "dirtyAtBaseline"
+    let IndexId = "indexId"
+    let HeadId = "headId"
+    let Includes = "includes"
+    let Reviewed = "reviewed"
+    let Scope = "scope"
 
     [<Literal>]
     let EvidenceRequired = "evidenceRequired"
@@ -2528,6 +2706,26 @@ module private Dto =
            Criteria = criteria
            Results = results }: ChecklistRoundDto)
 
+    let private fileIdentityDto (identity: FileIdentity) : FileIdentityDto =
+        { Path = identity.Path; ContentId = identity.ContentId }
+
+    let private changeTrackingDto (tracking: ChangeTracking) : ChangeTrackingDto =
+        let baseline = tracking.Baseline
+
+        { Baseline =
+            ({ Base = baseline.Base
+               BaseRef = baseline.BaseRef |> Option.defaultValue ""
+               DirtyAtBaseline =
+                baseline.DirtyAtBaseline
+                |> List.map (fun (entry: DirtyPath) ->
+                    ({ Identity = fileIdentityDto entry.Identity; IndexId = entry.IndexId; HeadId = entry.HeadId }: DirtyPathDto))
+               Includes = baseline.Includes }: ChangeBaselineDto)
+          Reviewed =
+            tracking.Reviewed
+            |> List.map (fun (entry: ReviewedChange) ->
+                ({ ReviewScope = evidenceKindToString entry.ReviewScope
+                   Identity = fileIdentityDto entry.Identity }: ReviewedChangeDto)) }
+
     let fromDomain (task: TaskModel) =
         { Id = task.Id
           Title = task.Title
@@ -2550,7 +2748,8 @@ module private Dto =
           WorkItems = task.WorkItems |> List.map workItemDto
           TerminalHandoff = task.TerminalHandoff |> Option.map handoffDto
           CompletionHistory = task.CompletionHistory |> List.map handoffDto
-          Checklists = task.Checklists |> List.map checklistDto }
+          Checklists = task.Checklists |> List.map checklistDto
+          ChangeTracking = task.ChangeTracking |> Option.map changeTrackingDto }
 
     let private writeString (writer: Utf8JsonWriter) (name: string) (value: string) =
         writer.WriteString(name, value)
@@ -2759,6 +2958,38 @@ module private Dto =
                 writer.WriteEndObject()
 
             writer.WriteEndArray()
+
+        match dto.ChangeTracking with
+        | None -> ()
+        | Some tracking ->
+            writer.WriteStartObject WireKeys.ChangeTracking
+            writer.WriteStartObject WireKeys.Baseline
+            writeString writer WireKeys.Base tracking.Baseline.Base
+            writeIfPresent WireKeys.BaseRef tracking.Baseline.BaseRef
+            writer.WriteStartArray WireKeys.DirtyAtBaseline
+
+            for entry in tracking.Baseline.DirtyAtBaseline do
+                writer.WriteStartObject()
+                writeString writer WireKeys.Path entry.Identity.Path
+                writeString writer WireKeys.ContentId entry.Identity.ContentId
+                writeString writer WireKeys.IndexId entry.IndexId
+                writeString writer WireKeys.HeadId entry.HeadId
+                writer.WriteEndObject()
+
+            writer.WriteEndArray()
+            writeStrings WireKeys.Includes tracking.Baseline.Includes
+            writer.WriteEndObject()
+            writer.WriteStartArray WireKeys.Reviewed
+
+            for entry in tracking.Reviewed do
+                writer.WriteStartObject()
+                writeString writer WireKeys.Scope entry.ReviewScope
+                writeString writer WireKeys.Path entry.Identity.Path
+                writeString writer WireKeys.ContentId entry.Identity.ContentId
+                writer.WriteEndObject()
+
+            writer.WriteEndArray()
+            writer.WriteEndObject()
 
         writer.WriteEndObject()
         writer.Flush()
@@ -3174,6 +3405,49 @@ module private Dto =
             return ({ WorkItemId = workItemId; Mandate = mandate; Criteria = criteria; Results = results }: ChecklistRoundDto)
         }
 
+    let private parseDirtyPath element : Result<DirtyPathDto, RuntimeError> =
+        result {
+            let! props = objectValue "dirty path" element
+            do! exactProperties "dirty path" [ WireKeys.Path; WireKeys.ContentId; WireKeys.IndexId; WireKeys.HeadId ] props
+            let! path = stringProperty WireKeys.Path props
+            let! contentId = stringProperty WireKeys.ContentId props
+            let! indexId = stringProperty WireKeys.IndexId props
+            let! headId = stringProperty WireKeys.HeadId props
+            return ({ Identity = { Path = path; ContentId = contentId }; IndexId = indexId; HeadId = headId }: DirtyPathDto)
+        }
+
+    let private parseChangeBaseline element : Result<ChangeBaselineDto, RuntimeError> =
+        result {
+            let! props = objectValue "change baseline" element
+            do! propertiesWithin "change baseline" [ WireKeys.Base; WireKeys.DirtyAtBaseline; WireKeys.Includes ] [ WireKeys.BaseRef ] props
+            let! baseOid = stringProperty WireKeys.Base props
+            let! baseRef = optionalStringProperty WireKeys.BaseRef props
+            let! dirtyJson = arrayProperty WireKeys.DirtyAtBaseline props
+            let! dirty = dirtyJson |> List.map parseDirtyPath |> collectResults
+            let! includes = stringsProperty WireKeys.Includes props
+            return ({ Base = baseOid; BaseRef = baseRef; DirtyAtBaseline = dirty; Includes = includes }: ChangeBaselineDto)
+        }
+
+    let private parseReviewedChange element : Result<ReviewedChangeDto, RuntimeError> =
+        result {
+            let! props = objectValue "reviewed change" element
+            do! exactProperties "reviewed change" [ WireKeys.Scope; WireKeys.Path; WireKeys.ContentId ] props
+            let! scope = stringProperty WireKeys.Scope props
+            let! path = stringProperty WireKeys.Path props
+            let! contentId = stringProperty WireKeys.ContentId props
+            return ({ ReviewScope = scope; Identity = { Path = path; ContentId = contentId } }: ReviewedChangeDto)
+        }
+
+    let private parseChangeTracking element : Result<ChangeTrackingDto, RuntimeError> =
+        result {
+            let! props = objectValue "change tracking" element
+            do! exactProperties "change tracking" [ WireKeys.Baseline; WireKeys.Reviewed ] props
+            let! baseline = parseChangeBaseline (property WireKeys.Baseline props)
+            let! reviewedJson = arrayProperty WireKeys.Reviewed props
+            let! reviewed = reviewedJson |> List.map parseReviewedChange |> collectResults
+            return ({ Baseline = baseline; Reviewed = reviewed }: ChangeTrackingDto)
+        }
+
     let private parseTask (json: string) =
         try
             use document = JsonDocument.Parse(json, JsonDocumentOptions(CommentHandling = JsonCommentHandling.Disallow, AllowTrailingCommas = false))
@@ -3186,7 +3460,7 @@ module private Dto =
                           "objective"; "scope"; "nonGoals"; "contractFingerprint";
                           "contractRevision"; "stateRevision"; "evidence"; "acceptanceCriteria";
                           "guards"; "profileGuardKeys"; "decisions"; "questions"; "workItems"; "completionHistory" ]
-                        [ "terminalHandoff"; WireKeys.Checklists ]
+                        [ "terminalHandoff"; WireKeys.Checklists; WireKeys.ChangeTracking ]
                         props
                 let! id = stringProperty "id" props
                 let! title = stringProperty "title" props
@@ -3220,6 +3494,10 @@ module private Dto =
                     | Some value when value.ValueKind <> JsonValueKind.Array ->
                         Error (InvalidInput $"property '{WireKeys.Checklists}' must be an array")
                     | Some value -> value.EnumerateArray() |> Seq.toList |> List.map parseChecklistRound |> collectResults
+                let! changeTracking =
+                    match tryProperty WireKeys.ChangeTracking props with
+                    | None -> Ok None
+                    | Some element -> parseChangeTracking element |> Result.map Some
                 let! evidence = evidenceJson |> List.map parseEvidence |> collectResults
                 let! acceptanceCriteria = acceptanceJson |> List.map parseAcceptance |> collectResults
                 let! guards = guardsJson |> List.map parseGuard |> collectResults
@@ -3248,7 +3526,8 @@ module private Dto =
                       WorkItems = workItems
                       TerminalHandoff = terminalHandoff
                       CompletionHistory = completionHistory
-                      Checklists = checklists }
+                      Checklists = checklists
+                      ChangeTracking = changeTracking }
             }
         with
         | :? JsonException as error -> Error (InvalidInput $"invalid JSON: {error.Message}")
@@ -4408,6 +4687,92 @@ module private Domain =
             return ({ Path = path; ContentId = dto.ContentId }: FileIdentity)
         }
 
+    // Change-tracking includes are literal file paths: the checklist path grammar plus the
+    // platform-alias and secret-name rules. Directories are refused by the Git observer.
+    let private normalizeChangeInclude (taskIdText: string) (value: string) : Result<string, RuntimeError> =
+        let invalid reason = Error(codedInput ChangesCodes.invalidInclude $"'{value}' {reason}")
+
+        if value.EndsWith('/') || value.EndsWith('\\') then
+            invalid "must name a file, not a directory"
+        else
+            match normalizeIncludePath taskIdText value with
+            | Error(InvalidInput message) ->
+                Error(InvalidInput(message.Replace(ChecklistCodes.invalidInclude, ChangesCodes.invalidInclude)))
+            | Error error -> Error error
+            | Ok path when not (ChangePaths.safe path) -> invalid "is not a safe repository-relative file path"
+            | Ok path when ChangePaths.secretLike path -> invalid "names a secret-like path and cannot be included"
+            | Ok path -> Ok path
+
+    let private validBaseRef (value: string) =
+        not (String.IsNullOrWhiteSpace value)
+        && value.Length <= ChangesRules.maxBaseRefLength
+        && not (value.StartsWith '-')
+        && not (value |> Seq.exists (fun character -> Char.IsWhiteSpace character || Char.IsControl character))
+
+    let private changeIdentityFromDto (dto: FileIdentityDto) : Result<FileIdentity, RuntimeError> =
+        result {
+            if not (ChangePaths.safe dto.Path) || ChangePaths.secretLike dto.Path then
+                return! Error(InvalidInput $"change tracking path '{dto.Path}' is not an allowed repository-relative path")
+
+            return! fileIdentityFromDto dto
+        }
+
+    let private changeTrackingFromDto (taskIdText: string) (dto: ChangeTrackingDto) : Result<ChangeTracking, RuntimeError> =
+        result {
+            let baseline = dto.Baseline
+
+            if not (commitIdRegex.IsMatch baseline.Base) then
+                return! Error(InvalidInput "change baseline base must be a full lowercase object id")
+
+            let! baseRef =
+                if baseline.BaseRef = "" then Ok None
+                elif validBaseRef baseline.BaseRef then Ok(Some baseline.BaseRef)
+                else Error(InvalidInput "change baseline baseRef is invalid")
+
+            let! dirty =
+                baseline.DirtyAtBaseline
+                |> List.map (fun entry ->
+                    result {
+                        let! identity = changeIdentityFromDto entry.Identity
+
+                        if not (validContentId entry.IndexId) || not (validContentId entry.HeadId) then
+                            return! Error(InvalidInput $"dirty-at-baseline path '{entry.Identity.Path}' has an invalid indexId or headId")
+
+                        return ({ Identity = identity; IndexId = entry.IndexId; HeadId = entry.HeadId }: DirtyPath)
+                    })
+                |> collectResults
+
+            if dirty.Length > ChangesRules.maxDirty || not (allDistinct (dirty |> List.map _.Identity.Path)) then
+                return! Error(InvalidInput $"change baseline dirty-at-baseline paths must be unique and at most {ChangesRules.maxDirty}")
+
+            if baseline.Includes.Length > ChangesRules.maxIncludes then
+                return! Error(InvalidInput $"change baseline includes must not exceed {ChangesRules.maxIncludes}")
+
+            let! includes = baseline.Includes |> List.map (normalizeChangeInclude taskIdText) |> collectResults
+
+            if includes <> baseline.Includes || not (allDistinct includes) then
+                return! Error(InvalidInput "change baseline includes must be normalized and unique")
+
+            let! reviewed =
+                dto.Reviewed
+                |> List.map (fun entry ->
+                    result {
+                        let! scope = parseEvidenceKind entry.ReviewScope
+                        let! identity = changeIdentityFromDto entry.Identity
+                        return ({ ReviewScope = scope; Identity = identity }: ReviewedChange)
+                    })
+                |> collectResults
+
+            let reviewedKeys = reviewed |> List.map (fun entry -> evidenceKindToString entry.ReviewScope, entry.Identity.Path)
+
+            if reviewed.Length > ChangesRules.maxReviewed || not (allDistinct reviewedKeys) then
+                return! Error(InvalidInput $"reviewed changes must be unique per scope and path and at most {ChangesRules.maxReviewed}")
+
+            return
+                ({ Baseline = ({ Base = baseline.Base; BaseRef = baseRef; DirtyAtBaseline = dirty; Includes = includes }: ChangeBaseline)
+                   Reviewed = reviewed }: ChangeTracking)
+        }
+
 
     let private checklistFromDto (taskIdText: string) (dto: ChecklistRoundDto) : Result<ChecklistRound, RuntimeError> =
         result {
@@ -4539,6 +4904,10 @@ module private Domain =
                 | Some handoff -> handoffFromDto handoff |> Result.map Some
             let! completionHistory = dto.CompletionHistory |> List.map handoffFromDto |> collectResults
             let! checklists = dto.Checklists |> List.map (checklistFromDto id) |> collectResults
+            let! changeTracking =
+                match dto.ChangeTracking with
+                | None -> Ok None
+                | Some tracking -> changeTrackingFromDto id tracking |> Result.map Some
             if acceptanceCriteria.IsEmpty then
                 return! Error (InvalidInput "a task requires at least one Acceptance Criterion")
             if workItems.IsEmpty then
@@ -4649,7 +5018,8 @@ module private Domain =
                   WorkItems = workItems
                   TerminalHandoff = terminalHandoff
                   CompletionHistory = completionHistory
-                  Checklists = checklists }
+                  Checklists = checklists
+                  ChangeTracking = changeTracking }
 
             do! validateDecisionGraph task
             return task
@@ -4740,7 +5110,8 @@ module private Domain =
                   WorkItems = workItems
                   TerminalHandoff = None
                   CompletionHistory = []
-                  Checklists = [] }
+                  Checklists = []
+                  ChangeTracking = None }
 
             do! validateDecisionGraph task
             return task
@@ -5589,12 +5960,227 @@ module private Domain =
 
     // Adapter-captured facts are supplied beside the command, never inside it.
     type Observed =
-        { Files: FileIdentity list option }
+        { Files: FileIdentity list option
+          Baseline: ChangeBaseline option
+          Changes: ChangeObservation option }
 
-    let unobserved = { Files = None }
+    let unobserved = { Files = None; Baseline = None; Changes = None }
 
     let observerRequired =
         codedTransition ChecklistCodes.observerUnavailable "this command needs a repository observation that was not provided"
+
+    let changesObserverRequired =
+        codedTransition ChangesCodes.observerUnavailable "this command needs a repository observation that was not provided"
+
+    // Once the contract is baselined or work has left pending, an unqualified HEAD would hide earlier changes.
+    let private baselineMandatory (task: TaskModel) =
+        contractStateOf task = Baselined
+        || flattenItems task.WorkItems |> List.exists (fun item -> item.State <> PendingWork)
+
+    // Runs before any repository observation so an invalid request never reaches Git.
+    let validateBaselineRequest (task: TaskModel) (request: ChangeBaselineRequest) : Result<ChangeBaselineRequest, RuntimeError> =
+        result {
+            if not (isTaskOpen task) then
+                return! Error(codedTransition ChangesCodes.invalid "task is not open")
+
+            if task.ChangeTracking.IsSome then
+                return! Error(codedTransition ChangesCodes.baselineExists "a change baseline is already captured; it cannot be reset or extended")
+
+            let! baseRef =
+                match request.BaseRef with
+                | None when baselineMandatory task ->
+                    Error(codedInput ChangesCodes.invalidBaseRef "baseRef is required once the contract is baselined or a WorkItem has left pending")
+                | None -> Ok None
+                | Some value when validBaseRef value -> Ok(Some value)
+                | Some _ ->
+                    Error(codedInput ChangesCodes.invalidBaseRef $"baseRef must be 1..{ChangesRules.maxBaseRefLength} characters without whitespace, control characters or a leading '-'")
+
+            if request.Includes.Length > ChangesRules.maxIncludes then
+                return! Error(codedInput ChangesCodes.invalidInclude $"at most {ChangesRules.maxIncludes} includes are allowed")
+
+            let! includes = request.Includes |> List.map (normalizeChangeInclude task.Id) |> collectResults
+
+            if not (allDistinct includes) then
+                return! Error(codedInput ChangesCodes.invalidInclude "includes must be unique")
+
+            return ({ BaseRef = baseRef; Includes = ordinalSorted includes }: ChangeBaselineRequest)
+        }
+
+    let private decideEstablishChangeBaseline (task: TaskModel) (observed: Observed) (request: ChangeBaselineRequest) =
+        result {
+            let! normalized = validateBaselineRequest task request
+
+            let! baseline =
+                match observed.Baseline with
+                | Some baseline -> Ok baseline
+                | None -> Error changesObserverRequired
+
+            if baseline.BaseRef <> normalized.BaseRef || baseline.Includes <> normalized.Includes then
+                return! Error(codedTransition ChangesCodes.stale "the captured baseline does not match the request")
+
+            if not (commitIdRegex.IsMatch baseline.Base) || baseline.DirtyAtBaseline.Length > ChangesRules.maxDirty then
+                return! Error(codedTransition ChangesCodes.invalid "the captured baseline is not valid")
+
+            return [ ChangeBaselineEstablished baseline ]
+        }
+        |> Result.mapError List.singleton
+
+    let private reviewKey (entry: ReviewedChange) = evidenceKindToString entry.ReviewScope, entry.Identity.Path
+
+    // One entry per scope and path: a replaced identity keeps its position, new ones are appended.
+    let mergeReviews (existing: ReviewedChange list) (recorded: ReviewedChange list) (pruned: ReviewedChange list) : ReviewedChange list =
+        let dropped = pruned |> List.map reviewKey |> Set.ofList
+        let latest = recorded |> List.map (fun entry -> reviewKey entry, entry) |> Map.ofList
+        let kept = existing |> List.filter (fun entry -> not (dropped.Contains(reviewKey entry)))
+        let keptKeys = kept |> List.map reviewKey |> Set.ofList
+
+        (kept |> List.map (fun entry -> latest |> Map.tryFind (reviewKey entry) |> Option.defaultValue entry))
+        @ (recorded |> List.filter (fun entry -> not (keptKeys.Contains(reviewKey entry))))
+
+    let private decideRecordReview (task: TaskModel) (observed: Observed) (submission: ReviewSubmission) =
+        result {
+            if not (isTaskOpen task) then
+                return! Error(codedTransition ChangesCodes.invalid "task is not open")
+
+            let! tracking =
+                match task.ChangeTracking with
+                | Some tracking -> Ok tracking
+                | None -> Error(codedTransition ChangesCodes.baselineRequired "establish a change baseline before recording a review")
+
+            if submission.Items.IsEmpty || submission.Items.Length > ChangesRules.maxReviewItems then
+                return! Error(codedInput ChangesCodes.invalid $"items must contain 1..{ChangesRules.maxReviewItems} entries")
+
+            if not (allDistinct (submission.Items |> List.map _.Path)) then
+                return! Error(codedInput ChangesCodes.invalid "item paths must be unique within one call")
+
+            if submission.Items |> List.exists (fun item -> not (ChangePaths.safe item.Path) || not (validContentId item.ContentId)) then
+                return! Error(codedInput ChangesCodes.invalid "every item needs a safe repository-relative path and a valid contentId")
+
+            let! observation =
+                match observed.Changes with
+                | Some observation -> Ok observation
+                | None -> Error changesObserverRequired
+
+            let current =
+                observation.Changes
+                |> List.map (fun change -> change.Identity.Path, change.Identity.ContentId)
+                |> Map.ofList
+
+            let! _ =
+                submission.Items
+                |> List.map (fun item ->
+                    match Map.tryFind item.Path current with
+                    | None -> Error(codedInput ChangesCodes.unknownPath $"'{item.Path}' is not in the current change inventory")
+                    | Some live when live <> item.ContentId ->
+                        Error(codedTransition ChangesCodes.stale $"'{item.Path}' changed since it was reviewed; list the changes again")
+                    | Some _ -> Ok())
+                |> collectResults
+
+            let latest = tracking.Reviewed |> List.map (fun entry -> reviewKey entry, entry.Identity.ContentId) |> Map.ofList
+
+            let fresh =
+                submission.Items
+                |> List.map (fun item -> ({ ReviewScope = submission.ReviewScope; Identity = item }: ReviewedChange))
+                |> List.filter (fun entry -> Map.tryFind (reviewKey entry) latest <> Some entry.Identity.ContentId)
+
+            if fresh.IsEmpty then
+                return! Error(codedTransition ChangesCodes.noop "every item is already the latest reviewed identity for this scope; nothing changed")
+
+            // Entries for paths that left the inventory are dropped, so history alone can never exhaust the limit.
+            let present = observation.Changes |> List.map (fun change -> change.Identity.Path) |> Set.ofList
+            let pruned = tracking.Reviewed |> List.filter (fun entry -> not (present.Contains entry.Identity.Path))
+
+            if (mergeReviews tracking.Reviewed fresh pruned).Length > ChangesRules.maxReviewed then
+                return! Error(codedTransition ChangesCodes.limit $"at most {ChangesRules.maxReviewed} active scope and path identities are retained")
+
+            return [ ReviewRecorded(fresh, pruned) ]
+        }
+        |> Result.mapError List.singleton
+
+    type ReviewState =
+        | ReviewCurrent
+        | ReviewNew
+        | ReviewStale
+
+    // Attribution (dirty at baseline) and divergence are independent: a path dirty at baseline may belong
+    // to the task, and divergence is a property of the current repository state alone.
+    type ClassifiedChange =
+        { Change: ObservedChange
+          Review: ReviewState
+          DirtyAtBaseline: bool
+          UnchangedSinceBaseline: bool
+          Divergent: bool }
+
+    type ChangeSummary =
+        { Entries: ClassifiedChange list
+          Removed: string list
+          Excluded: string list
+          Fingerprint: string }
+
+    let reviewStateName state =
+        match state with
+        | ReviewCurrent -> "reviewed"
+        | ReviewNew -> "new"
+        | ReviewStale -> "changed"
+
+    // A path stays in the remaining view until its current working-tree identity is reviewed and it is
+    // not divergent. Divergent covers index/working-tree and commits/working-tree divergence; other
+    // index/working-tree differences are documented limits, not hidden by this predicate.
+    let isRemaining (entry: ClassifiedChange) = entry.Review <> ReviewCurrent || entry.Divergent
+
+    // Review state is exact-identity per scope against the one latest reviewed identity of each path.
+    let classifyChanges (tracking: ChangeTracking) (scope: EvidenceKind) (observation: ChangeObservation) : ChangeSummary =
+        let recorded =
+            tracking.Reviewed
+            |> List.filter (fun entry -> entry.ReviewScope = scope)
+            |> List.map (fun entry -> entry.Identity.Path, entry.Identity.ContentId)
+            |> Map.ofList
+
+        let dirty = tracking.Baseline.DirtyAtBaseline |> List.map (fun entry -> entry.Identity.Path, entry) |> Map.ofList
+
+        let entries =
+            observation.Changes
+            |> List.map (fun change ->
+                let identity = change.Identity
+
+                let review =
+                    match Map.tryFind identity.Path recorded with
+                    | None -> ReviewNew
+                    | Some contentId when contentId = identity.ContentId -> ReviewCurrent
+                    | Some _ -> ReviewStale
+
+                let captured = Map.tryFind identity.Path dirty
+
+                let unchanged =
+                    captured
+                    |> Option.exists (fun entry ->
+                        entry.Identity.ContentId = identity.ContentId && entry.IndexId = change.IndexId && entry.HeadId = change.HeadId)
+
+                { Change = change
+                  Review = review
+                  DirtyAtBaseline = captured.IsSome
+                  UnchangedSinceBaseline = unchanged
+                  Divergent = (change.Staged && change.Unstaged) || (change.Committed && change.HeadChanged) })
+
+        let present = observation.Changes |> List.map (fun change -> change.Identity.Path) |> Set.ofList
+
+        let flags (change: ObservedChange) =
+            [ change.Staged; change.Committed; change.Unstaged; change.HeadChanged ]
+            |> List.map (fun flag -> if flag then "1" else "0")
+            |> String.concat ""
+
+        { Entries = entries
+          Removed = recorded |> Map.keys |> Seq.filter (present.Contains >> not) |> Seq.toList |> ordinalSorted
+          Excluded = observation.Excluded
+          Fingerprint =
+            canonicalHash (
+                [ "changes"; tracking.Baseline.Base ]
+                @ counted (
+                    observation.Changes
+                    |> List.collect (fun change -> [ change.Identity.Path; change.Identity.ContentId; change.IndexId; change.HeadId; flags change ])
+                )
+                @ counted observation.Excluded
+            ) }
 
     let private evidenceKindOf (task: TaskModel) (reference: string) =
         task.Evidence
@@ -6383,8 +6969,12 @@ module private Domain =
                         Ok [ CompleteTask validHandoff ]
         | RegisterChecklist registration -> decideRegisterChecklist task registration
         | RecordChecklistResults submission -> decideRecordChecklistResults now task observed submission
+        | EstablishChangeBaseline request -> decideEstablishChangeBaseline task observed request
+        | RecordReview submission -> decideRecordReview task observed submission
         | ChecklistRegistered _
-        | ChecklistResultsRecorded _ ->
+        | ChecklistResultsRecorded _
+        | ChangeBaselineEstablished _
+        | ReviewRecorded _ ->
             Error [ InvalidInput "internal events are produced by decide and cannot be applied as commands" ]
 
     // the registry is required for reclassification and profile
@@ -6866,6 +7456,17 @@ module private Domain =
                 | RecordChecklistResults _ ->
                     // Command-only forms; decide always normalizes them into events.
                     current
+                | EstablishChangeBaseline _
+                | RecordReview _ ->
+                    // Command-only forms; decide always normalizes them into events.
+                    current
+                | ChangeBaselineEstablished baseline ->
+                    { current with ChangeTracking = Some({ Baseline = baseline; Reviewed = [] }: ChangeTracking) }
+                | ReviewRecorded (recorded, pruned) ->
+                    { current with
+                        ChangeTracking =
+                            current.ChangeTracking
+                            |> Option.map (fun tracking -> { tracking with Reviewed = mergeReviews tracking.Reviewed recorded pruned }) }
                 | ChecklistRegistered round -> { current with Checklists = current.Checklists @ [ round ] }
                 | ChecklistResultsRecorded (workItemId, mandate, results) ->
                     let target =
@@ -7893,7 +8494,9 @@ let getTask root id : Async<Result<TaskModel, RuntimeError>> =
 
 // Adapter-side repository facts. Identify returns current identities of declared paths.
 type internal PathObserver =
-    { Identify: string list -> Async<Result<FileIdentity list, RuntimeError>> }
+    { Identify: string list -> Async<Result<FileIdentity list, RuntimeError>>
+      CaptureBaseline: ChangeBaselineRequest -> Async<Result<ChangeBaseline, RuntimeError>>
+      ObserveChanges: ChangeBaseline -> Async<Result<ChangeObservation, RuntimeError>> }
 
 let internal getTaskWithChecklistStatus root id (observer: PathObserver option) : Async<Result<TaskModel * ChecklistRoundStatus list, RuntimeError>> =
     async {
@@ -7947,9 +8550,45 @@ let private decideWithObservation
 
     let paths = Domain.checklistPathsNeeded task command
 
-    if paths.IsEmpty then
-        decideWithFiles None
-    else
+    let changesStale =
+        codedTransition ChangesCodes.stale "the repository changed while the command ran; list the changes again and retry"
+
+    let withChangesObserver (observe: PathObserver -> Async<Result<'a, RuntimeError list>>) =
+        match observer with
+        | Some active -> observe active
+        | None -> async { return Error [ Domain.changesObserverRequired ] }
+
+    match command with
+    | EstablishChangeBaseline request ->
+        match Domain.validateBaselineRequest task request with
+        | Error error -> async { return Error [ error ] }
+        | Ok normalized ->
+            withChangesObserver (fun active ->
+                asyncResult {
+                    let! before = lifted (active.CaptureBaseline normalized)
+                    let! events = async { return decide { Domain.unobserved with Baseline = Some before } }
+                    let! after = lifted (active.CaptureBaseline normalized)
+
+                    if after <> before then return! Error [ changesStale ] else return events
+                })
+    | RecordReview submission when isTaskOpen task && task.ChangeTracking.IsSome ->
+        let baseline = task.ChangeTracking.Value.Baseline
+
+        // Only the submitted paths must hold still; unrelated edits do not invalidate the call.
+        let relevant (observation: ChangeObservation) =
+            let byPath = observation.Changes |> List.map (fun change -> change.Identity.Path, change) |> Map.ofList
+            submission.Items |> List.map (fun item -> Map.tryFind item.Path byPath)
+
+        withChangesObserver (fun active ->
+            asyncResult {
+                let! before = lifted (active.ObserveChanges baseline)
+                let! events = async { return decide { Domain.unobserved with Changes = Some before } }
+                let! after = lifted (active.ObserveChanges baseline)
+
+                if relevant after <> relevant before then return! Error [ changesStale ] else return events
+            })
+    | _ when paths.IsEmpty -> decideWithFiles None
+    | _ ->
         withObserver (fun active ->
             asyncResult {
                 let! before = lifted (active.Identify paths)
@@ -8283,6 +8922,127 @@ let private jsonObject (members: (string * JsonNode) list) =
     let node = JsonObject()
     members |> List.iter (fun (name, value) -> node[name] <- value)
     node :> JsonNode
+
+let private nullableString (value: string option) : JsonNode =
+    match value with
+    | Some text -> projectionNode text
+    | None -> null
+
+let private changeRelations (change: ObservedChange) =
+    [ if change.Committed then "committed"
+      if change.Staged then "staged"
+      if change.Unstaged then "unstaged" ]
+
+let private changesProjection
+    (task: TaskModel)
+    (tracking: ChangeTracking)
+    (scope: EvidenceKind)
+    (summary: Domain.ChangeSummary)
+    (viewAll: bool)
+    (offset: int)
+    (limit: int)
+    : JsonNode =
+    let entries = summary.Entries
+
+    let count (predicate: Domain.ClassifiedChange -> bool) = entries |> List.filter predicate |> List.length
+
+    let counts =
+        jsonObject
+            [ "total", projectionNode entries.Length
+              "reviewed", projectionNode (count (fun entry -> entry.Review = Domain.ReviewCurrent))
+              "new", projectionNode (count (fun entry -> entry.Review = Domain.ReviewNew))
+              "changed", projectionNode (count (fun entry -> entry.Review = Domain.ReviewStale))
+              "removed", projectionNode summary.Removed.Length
+              "remaining", projectionNode (count Domain.isRemaining)
+              "dirtyAtBaseline", projectionNode (count (fun entry -> entry.DirtyAtBaseline))
+              "unchangedSinceBaseline", projectionNode (count (fun entry -> entry.UnchangedSinceBaseline))
+              "divergent", projectionNode (count (fun entry -> entry.Divergent))
+              "excluded", projectionNode summary.Excluded.Length ]
+
+    let itemNode (entry: Domain.ClassifiedChange) =
+        jsonObject
+            [ "path", projectionNode entry.Change.Identity.Path
+              "contentId", projectionNode entry.Change.Identity.ContentId
+              "indexId", projectionNode entry.Change.IndexId
+              "state", projectionNode (Domain.reviewStateName entry.Review)
+              "dirtyAtBaseline", projectionNode entry.DirtyAtBaseline
+              "unchangedSinceBaseline", projectionNode entry.UnchangedSinceBaseline
+              "divergent", projectionNode entry.Divergent
+              "changes", jsonStrings (changeRelations entry.Change) ]
+
+    let removedNode (path: string) =
+        jsonObject [ "path", projectionNode path; "state", projectionNode "removed" ]
+
+    // The remaining view omits reviewed paths without divergence and removed records.
+    let sequence =
+        (entries
+         |> List.filter (fun entry -> viewAll || Domain.isRemaining entry)
+         |> List.map itemNode)
+        @ (if viewAll then summary.Removed |> List.map removedNode else [])
+
+    let total = sequence.Length
+    let page = if offset >= total then [] else sequence |> List.skip offset |> List.truncate limit
+    let baseline = tracking.Baseline
+
+    let baselineNode =
+        jsonObject
+            [ "base", projectionNode baseline.Base
+              "baseRef", nullableString baseline.BaseRef
+              "includes", jsonStrings baseline.Includes
+              "capturedDirty", projectionNode baseline.DirtyAtBaseline.Length ]
+
+    let nextOffset: JsonNode =
+        if page.Length > 0 && offset + page.Length < total then projectionNode (offset + page.Length) else null
+
+    jsonObject
+        [ "taskId", projectionNode task.Id
+          "stateRevision", projectionNode task.StateRevision
+          "scope", projectionNode (evidenceKindToString scope)
+          "view", projectionNode (if viewAll then "all" else "remaining")
+          "baseline", baselineNode
+          "counts", counts
+          "inventoryFingerprint", projectionNode summary.Fingerprint
+          "excluded", jsonStrings (summary.Excluded |> List.truncate 50)
+          "items", (JsonArray(page |> List.toArray) :> JsonNode)
+          "total", projectionNode total
+          "offset", projectionNode offset
+          "limit", projectionNode limit
+          "nextOffset", nextOffset ]
+
+// Read-only: the task is read under its lock, then Git is observed outside it, so the result is a
+// point-in-time view; consumers restart at offset 0 when the fingerprint or revision changes.
+let internal projectChanges
+    root
+    id
+    (scopeText: string)
+    (viewAll: bool)
+    (offset: int)
+    (limit: int)
+    (observer: PathObserver)
+    : Async<Result<JsonNode, RuntimeError>> =
+    async {
+        if offset < 0 then return Error(InvalidInput "offset must be non-negative")
+        elif limit < 1 || limit > ChangesRules.maxPageLimit then return Error(InvalidInput $"limit must be between 1 and {ChangesRules.maxPageLimit}")
+        else
+            match parseEvidenceKind scopeText with
+            | Error error -> return Error error
+            | Ok scope ->
+                let! loaded = getTask root id
+
+                match loaded with
+                | Error error -> return Error error
+                | Ok task ->
+                    match task.ChangeTracking with
+                    | None -> return Error(codedTransition ChangesCodes.baselineRequired "no change baseline exists; establish one with establish-change-baseline")
+                    | Some tracking ->
+                        let! observed = observer.ObserveChanges tracking.Baseline
+
+                        match observed with
+                        | Error error -> return Error error
+                        | Ok observation ->
+                            let summary = Domain.classifyChanges tracking scope observation
+                            return Ok(changesProjection task tracking scope summary viewAll offset limit)
+    }
 
 
 [<RequireQualifiedAccess>]

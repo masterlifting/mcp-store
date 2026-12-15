@@ -1,5 +1,7 @@
 module WorkflowAdapter
 
+open System.Text.Json.Nodes
+open System.Threading
 open Workflow
 
 // Task operations remain a typed library boundary over the existing runtime.
@@ -33,6 +35,14 @@ type CleanRequest =
     { Root: string
       TaskId: string
       Operation: CleanOperation }
+
+type ChangesOperation =
+    { Root: string
+      TaskId: string
+      Scope: string
+      ViewAll: bool
+      Offset: int
+      Limit: int }
 
 type Operation =
     | CreateTask of CreateOperation
@@ -90,6 +100,15 @@ let internal executeApplyWithTrustedConfirmation
 
 let executeProjection profilesDirectory (request: ProjectionOperation) =
     projectTask profilesDirectory request.Root request.TaskId request.Ready request.Offset request.Limit
+
+// Unlike apply, the read query follows the caller's cancellation; Git observation also has its own deadline.
+let internal executeChanges (request: ChangesOperation) (cancellationToken: CancellationToken) : Async<Result<JsonNode, RuntimeError>> =
+    async {
+        let query =
+            projectChanges request.Root request.TaskId request.Scope request.ViewAll request.Offset request.Limit (WorkflowGit.observer request.Root)
+
+        return! Async.AwaitTask(Async.StartAsTask(query, cancellationToken = cancellationToken))
+    }
 
 let executeClean (request: CleanRequest) : Async<Result<CleanResult, RuntimeError>> =
     // Cleanup has an operation-specific result rather than a task snapshot.

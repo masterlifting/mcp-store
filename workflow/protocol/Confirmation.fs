@@ -217,7 +217,11 @@ let message (root: string) (operation: string) (task: TaskModel) (guardAdditions
     | RegisterChecklist _
     | RecordChecklistResults _
     | ChecklistRegistered _
-    | ChecklistResultsRecorded _ -> operation
+    | ChecklistResultsRecorded _
+    | EstablishChangeBaseline _
+    | ChangeBaselineEstablished _
+    | RecordReview _
+    | ReviewRecorded _ -> operation
     | ApprovePlan _ -> $"Approve the execution plan for {oneLine task.Id}?"
     | ApplyContractPatch (patch, _) -> patchMessage root task patch
     | ReconcileContractDrift ReconciliationPlan.AcceptExternalContract ->
