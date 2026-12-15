@@ -685,6 +685,8 @@ type internal TrustedDecisionRequest =
       GuardAdditions: Guard list
       // Resolved profile context of a reclassification, shown in the confirmation; the binding covers the profiles.
       Capabilities: ProfileCapabilities option
+      // The command as decide normalizes and persists it; hosts render this, while Command stays the bound identity.
+      Canonical: TaskCommand
       // Stateless digest of the command, task, effective task and profile context the request was prepared
       // from; a host preview fingerprint extends it with the rendered text. Binding ignores it.
       Binding: string }
@@ -6326,6 +6328,13 @@ module private Domain =
         }
         |> Result.mapError List.singleton
 
+    let private canonicalPlanExceptions (exceptions: PlanExceptions) : PlanExceptions =
+        let trimmed (item: PlanException) =
+            { item with Reason = if String.IsNullOrWhiteSpace item.Reason then "" else item.Reason.Trim() }
+
+        { NotApplicable = exceptions.NotApplicable |> List.map trimmed
+          Waived = exceptions.Waived |> List.map trimmed }
+
     // One trusted User confirmation approves the current plan and its named guard exceptions.
     // Each exception gets its own User Decision of the disposition's kind, so existing disposition rules apply unchanged.
     let private decidePlanApproval
@@ -6344,9 +6353,11 @@ module private Domain =
             if planApproved task then
                 return! Error(InvalidTransition "the plan is already approved")
 
+            let canonical = canonicalPlanExceptions proposed
+
             let requested =
-                (proposed.NotApplicable |> List.map (fun item -> item, true))
-                @ (proposed.Waived |> List.map (fun item -> item, false))
+                (canonical.NotApplicable |> List.map (fun item -> item, true))
+                @ (canonical.Waived |> List.map (fun item -> item, false))
 
             if (requested |> List.map (fun (item, _) -> item.GuardId) |> List.distinct).Length <> requested.Length then
                 return! Error(InvalidInput "a guard can be named only once in a plan approval")
@@ -6366,7 +6377,7 @@ module private Domain =
                         Error(InvalidTransition $"Guard '{id}' is always applicable and cannot be marked NotApplicable")
                     | Some { Waiver = NotWaivable } when not isNotApplicable ->
                         Error(InvalidTransition $"Guard '{id}' is not waivable")
-                    | Some _ -> Ok(id, item.Reason.Trim(), isNotApplicable))
+                    | Some _ -> Ok(id, item.Reason, isNotApplicable))
                 |> collectResults
 
             let! outcome =
@@ -7182,6 +7193,21 @@ module private Domain =
             snd (draftProfileSync profile task)
         | _ -> task
 
+    // The command as decide normalizes and persists it, derived with the same validation decide runs.
+    // A command that reached the User-authority denial has already passed that validation.
+    let internal canonicalCommand (task: TaskModel) (command: TaskCommand) : TaskCommand =
+        match command with
+        | ApplyContractPatch (patch, decisionRef) ->
+            match validateContractPatch task patch with
+            | Ok valid -> ApplyContractPatch(valid, decisionRef)
+            | Error _ -> command
+        | ApprovePlan exceptions -> ApprovePlan(canonicalPlanExceptions exceptions)
+        | ReclassifyTask request ->
+            match nonEmpty "reclassification reason" request.Reason with
+            | Ok reason -> ReclassifyTask { request with Reason = reason }
+            | Error _ -> command
+        | _ -> command
+
     // A missing or drifted profile no longer refuses mutation. The guards
     // materialized when the task was created remain the policy; a Draft contract
     // still absorbs the current profile so its guards are materialized before the
@@ -7625,6 +7651,7 @@ let internal prepareTrustedDecision
                       Task = effective
                       GuardAdditions = additions
                       Capabilities = capabilities
+                      Canonical = Domain.canonicalCommand effective command
                       Binding = trustedBinding profiles task effective command metadata.Operation kind target additions }
             | _ -> Error errors
         | _ -> Error errors

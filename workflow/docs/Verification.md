@@ -255,10 +255,12 @@ requires separate exact operator authorization.
 
 ## Plan approval (disposable only)
 
-The native form shows only `Approve the execution plan for <TASK-ID>?`.
-Before invoking approval, the consumer displays the full effective plan:
-contract, WorkItems, guards, exceptions with reasons and effects, and any
-profile-drift guard sync. Workflow does not verify what was displayed.
+Without a `previewFingerprint` the native form shows the full effective plan
+(the `task_preview` text: contract, WorkItems, guards, exceptions with reasons
+and effects, and any profile-drift guard sync) followed by `Approve this change?`.
+With a matching fingerprint it shows only `Approve the execution plan for
+<TASK-ID>?`, and the consumer must have displayed that plan first. Workflow does
+not verify what was displayed.
 
 Use the isolated setup of the previous section. On a Draft execution task with
 two WorkItems (one depending on the other) and three task-design guards (one
@@ -270,7 +272,7 @@ two WorkItems (one depending on the other) and three task-design guards (one
   the `always` guard, an unknown or repeated guard ID, a blank reason, or a waiver
   of a `notWaivable` guard fails with no prompt and no write.
 - `{"type":"approve-plan","notApplicable":[{"guardId":"G1","reason":"..."}],"waive":[{"guardId":"G2","reason":"..."}]}`
-  shows the question-only form. Decline:
+  shows the full plan form. Decline:
   bytes unchanged. Change the task during an open form, then accept: stale
   rejection, no write.
 - Accept on unchanged state: one revision increment, Baselined contract, a User
@@ -292,9 +294,10 @@ two WorkItems (one depending on the other) and three task-design guards (one
 
 ## Compact confirmations (disposable only)
 
-- Objective, scope, non-goal, criterion-text and WorkItem-title changes show only changed words (removed/added); the detailed prompt keeps its existing `\uXXXX` escaping and does not use `\UXXXXXXXX`. In `previewText`, invisible BMP characters (including default-ignorable ones such as U+034F and U+FE0F) are escaped as `\uXXXX` and non-printing supplementary scalars (including U+E0100–U+E01EF) as `\UXXXXXXXX`.
-- Dependency changes show only removed and added dependencies; removal shows the removed member. Warnings are retained.
-- Weakening reclassification shows only changed values, reason, warning and added guards.
+- The prompt without a fingerprint and `previewText` are one canonical rendering (the prompt adds `Approve this change?`). Objective, scope, non-goal, criterion-text and WorkItem-title changes show the changed words (removed/added) and both complete values. Invisible BMP characters (including default-ignorable ones such as U+034F and U+FE0F) are escaped as `\uXXXX` and non-printing supplementary scalars (including U+E0100–U+E01EF) as `\UXXXXXXXX`.
+- Dependency changes show the removed and added dependencies and both complete sorted sets; removal shows the removed member. Warnings are retained.
+- Weakening reclassification shows the changed values, reason, capabilities, retained and newly materialized guards, and the warning.
+- Canonical values: with surrounding spaces, a `setObjective` text, a criterion or WorkItem identifier, dependency identifiers (also unsorted), a plan exception reason and a reclassification reason appear trimmed and sorted as `task_apply` persists them. A padded identifier of a verified criterion shows the verified-to-pending warning, and the apply stores the same trimmed values the preview showed.
 
 ## Confirmation preview (disposable only)
 
@@ -344,8 +347,8 @@ a client that supports form elicitation; contract and plan content is in the
 5. Binding. Apply with the returned `previewFingerprint` on unchanged state: the
    native prompt is the one-line action and task question without details; decline
    leaves bytes and revision unchanged and accept applies once. Without
-   `previewFingerprint` the prompt is the detailed form, identical to the
-   previous producer. With a fingerprint of another command or text, a
+   `previewFingerprint` the prompt is the `previewText` followed by `Approve this
+   change?`. With a fingerprint of another command or text, a
    fingerprint taken before any state change, profile edit or revision change,
    or a malformed value, `task_apply` fails (`INVALID_TRANSITION` or
    `INVALID_INPUT`) without a prompt and without a write. An ordinary command

@@ -140,6 +140,18 @@ The authority is the same set as before: `approve-plan`; baselined weakening
 baselined weakening `reclassify-task`; and `mark-not-applicable` or
 `waive-guard` where the guard requires User authority.
 
+`previewText` shows the command as `task_apply` stores it, not as it was typed.
+The preview, the prompt and the compact action name are rendered from the
+canonical command that the same validation `task_apply` runs produces: contract
+patches carry trimmed identifiers and text and sorted dependencies, plan
+exception and reclassification reasons are trimmed, and a padded criterion or
+WorkItem identifier resolves its target. A padded `setObjective` therefore
+previews the trimmed stored objective, a padded criterion identifier shows the
+verified-to-pending warning, and dependencies appear sorted. A command that fails
+validation fails the preview exactly as it fails `task_apply`. The
+`previewFingerprint` still binds the command exactly as submitted, so a
+differently padded but equivalent command has its own fingerprint.
+
 `previewText` is deterministic and shows every character that renders nothing.
 Backslash, line feed and every control, format, separator, private-use,
 unassigned, unpaired-surrogate, non-space whitespace or default-ignorable
@@ -182,9 +194,11 @@ share the calculation.
 `task_apply` accepts an optional `previewFingerprint` (64 lowercase hexadecimal
 characters). It is read only by the trusted User-authority path; an apply
 without it keeps the existing behavior, so an ordinary command stays
-prompt-free and a User-authority command takes the detailed prompt.
+prompt-free and a User-authority command takes the full-content prompt.
 
-- Absent: the native prompt is the detailed form described above, unchanged.
+- Absent: the native prompt is the same `previewText` followed by
+  `Approve this change?`, so a client that cannot show the preview first still
+  shows the full content.
 - Present: the call goes straight to the trusted preparation and never applies
   as an ordinary command first. If the command no longer needs a new User
   decision (for example a profile edit after the preview made a
@@ -204,7 +218,7 @@ content: a consumer must display `previewText` to the User before passing its
 `previewFingerprint`, because the compact prompt no longer carries the details.
 Workflow cannot verify what was displayed. A consumer that does not display the
 preview, or whose client presentation is not qualified, omits the fingerprint
-and keeps the detailed prompt. The preview and the prompt are not a new
+and keeps the full-content prompt. The preview and the prompt are not a new
 authority: only the native acceptance of the elicitation approves.
 
 ### Trust model
@@ -311,12 +325,11 @@ later plan version.
 A started research task that is reclassified to execution is already baselined:
 further starts need `approve-plan`, which then does not re-baseline.
 
-Accepting an externally edited contract shows only
-`Accept the externally edited contract for <TASK-ID>?`; consumers must display
-the drifted contract before invoking it (`task_preview` returns it). Other baselined confirmations show
-only changed words (removed/added, with invisible differences escaped),
-removed/added dependencies, or (for weakening reclassification) changed values,
-reason, warning and added guards. Warnings remain visible.
+Every User-authority confirmation (plan approval, accepting an externally edited
+contract, weakening patches, reclassification and guard dispositions) shows the
+`task_preview` text, with invisible differences escaped and warnings visible,
+followed by `Approve this change?`. With a matching `previewFingerprint` the
+prompt is one line naming the action and the task instead.
 
 Guard evidence scope: a task-target `evidenceRequired` guard counts task Evidence;
 a WorkItem-target `evidenceRequired` guard counts the Evidence the WorkItem
