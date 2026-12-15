@@ -433,34 +433,43 @@ fixture in item 8 relies on that.
      `divergent`. `divergent` is evaluated for every path.
    - Final consumer sequence (README, "Final delivery sequence"): stage the
      reviewed deliverables; record the `contentId` values; refresh until
-     `counts.divergent` and `counts.remaining` are 0; commit; enumerate the
-     actual committed change set against the verified task baseline (`git diff
-     --name-status <base> HEAD`) and reconcile every path that is not a reviewed
-     deliverable (including an extra staged path, a hook-added change, or a path
-     recorded in `excluded`); compare `git ls-tree HEAD -- <path>` with the
-     reviewed `contentId` for each deliverable. A reviewed deletion has reviewed
-     identity `absent` and matches an absent path in `HEAD`; a reviewed present
-     file missing from `HEAD` is a mismatch. A staged revision that differs from
-     the reviewed bytes is `divergent` and stays unresolved before the commit; a
-     commit that differs is caught by the final comparison. Also stage and commit
-     an extra path that was never reviewed and confirm the baseline diff exposes
-     it so the consumer rejects or reconciles it before acceptance.
+     `counts.divergent` and `counts.remaining` are 0, except for the narrow
+     reviewed intended-deliverable conversion/mode exception in the next bullet,
+     which remains counted and requires its explicit inspection/reporting; commit;
+     enumerate the actual committed change set against the verified task baseline
+     (`git diff --name-status <base> HEAD`) and reconcile every path that is not
+     a reviewed deliverable (including an extra staged path, a hook-added change,
+     or a path recorded in `excluded`); compare `git ls-tree HEAD -- <path>` with
+     the reviewed `contentId` for each deliverable. A reviewed deletion has
+     reviewed identity `absent` and matches an absent path in `HEAD`; a reviewed
+     present file missing from `HEAD` is a mismatch. A staged revision that
+     differs from the reviewed bytes is `divergent` and stays unresolved before
+     the commit; a commit that differs is caught by the final comparison. On any
+     unexpected mismatch restore/amend and review again; the conversion/mode
+     exception's expected mismatch is never silently accepted and is verified and
+     reported explicitly. Also stage and commit an extra path that was never
+     reviewed and confirm the baseline diff exposes it so the consumer rejects or
+     reconciles it before acceptance.
    - Conversion and mode limit: a path whose staged bytes are converted by Git
      (a clean filter, `text`/`eol` attributes or `core.autocrlf`) or whose Git
      mode differs from the filesystem mode (for example a tracked `100755` file
      on Windows) is `divergent` after it is staged, because `contentId` hashes
-     raw bytes with the filesystem mode; the signal over-reports. Concrete
-     fixture: commit `.gitattributes` with `crlf.txt text`, establish a baseline,
-     write `a\r\nb\r\nc\r\n` to `crlf.txt`, run `git add crlf.txt`, and record the
-     raw `contentId`. The reviewed path stays `divergent` in `remaining` even
-     after staging and refresh (`counts.remaining` 1), and after commit its
-     `HEAD` identity differs from the reviewed raw identity. Concrete consumer
-     action: do not disable repository or global Git settings or claim a zero
-     `remaining` count; independently inspect the actual staged and committed
-     diff/object (`git diff --cached -- crlf.txt`, `git diff <base> HEAD --
-     crlf.txt`, `git show HEAD:crlf.txt`), confirm the intended LF content was
-     delivered, and report the limitation explicitly in the consumer delivery
-     decision. Workflow adds no certification machinery for this path.
+     raw bytes with the filesystem mode; the signal over-reports. This is the sole
+     narrow exception to the zero-remaining and matching-identity requirements;
+     the reviewed intended deliverable stays counted and its committed identity
+     differs from the raw `contentId`. Concrete fixture: commit `.gitattributes`
+     with `crlf.txt text`, establish a baseline, write `a\r\nb\r\nc\r\n` to
+     `crlf.txt`, run `git add crlf.txt`, and record the raw `contentId`. The
+     reviewed path stays `divergent` in `remaining` even after staging and refresh
+     (`counts.remaining` 1), and after commit its `HEAD` identity differs from the
+     reviewed raw identity. Concrete consumer action: do not disable repository or
+     global Git settings or claim a zero `remaining` count or matching identity;
+     independently inspect the actual staged and committed diff/object (`git diff
+     --cached -- crlf.txt`, `git diff <base> HEAD -- crlf.txt`, `git show
+     HEAD:crlf.txt`), confirm the intended LF content was delivered, and report
+     the limitation explicitly in the consumer delivery decision. Any other
+     unresolved path or unexpected mismatch still blocks delivery. Workflow adds
+     no certification machinery for this path.
    - Late baseline and ownership: commit task work T2, leave task work T1 and
      an unrelated edit U1 uncommitted, then baseline with `baseRef` set to the
      commit before T2. T1 and U1 are both `dirtyAtBaseline` and `new`; T2 is
