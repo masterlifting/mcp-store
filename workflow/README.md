@@ -403,8 +403,9 @@ read-only `task_changes` tool and two `task_apply` commands. Operator procedure:
   staged identity, `absent` when the index holds no entry), `state`,
   `dirtyAtBaseline`, `unchangedSinceBaseline`, `divergent` and `changes` (any of
   `committed`, `staged`, `unstaged`). Identities are `<mode>:<object id>` or
-  `absent`; `HEAD` identities are compared internally and covered by the
-  fingerprint but not listed.
+  `absent`; `HEAD` identities are used internally (a path with neither an index
+  nor a `HEAD` entry is untracked for `divergent`) and covered by the
+  fingerprint, but are not listed.
 - A path's `state` per scope is `reviewed` when its exact current working-tree
   identity is the latest one recorded for that scope, `changed` when a different
   identity is the latest recorded, and `new` when none was. Exactly one identity
@@ -425,22 +426,52 @@ read-only `task_changes` tool and two `task_apply` commands. Operator procedure:
   two scopes, and a third scope that reviews the full inventory is refused.
 - Delivery readiness. `remaining` lists every path that is not `reviewed`
   **or** is `divergent`, so a reviewed path stays listed while `divergent` is
-  true. `divergent` is defined below: it covers index-versus-working-tree and
-  commits-versus-working-tree divergence, not every possible difference between
-  the index and the reviewed bytes. For example, an unstaged-only edit, or a
-  committed change followed by a staged revert that matches the baseline, may
-  not set `divergent`. Reviewing the working tree does not certify what a commit
-  of the index would contain. Workflow does not decide readiness; a consumer
-  that treats an empty `remaining` view (`counts.remaining` of 0) as "nothing
-  left to review" is correct, and a consumer must resolve divergence (stage the
-  reviewed bytes, or unstage the path) before it delivers staged content. Any
-  change to an index or `HEAD` identity changes `inventoryFingerprint` even
-  when the working tree and the relation flags do not, so a consumer that paged
-  or reviewed before the change restarts at offset 0.
-- `divergent` is a property of the current repository state alone: it is `true`
-  when the path differs in both the index and the working tree, or in both the
-  commits and the working tree against `HEAD`. It does not depend on attribution
-  and is evaluated for every path.
+  true. Review and `divergent` describe the working tree and the index; they do
+  not describe a commit that has not been made. Workflow does not decide
+  readiness and is a review aid, not a delivery gate: an empty `remaining` view
+  (`counts.remaining` of 0) means that every inventory path has its current
+  working-tree identity reviewed and, for tracked paths, equal to the staged
+  identity. Any change to an index or `HEAD` identity changes
+  `inventoryFingerprint` even when the working tree and the relation flags do
+  not, so a consumer that paged or reviewed before the change restarts at
+  offset 0.
+- `divergent` is a property of the current repository state alone and does not
+  depend on attribution. For a path with an index entry or a `HEAD` entry
+  (a tracked path) it is `true` exactly when `indexId` differs from `contentId`:
+  the index, which a commit records, does not hold the working-tree bytes. That
+  includes an unstaged-only edit (the index still holds the `HEAD` bytes), a
+  staged revision followed by a different working-tree edit, an unstaged
+  deletion, and a path removed from the index but still present on disk. It is
+  `false` when the two are equal, including a staged deletion whose file is
+  gone. The relation flags (`changes`) do not decide it. An untracked path and an
+  explicitly included ignored path have no index entry and no `HEAD` entry
+  (`indexId` is `absent`); they are never `divergent`, because there is no
+  index entry to disagree with, and a commit of the index does not include them.
+  A consumer recognises that state from `indexId` being `absent` while
+  `contentId` is not, and must stage the path (for an ignored include, force-add
+  it) before it counts as a deliverable.
+- Final delivery sequence. Reviewing the working tree is not a statement about
+  the revision that is delivered. A consumer that delivers Git content uses
+  this sequence, which reuses only `task_changes`, `record-review` and Git:
+  1. Make every intended deliverable tracked: stage the files, and for an
+     untracked or ignored path stage it explicitly (`indexId` is `absent` until
+     then). A path that is not staged is not part of the next commit.
+  2. Review the working tree and record each `contentId` with `record-review`.
+  3. Refresh with `task_changes` (view `remaining`). A `divergent` path means the
+     index differs from the working tree: stage the reviewed bytes and refresh
+     again. Unstaging a tracked path does not clear it (an unstaged edit is
+     still `divergent`). Continue only when `counts.remaining` is 0, or when each
+     remaining path is deliberately not a deliverable.
+  4. Commit the index, then compare what Git actually committed with what was
+     reviewed: for each deliverable, the `HEAD` object (`git ls-tree HEAD --
+     <path>`) must equal the reviewed `contentId` (`<mode>:<object id>`). A
+     reviewed deletion has `contentId` `absent`, so its correct committed result
+     is also absent from `HEAD` and matches; an unexpected absence for a reviewed
+     present file is a mismatch. On any mismatch, restore or amend and review
+     again; never accept it on the strength of the earlier working-tree review.
+  Workflow performs none of steps 1, 3 (the decision) or 4; they are Git
+  operations by the consumer, and steps 2 to 3 are the only part Workflow
+  reports.
 - `dirtyAtBaseline` and ownership. Git references cannot establish who made an
   edit. A path is `dirtyAtBaseline` when it was uncommitted at capture, and that
   work may belong to the task: a resumed task that baselines against an earlier
@@ -515,7 +546,17 @@ fails with `CHANGES_STALE` if the observed state of any submitted path (working
 tree, index, `HEAD` or relations) differs between the two observations; edits to
 other paths, and any edit made after the second observation, cannot be excluded.
 Recorded identities are asserted by the caller and do not prove which bytes a
-reviewer read.
+reviewer read. Because `contentId` hashes the raw working-tree bytes with filters
+disabled and reports regular files with the filesystem executable mode, while
+the index holds the bytes after Git's own conversion and Git's own mode, a
+converted or mode-differing path reports `indexId` different from `contentId`
+even right after it is staged, and is therefore `divergent`. That includes a
+clean filter, `text`/`eol` attributes, `core.autocrlf`, and a mode difference
+(such as a tracked `100755` file on Windows reporting `100644` for the working
+tree): the signal over-reports and never hides a mismatch, and the final
+delivery sequence's committed-content comparison fails for the same reason. Such
+a path cannot be cleared through Workflow, so the consumer decides it explicitly
+outside the `remaining` view.
 
 ## MCP host
 

@@ -348,8 +348,10 @@ fixture in item 8 relies on that.
    no `baseRef`, a `dirtyAtBaseline` list holding exactly the three paths that
    were dirty at capture, each with `contentId`, `indexId` and `headId`
    identities, and an empty `reviewed` list. `task_changes` then shows each as
-   `dirtyAtBaseline: true`, `unchangedSinceBaseline: true`, `divergent: false`
-   (the staged file is staged only), with `counts.dirtyAtBaseline` and
+   `dirtyAtBaseline: true`, `unchangedSinceBaseline: true`; `divergent` is
+   `false` for the staged and untracked paths (index equals working tree, or no
+   index entry) and `true` for the modified-unstaged path (the index still holds
+   the `HEAD` bytes), with `counts.dirtyAtBaseline` and
    `counts.unchangedSinceBaseline` of 3 and `baseline.capturedDirty` of 3. The
    retired `dirty`, `preexisting`, `preexistingUnchanged` and `preexistingDirty`
    names must be absent. Repeat the command: expect `CHANGES_BASELINE_EXISTS`; includes cannot
@@ -370,15 +372,17 @@ fixture in item 8 relies on that.
    `CHANGES_NOT_REPOSITORY`.
 3. Review rounds. After the baseline, edit one file, add one and delete one
    tracked file. `task_changes` lists them `new` with `committed`, `staged` or
-   `unstaged` relations. Record a review for two of them with their listed
-   `contentId` values: expect success, a revision increment, and the next
-   `remaining` view without them while `view: "all"` shows them `reviewed`. A
-   different scope shows them `new` again. Re-submit the same items: expect
-   `CHANGES_NOOP` and unchanged bytes. Submit an unlisted path
-   (`CHANGES_UNKNOWN_PATH`), a wrong `contentId` (`CHANGES_STALE`), a duplicate
-   path, an empty list or more than 200 items (`CHANGES_INVALID`), and an unsafe
-   or secret-like path; each fails without persistence. Record before any
-   baseline exists: `CHANGES_BASELINE_REQUIRED`.
+   `unstaged` relations. Stage the edited file and the deletion before recording
+   them (or record the untracked added path): an unstaged tracked edit or
+   deletion is `divergent` and stays in `remaining` even after review. Record a
+   review for two of them with their listed `contentId` values: expect success,
+   a revision increment, and the next `remaining` view without the staged paths
+   while `view: "all"` shows them `reviewed`. A different scope shows them `new`
+   again. Re-submit the same items: expect `CHANGES_NOOP` and unchanged bytes.
+   Submit an unlisted path (`CHANGES_UNKNOWN_PATH`), a wrong `contentId`
+   (`CHANGES_STALE`), a duplicate path, an empty list or more than 200 items
+   (`CHANGES_INVALID`), and an unsafe or secret-like path; each fails without
+   persistence. Record before any baseline exists: `CHANGES_BASELINE_REQUIRED`.
 4. Visibility and latest-identity retention. With a reviewed file: leave it
    unchanged and confirm it stays `reviewed` across rounds and
    fingerprint-stable; edit it and confirm `changed`; record the new identity
@@ -392,26 +396,55 @@ fixture in item 8 relies on that.
    Retention bound: with one active path left after many historical paths, a
    `record-review` prunes the historical entries and succeeds rather than
    reporting `CHANGES_LIMIT`.
-5. Divergence, staged delivery and dirty-at-baseline paths. These are the
-   remediation scenarios of the review of PR 134.
+5. Divergence, delivery and dirty-at-baseline paths. `divergent` is exact
+   index-versus-working-tree identity mismatch for a path with an index or
+   `HEAD` entry; untracked and explicit ignored paths are never `divergent`.
    - Staged delivery identity: commit A; stage B with the working tree at W
      (B differs from W); record W. The path is `reviewed` and `divergent` and
      stays in the `remaining` view (`counts.remaining` 1). Stage C and restore
      the working tree to W: the working-tree `contentId` and the relation flags
      are unchanged, `indexId` and `inventoryFingerprint` change, and the path
-     is still `remaining`. Staging the reviewed bytes (or unstaging) resolves
-     divergence and empties `remaining`; `view: "all"` still lists it as
-     `reviewed`.
+     is still `remaining`. Staging the reviewed bytes resolves divergence and
+     empties `remaining`; `view: "all"` still lists it as `reviewed`. Unstaging
+     (index back to `HEAD` while the working tree is W) does not: the index
+     still differs from W, so the path stays `divergent`.
+   - Review counterexample 1: baseline A, commit B, stage A, restore the working
+     tree to B. The relation flags are `staged: false`, `committed: true`,
+     `unstaged: true`, `headChanged: false`; the path is `divergent` (index A,
+     working tree B), and a recorded B stays in `remaining`, because the next
+     commit would deliver A.
+   - Review counterexample 2: baseline A, commit B, stage C with the working
+     tree at C. The relation flags are `staged: true`, `committed: true`,
+     `unstaged: false`, `headChanged: true`; the path is not `divergent` (index
+     equals working tree), and a recorded C leaves `remaining`.
+   - Untracked and explicit ignored paths: an untracked file and an ignored
+     include have `indexId` `absent`, are not `divergent`, and a commit of the
+     index does not contain them. Staging the untracked file (or force-adding the
+     ignored include) gives it an `indexId` equal to `contentId`, and still not
+     `divergent`; editing it after staging is `divergent`.
    - Baseline separation: capture a baseline with `b.txt` modified (working
      tree B, index and `HEAD` at A). Stage C after the baseline and restore the
      working tree to B: `b.txt` is `dirtyAtBaseline` but no longer
      `unchangedSinceBaseline`, and it is `divergent`. Commit a different
      dirty-at-baseline path: it also stops being `unchangedSinceBaseline` and
-     shows `committed`. An untouched dirty path stays `unchangedSinceBaseline`
-     and not `divergent`. `divergent` is evaluated for every path.
-   - Divergence rules: stage a change and edit it again without staging
-     (`divergent: true`, `counts.divergent` increments); commit a change and
-     edit it in the working tree (`divergent: true`).
+     shows `committed`. An untouched modified-unstaged dirty path stays
+     `unchangedSinceBaseline` and is `divergent` (the index holds the `HEAD`
+     bytes); an untouched staged path is `unchangedSinceBaseline` and not
+     `divergent`. `divergent` is evaluated for every path.
+   - Final consumer sequence (README, "Final delivery sequence"): stage the
+     reviewed deliverables; record the `contentId` values; refresh until
+     `counts.divergent` and `counts.remaining` are 0; commit; compare
+     `git ls-tree HEAD -- <path>` with the reviewed `contentId` for each
+     deliverable. A reviewed deletion has reviewed identity `absent` and matches
+     an absent path in `HEAD`; a reviewed present file missing from `HEAD` is a
+     mismatch. A staged revision that differs from the reviewed bytes is
+     `divergent` and stays unresolved before the commit; a commit that differs
+     is caught by the final comparison.
+   - Conversion and mode limit: a path whose staged bytes are converted by Git
+     (a clean filter, `text`/`eol` attributes or `core.autocrlf`) or whose Git
+     mode differs from the filesystem mode (for example a tracked `100755` file
+     on Windows) is `divergent` after it is staged, because `contentId` hashes
+     raw bytes with the filesystem mode; the signal over-reports.
    - Late baseline and ownership: commit task work T2, leave task work T1 and
      an unrelated edit U1 uncommitted, then baseline with `baseRef` set to the
      commit before T2. T1 and U1 are both `dirtyAtBaseline` and `new`; T2 is
