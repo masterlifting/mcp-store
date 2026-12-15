@@ -421,19 +421,6 @@ let private body (root: string) (request: TrustedDecisionRequest) : string =
 // The authoritative content a consumer displays before it supplies the fingerprint of what it displayed.
 let preview (root: string) (request: TrustedDecisionRequest) : string = body root request
 
-// The native prompt without a fingerprint carries the same content and the closing question.
-let message (root: string) (request: TrustedDecisionRequest) : string =
-    preview root request + "\n\nApprove this change?"
-
-// Any change to a bound fact or to the displayed text changes the fingerprint; nothing is stored.
-let fingerprint (root: string) (request: TrustedDecisionRequest) : string =
-    [ "preview"; request.Binding; preview root request ]
-    |> List.map (fun part -> $"{part.Length}:{part}")
-    |> String.concat "|"
-    |> Encoding.UTF8.GetBytes
-    |> SHA256.HashData
-    |> Convert.ToHexStringLower
-
 // Names the action only; the displayed preview carries the content.
 let compact (request: TrustedDecisionRequest) : string =
     let action =
@@ -460,3 +447,20 @@ let compact (request: TrustedDecisionRequest) : string =
         | _ -> $"Approve {oneLine request.Operation}"
 
     $"{action} for {oneLine request.TaskId}?"
+
+// A prompt without a fingerprint keeps the compact action for operations whose details
+// consumers already show in chat; other User-authority commands carry the full content.
+let message (root: string) (request: TrustedDecisionRequest) : string =
+    match request.Canonical with
+    | ApprovePlan _
+    | ReconcileContractDrift ReconciliationPlan.AcceptExternalContract -> compact request
+    | _ -> preview root request + "\n\nApprove this change?"
+
+// Any change to a bound fact or to the displayed text changes the fingerprint; nothing is stored.
+let fingerprint (root: string) (request: TrustedDecisionRequest) : string =
+    [ "preview"; request.Binding; preview root request ]
+    |> List.map (fun part -> $"{part.Length}:{part}")
+    |> String.concat "|"
+    |> Encoding.UTF8.GetBytes
+    |> SHA256.HashData
+    |> Convert.ToHexStringLower

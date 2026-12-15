@@ -294,10 +294,10 @@ two WorkItems (one depending on the other) and three task-design guards (one
 
 ## Compact confirmations (disposable only)
 
-- The prompt without a fingerprint and `previewText` are one canonical rendering (the prompt adds `Approve this change?`). Objective, scope, non-goal, criterion-text and WorkItem-title changes show the changed words (removed/added) and both complete values. Invisible BMP characters (including default-ignorable ones such as U+034F and U+FE0F) are escaped as `\uXXXX` and non-printing supplementary scalars (including U+E0100–U+E01EF) as `\UXXXXXXXX`.
+- For weakening patches, reclassification and guard dispositions, the prompt without a fingerprint and `previewText` are one canonical rendering (the prompt adds `Approve this change?`). `approve-plan` and `acceptExternalContract` keep their existing compact no-fingerprint action/task prompts while `previewText` carries their full content. Objective, scope, non-goal, criterion-text and WorkItem-title changes show the changed words (removed/added) and both complete values. Invisible BMP characters (including default-ignorable ones such as U+034F and U+FE0F) are escaped as `\uXXXX` and non-printing supplementary scalars (including U+E0100–U+E01EF) as `\UXXXXXXXX`.
 - Dependency changes show the removed and added dependencies and both complete sorted sets; removal shows the removed member. Warnings are retained.
 - Weakening reclassification shows the changed values, reason, capabilities, retained and newly materialized guards, and the warning.
-- Canonical values: with surrounding spaces, a `setObjective` text, a criterion or WorkItem identifier, dependency identifiers (also unsorted), a plan exception reason and a reclassification reason appear trimmed and sorted as `task_apply` persists them. A padded identifier of a verified criterion shows the verified-to-pending warning, and the apply stores the same trimmed values the preview showed.
+- Canonical values: with surrounding spaces, a `setObjective` text, a criterion or WorkItem identifier, dependency identifiers (also unsorted), a plan exception reason and a reclassification reason appear trimmed and sorted by `task_apply` validation; the apply stores the same values (a reclassification reason is validated for display and is not persisted). A padded identifier of a verified criterion shows the verified-to-pending warning, and the apply stores the same trimmed values the preview showed.
 
 ## Confirmation preview (disposable only)
 
@@ -347,8 +347,11 @@ a client that supports form elicitation; contract and plan content is in the
 5. Binding. Apply with the returned `previewFingerprint` on unchanged state: the
    native prompt is the one-line action and task question without details; decline
    leaves bytes and revision unchanged and accept applies once. Without
-   `previewFingerprint` the prompt is the `previewText` followed by `Approve this
-   change?`. With a fingerprint of another command or text, a
+   `previewFingerprint`, a weakening patch or reclassification prompt is the
+   `previewText` followed by `Approve this change?`, while `approve-plan` keeps
+   `Approve the execution plan for <TASK-ID>?` and `acceptExternalContract` keeps
+   `Accept the externally edited contract for <TASK-ID>?` (their `previewText`
+   still carries the full plan or contract). With a fingerprint of another command or text, a
    fingerprint taken before any state change, profile edit or revision change,
    or a malformed value, `task_apply` fails (`INVALID_TRANSITION` or
    `INVALID_INPUT`) without a prompt and without a write. An ordinary command

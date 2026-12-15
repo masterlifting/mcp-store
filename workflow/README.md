@@ -193,12 +193,17 @@ share the calculation.
 
 `task_apply` accepts an optional `previewFingerprint` (64 lowercase hexadecimal
 characters). It is read only by the trusted User-authority path; an apply
-without it keeps the existing behavior, so an ordinary command stays
-prompt-free and a User-authority command takes the full-content prompt.
+without it keeps the existing behavior: an ordinary command stays prompt-free,
+`approve-plan` and `reconcile-contract-drift` with `acceptExternalContract` keep
+their existing compact action/task prompt, and every other User-authority
+command takes the full-content prompt.
 
-- Absent: the native prompt is the same `previewText` followed by
-  `Approve this change?`, so a client that cannot show the preview first still
-  shows the full content.
+- Absent: for every User-authority command except `approve-plan` and
+  `acceptExternalContract`, the native prompt is the same `previewText` followed
+  by `Approve this change?`, so a client that cannot show the preview first still
+  shows the full content. `approve-plan` and `acceptExternalContract` keep their
+  existing compact action/task prompt because consumers such as Harness present
+  their detail in chat; `task_preview` still returns their full content.
 - Present: the call goes straight to the trusted preparation and never applies
   as an ordinary command first. If the command no longer needs a new User
   decision (for example a profile edit after the preview made a
@@ -218,8 +223,10 @@ content: a consumer must display `previewText` to the User before passing its
 `previewFingerprint`, because the compact prompt no longer carries the details.
 Workflow cannot verify what was displayed. A consumer that does not display the
 preview, or whose client presentation is not qualified, omits the fingerprint
-and keeps the full-content prompt. The preview and the prompt are not a new
-authority: only the native acceptance of the elicitation approves.
+and keeps the canonical full-content fallback, or the existing compact action
+prompt for `approve-plan` and `acceptExternalContract`. The preview and the
+prompt are not a new authority: only the native acceptance of the elicitation
+approves.
 
 ### Trust model
 
@@ -325,11 +332,13 @@ later plan version.
 A started research task that is reclassified to execution is already baselined:
 further starts need `approve-plan`, which then does not re-baseline.
 
-Every User-authority confirmation (plan approval, accepting an externally edited
-contract, weakening patches, reclassification and guard dispositions) shows the
-`task_preview` text, with invisible differences escaped and warnings visible,
-followed by `Approve this change?`. With a matching `previewFingerprint` the
-prompt is one line naming the action and the task instead.
+Weakening patches, reclassification and guard dispositions without a
+`previewFingerprint` show the `task_preview` text, with invisible differences
+escaped and warnings visible, followed by `Approve this change?`. `approve-plan`
+and `acceptExternalContract` keep their existing compact action/task prompt
+without a fingerprint while their `task_preview` text remains the full plan or
+contract for consumers to display. With a matching `previewFingerprint` every
+User-authority confirmation is one line naming the action and the task instead.
 
 Guard evidence scope: a task-target `evidenceRequired` guard counts task Evidence;
 a WorkItem-target `evidenceRequired` guard counts the Evidence the WorkItem
