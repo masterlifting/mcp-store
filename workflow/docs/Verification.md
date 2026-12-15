@@ -312,10 +312,12 @@ authenticated.
    effective owner and complete `W2` with it: expect the guard to deny
    completion with `runtime.json` bytes and `stateRevision` unchanged. Repeat
    with no `producerId`: also denied.
-3. Retired surface: `tools/list` shows exactly seven tools and no
-   `task_coverage`; `task_apply` rejects `track-changes` and `record-coverage`
-   as unknown command types; `add-guard` with `"requirement":"coverageRequired"`
-   is rejected. Each rejection persists nothing.
+3. Retired surface: `tools/list` shows exactly ten tools (the nine task and
+   profile tools plus `task_changes`) and no `task_coverage`; calling
+   `task_coverage` is refused as an unknown tool; `task_apply` rejects
+   `track-changes` and `record-coverage` as unknown command types; `add-guard`
+   with `"requirement":"coverageRequired"` is rejected. Each rejection persists
+   nothing.
 4. Retired persisted shapes: on disposable copies of a valid task, add a
    top-level `tracking` property, a top-level `coverage` property, a
    `certifiedBindingId`/`certifiedSnapshotId` pair on an Evidence record, or a
@@ -324,6 +326,116 @@ authenticated.
    `task_clean` with `task schema is invalid` and no write. There is no
    migration: finish or archive such tasks with the 7.2.0 producer before
    switching, because `task_clean` fails closed on them too.
+
+## Change tracking (disposable only)
+
+These are candidate instructions, not execution evidence. Use a disposable Git
+repository as the project root (it must be the repository top level) with a
+committed baseline file, a Git identity configured locally, and the candidate
+build. Read the current revision before each `task_apply` and compare
+`runtime.json` bytes and `stateRevision` around every rejected call; both must
+remain unchanged. `task_changes` takes `projectRoot`, `taskId` and `scope`
+(for example `review`); the other calls below are `task_apply` commands.
+Contract details are in the [README](../README.md#change-tracking).
+
+1. Initial baseline. Create a task, commit, then leave one file modified, one
+   staged and one untracked. Apply `{"type":"establish-change-baseline"}`.
+   Verify `task_get` shows `changeTracking` with the `HEAD` commit as `base`,
+   no `baseRef`, a `dirty` list holding exactly the three pre-existing paths
+   with identities, and an empty `reviewed` list. `task_changes` then shows each
+   as `preexisting: true`, `divergent: null`, and `counts.preexistingUnchanged`
+   of 3. Repeat the command: expect `CHANGES_BASELINE_EXISTS`; includes cannot
+   be added later and there is no reset. In a repository without a commit, the
+   base is the computed empty tree and no object is written.
+2. Baseline requests. Reject, each on a fresh task without persistence: a
+   `baseRef` that does not resolve, shares no history, is blank, is over 256
+   characters, has whitespace or a leading `-`
+   (`CHANGES_INVALID_BASE_REF`); a missing `baseRef` once the plan is approved
+   or a WorkItem has started; a directory, wildcard, rooted, `..`, `.git`,
+   `:`-bearing, alias (trailing dot, device name, `NAME~1`), secret-like, other
+   task's `.tasks` or duplicate include, or more than 32 includes
+   (`CHANGES_INVALID_INCLUDE`). Accept an ignored file and this task's
+   `.tasks/<ID>/docs` file as includes; verify they enter the inventory only
+   because they were named, and that other `.tasks` files and ignored files do
+   not. Verify more than 200 pre-existing dirty paths fail with
+   `CHANGES_BASELINE_TOO_LARGE`, and a non-repository root with
+   `CHANGES_NOT_REPOSITORY`.
+3. Review rounds. After the baseline, edit one file, add one and delete one
+   tracked file. `task_changes` lists them `new` with `committed`, `staged` or
+   `unstaged` relations. Record a review for two of them with their listed
+   `contentId` values: expect success, a revision increment, and the next
+   `remaining` view without them while `view: "all"` shows them `reviewed`. A
+   different scope shows them `new` again. Re-submit the same items: expect
+   `CHANGES_NOOP` and unchanged bytes. Submit an unlisted path
+   (`CHANGES_UNKNOWN_PATH`), a wrong `contentId` (`CHANGES_STALE`), a duplicate
+   path, an empty list or more than 200 items (`CHANGES_INVALID`), and an unsafe
+   or secret-like path; each fails without persistence. Record before any
+   baseline exists: `CHANGES_BASELINE_REQUIRED`.
+4. Visibility and retention. With a reviewed file: leave it unchanged and
+   confirm it stays `reviewed` across rounds and fingerprint-stable; edit it
+   and confirm `changed`; revert the exact content and confirm `reviewed`
+   again (identities are append-only); add a new file, delete a reviewed one
+   and confirm it appears as `removed` only in the `all` view; rename a file
+   and confirm a deletion plus an addition. Stage a change without committing
+   it, and separately commit it; both stay in the inventory.
+5. Divergence and pre-existing paths. Edit a pre-existing dirty file and
+   verify `preexisting: true` with `divergent` no longer `null`. Stage a change
+   and then edit it again without staging: `divergent: true` and
+   `counts.divergent` increments. Commit a change and then edit it in the
+   working tree: `divergent: true`. Confirm a pre-existing path that is
+   untouched stays `divergent: null` (not evaluated).
+6. Exclusions and ambiguity. Create `.env`, `.envrc`, `.env_local`,
+   `prod.env`, a `*.pem` file, `secrets/x.txt`, `credentials/x.txt` and a
+   `.ssh/id_ed25519` file; verify they are listed by name only in `excluded`
+   and `counts.excluded`, absent from `items`, `dirty` and `reviewed`, and never
+   read or hashed. Also modify a tracked secret-like file in the working tree
+   only: it must not appear in `items`, and Git must not be asked to read it
+   (it is excluded from working-tree diffs and status by pathspec; a tracked
+   secret-like file changed only in the working tree is not listed). Introduce a
+   submodule (gitlink), an intent-to-add entry, an unmerged path, a directory
+   where an include expects a file, and a link (symbolic link or junction) as a
+   discovered change or an include: each fails closed with `CHANGES_AMBIGUOUS`
+   and no write. An assume-unchanged or skip-worktree flag on any index entry,
+   including on a path unrelated to the change, fails every baseline capture
+   and observation with `CHANGES_AMBIGUOUS`, even when Git discovery omits the
+   path.
+7. Stale, limits and paging. Add more files than one page and verify offset,
+   `limit` (1–100), `total` and `nextOffset`. Change the inventory between two
+   pages and verify `inventoryFingerprint` and/or `stateRevision` change, so a
+   consumer restarts at offset 0; there is no cross-page snapshot. Exceed 1000
+   paths for `CHANGES_INVENTORY_TOO_LARGE`; exceed 2000 retained identities for
+   `CHANGES_LIMIT`. Reject `task_changes` with a bad `scope`, `view`,
+   `offset`, `limit` or an unknown argument.
+8. Concurrent mutation limitation. Edit a submitted path between the
+   observation and the call (for example while a scripted `record-review` is
+   delayed) and verify `CHANGES_STALE` or a stale `contentId`; edit an unrelated
+   path and verify the call is not rejected. State the residual race: a change
+   made after Workflow's second observation is not detected, so identities
+   prove only the bytes Workflow read, not what a reviewer read.
+9. Non-Git and ordinary tasks. In a root that is not a repository, create,
+   start, complete, read and clean an ordinary task without establishing a
+   baseline: all succeed and the sidecar has no `changeTracking`. A task
+   without a baseline reads, validates and mutates exactly as before.
+10. Persisted-state rejection. On disposable copies, tamper with
+    `changeTracking`: an unknown key, a non-oid `base`, an invalid `baseRef`,
+    duplicate or secret-like `dirty` or `reviewed` paths, an unnormalized or
+    duplicate include, an invalid `scope`, or more than 200 dirty or 2000
+    reviewed entries. Each copy must fail `task_get`, `task_status`,
+    `task_ready`, `task_validate`, `task_changes`, `task_apply` and
+    `task_clean` with `INVALID_INPUT` and no write: a structural problem such
+    as an unknown key reports `task schema is invalid`, and a value problem
+    reports the specific change-tracking message (for example `change baseline
+    base must be a full lowercase object id`). Restoring the original bytes
+    restores reads. A top-level `tracking` or `coverage` property remains
+    rejected with `task schema is invalid` as in
+    [Review evidence](#review-evidence-disposable-only).
+11. Retired surface. `tools/list` shows exactly ten tools including
+    `task_changes` and no `task_coverage`; calling `task_coverage` is refused;
+    `task_apply` still rejects `track-changes` and `record-coverage`, and
+    `add-guard` still rejects `coverageRequired`.
+
+Record each unrun case as unqualified.
+
 ## Frozen checklists (disposable only)
 
 Use a disposable project root and candidate build. These are candidate
