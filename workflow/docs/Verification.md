@@ -255,12 +255,12 @@ requires separate exact operator authorization.
 
 ## Plan approval (disposable only)
 
-Without a `previewFingerprint` the native form shows the full effective plan
-(the `task_preview` text: contract, WorkItems, guards, exceptions with reasons
-and effects, and any profile-drift guard sync) followed by `Approve this change?`.
-With a matching fingerprint it shows only `Approve the execution plan for
-<TASK-ID>?`, and the consumer must have displayed that plan first. Workflow does
-not verify what was displayed.
+`approve-plan` always asks the compact `Approve the execution plan for
+<TASK-ID>?` prompt. Before invoking it, the consumer must display the full
+effective plan (the `task_preview` text: contract, WorkItems, guards, exceptions
+with reasons and effects, and any profile-drift guard sync). Supplying a
+matching `previewFingerprint` binds that displayed preview; without one the
+existing compact prompt remains. Workflow does not verify what was displayed.
 
 Use the isolated setup of the previous section. On a Draft execution task with
 two WorkItems (one depending on the other) and three task-design guards (one
@@ -272,7 +272,8 @@ two WorkItems (one depending on the other) and three task-design guards (one
   the `always` guard, an unknown or repeated guard ID, a blank reason, or a waiver
   of a `notWaivable` guard fails with no prompt and no write.
 - `{"type":"approve-plan","notApplicable":[{"guardId":"G1","reason":"..."}],"waive":[{"guardId":"G2","reason":"..."}]}`
-  shows the full plan form. Decline:
+  requests the compact `Approve the execution plan for <TASK-ID>?` form while
+  `task_preview` returns the full plan. Decline:
   bytes unchanged. Change the task during an open form, then accept: stale
   rejection, no write.
 - Accept on unchanged state: one revision increment, Baselined contract, a User
