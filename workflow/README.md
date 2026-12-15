@@ -58,9 +58,13 @@ Since 10.0.0 a sidecar may carry one optional `changeTracking` key, written by
 unrelated to the retired `tracking` key, which stays rejected. A task without a
 baseline has no such key, so existing tasks need no migration. A `changeTracking`
 value that does not match its strict shape is rejected like any other schema
-violation. Rolling back is one-way: a 9.x producer rejects a sidecar that carries
-`changeTracking` with `task schema is invalid` in every tool, so finish or
-recreate such tasks before switching back.
+violation. The rollback guarantee is narrow. A task without `changeTracking`
+stays readable and usable by a 9.x producer, and ordinary evidence and work
+recorded there are preserved. A 9.x producer rejects a sidecar that carries
+`changeTracking` with `task schema is invalid` in every tool and Workflow does
+not strip or migrate it, so finish and archive such tasks on 10.0.0 before
+downgrading; active change-tracked tasks are not preserved across a downgrade,
+and a rollback does not restore a previous complete revision of a task.
 
 The task root permits only four entries: a regular `runtime.json` file and
 optional `docs/`, `scripts/`, and `temp/` directories. Their nested contents
@@ -356,10 +360,10 @@ Git filters disabled, so they describe the bytes Workflow read.
 
 Change tracking gives a reviewer an incremental inventory of the Git changes a
 task made. Git remains the source of the inventory: Workflow persists only the
-facts Git cannot express, namely the captured baseline and the identities a
-reviewer recorded per evidence-kind scope. It is a review aid, not a completion
-gate, and it proves nothing about code correctness. It adds the read-only
-`task_changes` tool and two `task_apply` commands. Operator procedure:
+facts Git cannot express, namely the captured baseline and the latest identity a
+reviewer recorded per evidence-kind scope and path. It is a review aid, not a
+completion gate, and it proves nothing about code correctness. It adds the
+read-only `task_changes` tool and two `task_apply` commands. Operator procedure:
 [Verification.md](docs/Verification.md#change-tracking-disposable-only).
 
 - `establish-change-baseline {baseRef?, includes?}` captures the baseline once
@@ -369,8 +373,9 @@ gate, and it proves nothing about code correctness. It adds the read-only
   commit sharing history with `HEAD`, and the stored base is their merge base.
   It is required once the contract is baselined or any WorkItem has left
   pending, so an unqualified `HEAD` cannot hide earlier work. The command also
-  records the paths already dirty (uncommitted differences from `HEAD`,
-  untracked files included) with their identities, at most 200.
+  records every path that is dirty at capture (uncommitted differences from
+  `HEAD`, untracked files included, and named ignored includes), at most 200,
+  each with its working-tree, index and `HEAD` identity.
 - `includes` is at most 32 unique literal repository-relative file paths,
   following the checklist path grammar plus the platform-alias and secret-name
   rules (no directories, wildcards, `:`, trailing dot or space, reserved device
@@ -382,10 +387,10 @@ gate, and it proves nothing about code correctness. It adds the read-only
   `establish-change-baseline` fails with `CHANGES_BASELINE_EXISTS`.
 - `task_changes {projectRoot, taskId, scope, view?, offset?, limit?}` is
   read-only. `scope` is an evidence-kind identifier such as `review`. `view`
-  is `remaining` (default; omits reviewed paths and removed records) or `all`.
-  Paging defaults to offset 0 and limit 25 with limits 1–100. It returns the
-  baseline summary (`base`, `baseRef`, `includes`, `preexistingDirty`), `counts`
-  (`total`, `reviewed`, `new`, `changed`, `removed`, `preexistingUnchanged`,
+  is `remaining` (default) or `all`. Paging defaults to offset 0 and limit 25
+  with limits 1–100. It returns the baseline summary (`base`, `baseRef`,
+  `includes`, `capturedDirty`), `counts` (`total`, `reviewed`, `new`, `changed`,
+  `removed`, `remaining`, `dirtyAtBaseline`, `unchangedSinceBaseline`,
   `divergent`, `excluded`), `inventoryFingerprint`, up to 50 `excluded` names,
   `items`, `total`, `offset`, `limit` and `nextOffset`, together with
   `stateRevision`.
@@ -394,40 +399,83 @@ gate, and it proves nothing about code correctness. It adds the read-only
   the index and the working tree against `HEAD`, plus untracked non-ignored
   files and ignored includes. Renames are reported as a deletion and an
   addition. It holds at most 1000 paths (`CHANGES_INVENTORY_TOO_LARGE`). Each
-  item has `path`, `contentId`, `state`, `preexisting`, `divergent` and
-  `changes` (any of `committed`, `staged`, `unstaged`).
-- A path's `state` per scope is `reviewed` when its exact current identity was
-  recorded for that scope, `changed` when only other identities were recorded,
-  and `new` when none was. A recorded path that no longer appears is `removed`
-  and is listed only in the `all` view. Identities are append-only, so
-  restoring content that was reviewed makes it `reviewed` again. Scopes do not
+  item has `path`, `contentId` (the working-tree identity), `indexId` (the
+  staged identity, `absent` when the index holds no entry), `state`,
+  `dirtyAtBaseline`, `unchangedSinceBaseline`, `divergent` and `changes` (any of
+  `committed`, `staged`, `unstaged`). Identities are `<mode>:<object id>` or
+  `absent`; `HEAD` identities are compared internally and covered by the
+  fingerprint but not listed.
+- A path's `state` per scope is `reviewed` when its exact current working-tree
+  identity is the latest one recorded for that scope, `changed` when a different
+  identity is the latest recorded, and `new` when none was. Exactly one identity
+  is kept per scope and path: recording a new one replaces the old one, so
+  restoring older reviewed content reports `changed` and needs a new review.
+  A recorded path that no longer appears is `removed` and is listed only in the
+  `all` view until a later successful `record-review` prunes it. Scopes do not
   share review state.
 - `record-review {scope, items:[{path, contentId}]}` needs an open task and a
   baseline (`CHANGES_BASELINE_REQUIRED`). Supply 1–200 items with unique paths;
   each must be in the current inventory (`CHANGES_UNKNOWN_PATH`) with exactly
-  the live `contentId` (`CHANGES_STALE`; list again). A call that adds nothing
-  new fails with `CHANGES_NOOP`, and a task retains at most 2000 reviewed
-  identities (`CHANGES_LIMIT`).
-- `preexisting` is true for a path that was dirty at baseline. `divergent` is
-  `null` (not evaluated) for a pre-existing path whose identity still equals its
-  baseline identity, because such a change cannot be attributed to the task.
-  Otherwise it is `true` when the path differs in both the index and the working
-  tree, or in both the commits and the working tree against `HEAD`; the
-  reviewer should treat it as staged-versus-worktree divergence rather than
-  trust the staged content.
-- Secret-like paths are detected by name only (for example `.env`, `.envrc`,
-  `.env.*`, `.env_*`, `*.env`, key and certificate extensions,
-  `credential`/`secret`/`token` names, and `.ssh`, `secret(s)` or
-  `credential(s)` directory segments); content is not scanned. A matching
-  discovered path is never read, hashed or recorded and appears by name in
-  `excluded`; an include that names one fails with `CHANGES_INVALID_INCLUDE`,
-  and a persisted path that does is rejected. Tracked secret-like names are
-  taken from the index before Git inspects any working-tree content and are
-  excluded from the working-tree diffs and status by pathspec. A tracked
-  secret-like file that changed only in the working tree is therefore not
-  reported, and the name appears in `excluded` only when the index, a commit or
-  an untracked listing reports it. More tracked secret-like paths than fit one
-  command line fail with `CHANGES_AMBIGUOUS`.
+  the live `contentId` (`CHANGES_STALE`; list again). It records the identity of
+  the working tree only. A call whose items are all already the latest identity
+  fails with `CHANGES_NOOP`. A successful call also drops the stored entries,
+  in every scope, of paths absent from the current inventory, so history cannot
+  accumulate. The task retains at most 2000 active scope and path identities
+  (`CHANGES_LIMIT`); an inventory of up to 1000 paths can fill that bound with
+  two scopes, and a third scope that reviews the full inventory is refused.
+- Delivery readiness. `remaining` lists every path that is not `reviewed`
+  **or** is `divergent`, so a reviewed path stays listed while `divergent` is
+  true. `divergent` is defined below: it covers index-versus-working-tree and
+  commits-versus-working-tree divergence, not every possible difference between
+  the index and the reviewed bytes. For example, an unstaged-only edit, or a
+  committed change followed by a staged revert that matches the baseline, may
+  not set `divergent`. Reviewing the working tree does not certify what a commit
+  of the index would contain. Workflow does not decide readiness; a consumer
+  that treats an empty `remaining` view (`counts.remaining` of 0) as "nothing
+  left to review" is correct, and a consumer must resolve divergence (stage the
+  reviewed bytes, or unstage the path) before it delivers staged content. Any
+  change to an index or `HEAD` identity changes `inventoryFingerprint` even
+  when the working tree and the relation flags do not, so a consumer that paged
+  or reviewed before the change restarts at offset 0.
+- `divergent` is a property of the current repository state alone: it is `true`
+  when the path differs in both the index and the working tree, or in both the
+  commits and the working tree against `HEAD`. It does not depend on attribution
+  and is evaluated for every path.
+- `dirtyAtBaseline` and ownership. Git references cannot establish who made an
+  edit. A path is `dirtyAtBaseline` when it was uncommitted at capture, and that
+  work may belong to the task: a resumed task that baselines against an earlier
+  `baseRef` has its own earlier uncommitted work flagged the same way as an
+  unrelated edit in the tree. Workflow keeps such paths in the inventory and
+  reviewable, never marks them unrelated, and does not infer ownership; the
+  operator or the task contract decides. `unchangedSinceBaseline` is `true` only
+  for a `dirtyAtBaseline` path whose working-tree, index and `HEAD` identities all
+  still equal the captured ones. It is not evidence that the path is unrelated.
+  For a `dirtyAtBaseline` path, `unchangedSinceBaseline` being `false` means it
+  has changed since capture (including a post-baseline index change or commit),
+  whether or not it is divergent. For a path that was not `dirtyAtBaseline`,
+  `unchangedSinceBaseline` is always `false` and does not establish when the path
+  changed. Commits made between `baseRef` and the baseline are ordinary
+  `committed` changes and are not `dirtyAtBaseline`.
+- Secret-like paths are detected by name only and the rule is deliberately
+  conservative, so it can exclude unrelated names: a directory segment of
+  `.ssh`, `.gnupg`, `.aws`, `.kube`, `.azure`, `secret(s)` or `credential(s)`; a
+  file name equal to `.env`, `.envrc`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`,
+  `token(s)` and a few browser-store names; a name starting with `.env.`,
+  `.env_`, `id_rsa`, `id_ed25519`, `credential`, `secret`, `.token` and similar;
+  ending in `.env`, `.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.kdbx`, `.session`,
+  `.token`, `.secret`, `_token`, `-secret` and similar; or containing
+  `credential`, `private-key` or `sessionstore`. Because matching is by prefix,
+  suffix and substring, names such as `secretary.ts` or `keyboard.key` are
+  excluded too; the list above is a summary, and `ChangePaths.secretLike` is the
+  rule. Content is never scanned. A matching discovered path is never read,
+  hashed or recorded and appears by name in `excluded`; an include that names
+  one fails with `CHANGES_INVALID_INCLUDE`, and a persisted path that does is
+  rejected. Tracked secret-like names are taken from the index before Git
+  inspects any working-tree content and are excluded from the working-tree diffs
+  and status by pathspec. A tracked secret-like file that changed only in the
+  working tree is therefore not reported, and the name appears in `excluded` only
+  when the index, a commit or an untracked listing reports it. More tracked
+  secret-like paths than fit one command line fail with `CHANGES_AMBIGUOUS`.
 - A submodule (gitlink) change, an unmerged or intent-to-add entry, a link
   (symbolic link or junction) as a discovered or included file, a directory
   where a file is expected, an unsafe path or a path that is not valid UTF-8
@@ -442,18 +490,32 @@ gate, and it proves nothing about code correctness. It adds the read-only
   `CHANGES_BASELINE_TOO_LARGE` and `CHANGES_OBSERVER_UNAVAILABLE` complete the
   set. A rejected call persists nothing.
 
+**Cost.** Each `task_changes` call, and each of the two observations of a
+`record-review` or baseline call, reruns Git over the whole repository: about
+`10 + 3 * ceil(N/200)` Git processes for N inventory paths (the index and `HEAD`
+listings add `2 * ceil(N/200)`). A review round over N paths takes
+`2 + ceil(N/100) + ceil(N/200)` consumer tool calls. A `record-review` response
+carries the whole task, including the reviewed list, so its size grows with the
+retained identities. Measured figures are in the verification record.
+
 **Limitations.** Only a repository whose top level is the project root is
 supported, and only tasks that establish a baseline use Git; an ordinary task,
 including one outside a repository, is unaffected. Identities hash working-tree
-bytes with Git filters disabled, so they describe the bytes Workflow read.
-`task_changes` reads the task under its lock and observes Git afterwards, so it
-is a point-in-time view with no cross-page snapshot: restart at offset 0 when
-`inventoryFingerprint` or `stateRevision` changes. The fingerprint covers paths,
+bytes with Git filters disabled, so they describe the bytes Workflow read; the
+Git commands that decide which paths changed still run under the repository's
+own configuration, so repository-configured clean filters and attributes remain
+part of the trusted repository-config model (only `core.fsmonitor`, external
+diff and textconv are neutralised). `task_changes` reads the task under its lock
+and observes Git afterwards, so it is a point-in-time view with no cross-page
+snapshot: restart at offset 0 when `inventoryFingerprint` or `stateRevision`
+changes. The fingerprint covers paths, working-tree, index and `HEAD`
 identities, relation flags and excluded names for the whole inventory.
-`record-review` observes the submitted paths before and after deciding and
-fails with `CHANGES_STALE` if any changed; edits to other paths or an edit made
-after the check cannot be excluded. Recorded identities are asserted by the
-caller and do not prove which bytes a reviewer read.
+`record-review` observes the whole repository before and after deciding and
+fails with `CHANGES_STALE` if the observed state of any submitted path (working
+tree, index, `HEAD` or relations) differs between the two observations; edits to
+other paths, and any edit made after the second observation, cannot be excluded.
+Recorded identities are asserted by the caller and do not prove which bytes a
+reviewer read.
 
 ## MCP host
 

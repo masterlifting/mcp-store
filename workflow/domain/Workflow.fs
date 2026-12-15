@@ -98,18 +98,24 @@ type EvidenceRequirement =
 // Content identity of one repository path: "<mode>:<oid>", or "absent".
 type FileIdentity = { Path: string; ContentId: string }
 
-// One reviewed identity of a changed path, scoped by evidence kind. Identities are kept
-// append-only so restored exact content matches again.
+// The latest reviewed identity of a changed path, one per evidence-kind scope and path.
 type ReviewedChange =
     { ReviewScope: EvidenceKind
       Identity: FileIdentity }
+
+// A path that was dirty when the baseline was captured, with its identities in the working
+// tree, the index and HEAD. Git cannot say whether the dirt belongs to the task.
+type DirtyPath =
+    { Identity: FileIdentity
+      IndexId: string
+      HeadId: string }
 
 // Captured once: the diff base (a commit or the computed empty tree), the paths that were
 // already dirty at capture, and the literal file paths added to the inventory.
 type ChangeBaseline =
     { Base: string
       BaseRef: string option
-      Dirty: FileIdentity list
+      DirtyAtBaseline: DirtyPath list
       Includes: string list }
 
 type ChangeTracking =
@@ -124,9 +130,11 @@ type ReviewSubmission =
     { ReviewScope: EvidenceKind
       Items: FileIdentity list }
 
-// Git facts about one inventory path: the working-tree identity and which comparisons contain it.
+// Git facts about one inventory path: its working-tree, index and HEAD identities and which comparisons contain it.
 type ObservedChange =
     { Identity: FileIdentity
+      IndexId: string
+      HeadId: string
       Staged: bool
       Committed: bool
       Unstaged: bool
@@ -644,7 +652,7 @@ type TaskCommand =
     | EstablishChangeBaseline of ChangeBaselineRequest
     | ChangeBaselineEstablished of ChangeBaseline
     | RecordReview of ReviewSubmission
-    | ReviewRecorded of ReviewedChange list
+    | ReviewRecorded of recorded: ReviewedChange list * pruned: ReviewedChange list
 
 // Binding confirmation to command, revision, and requirement prevents reuse for another operation.
 type internal TrustedDecisionContext =
@@ -815,10 +823,15 @@ type ReviewedChangeDto =
     { ReviewScope: string
       Identity: FileIdentityDto }
 
+type DirtyPathDto =
+    { Identity: FileIdentityDto
+      IndexId: string
+      HeadId: string }
+
 type ChangeBaselineDto =
     { Base: string
       BaseRef: string
-      Dirty: FileIdentityDto list
+      DirtyAtBaseline: DirtyPathDto list
       Includes: string list }
 
 type ChangeTrackingDto =
@@ -1439,7 +1452,9 @@ module internal WireKeys =
     let Baseline = "baseline"
     let Base = "base"
     let BaseRef = "baseRef"
-    let Dirty = "dirty"
+    let DirtyAtBaseline = "dirtyAtBaseline"
+    let IndexId = "indexId"
+    let HeadId = "headId"
     let Includes = "includes"
     let Reviewed = "reviewed"
     let Scope = "scope"
@@ -2700,7 +2715,10 @@ module private Dto =
         { Baseline =
             ({ Base = baseline.Base
                BaseRef = baseline.BaseRef |> Option.defaultValue ""
-               Dirty = baseline.Dirty |> List.map fileIdentityDto
+               DirtyAtBaseline =
+                baseline.DirtyAtBaseline
+                |> List.map (fun (entry: DirtyPath) ->
+                    ({ Identity = fileIdentityDto entry.Identity; IndexId = entry.IndexId; HeadId = entry.HeadId }: DirtyPathDto))
                Includes = baseline.Includes }: ChangeBaselineDto)
           Reviewed =
             tracking.Reviewed
@@ -2944,22 +2962,21 @@ module private Dto =
         match dto.ChangeTracking with
         | None -> ()
         | Some tracking ->
-            let writeIdentities (name: string) (identities: FileIdentityDto list) =
-                writer.WriteStartArray name
-
-                for identity in identities do
-                    writer.WriteStartObject()
-                    writeString writer WireKeys.Path identity.Path
-                    writeString writer WireKeys.ContentId identity.ContentId
-                    writer.WriteEndObject()
-
-                writer.WriteEndArray()
-
             writer.WriteStartObject WireKeys.ChangeTracking
             writer.WriteStartObject WireKeys.Baseline
             writeString writer WireKeys.Base tracking.Baseline.Base
             writeIfPresent WireKeys.BaseRef tracking.Baseline.BaseRef
-            writeIdentities WireKeys.Dirty tracking.Baseline.Dirty
+            writer.WriteStartArray WireKeys.DirtyAtBaseline
+
+            for entry in tracking.Baseline.DirtyAtBaseline do
+                writer.WriteStartObject()
+                writeString writer WireKeys.Path entry.Identity.Path
+                writeString writer WireKeys.ContentId entry.Identity.ContentId
+                writeString writer WireKeys.IndexId entry.IndexId
+                writeString writer WireKeys.HeadId entry.HeadId
+                writer.WriteEndObject()
+
+            writer.WriteEndArray()
             writeStrings WireKeys.Includes tracking.Baseline.Includes
             writer.WriteEndObject()
             writer.WriteStartArray WireKeys.Reviewed
@@ -3388,16 +3405,27 @@ module private Dto =
             return ({ WorkItemId = workItemId; Mandate = mandate; Criteria = criteria; Results = results }: ChecklistRoundDto)
         }
 
+    let private parseDirtyPath element : Result<DirtyPathDto, RuntimeError> =
+        result {
+            let! props = objectValue "dirty path" element
+            do! exactProperties "dirty path" [ WireKeys.Path; WireKeys.ContentId; WireKeys.IndexId; WireKeys.HeadId ] props
+            let! path = stringProperty WireKeys.Path props
+            let! contentId = stringProperty WireKeys.ContentId props
+            let! indexId = stringProperty WireKeys.IndexId props
+            let! headId = stringProperty WireKeys.HeadId props
+            return ({ Identity = { Path = path; ContentId = contentId }; IndexId = indexId; HeadId = headId }: DirtyPathDto)
+        }
+
     let private parseChangeBaseline element : Result<ChangeBaselineDto, RuntimeError> =
         result {
             let! props = objectValue "change baseline" element
-            do! propertiesWithin "change baseline" [ WireKeys.Base; WireKeys.Dirty; WireKeys.Includes ] [ WireKeys.BaseRef ] props
+            do! propertiesWithin "change baseline" [ WireKeys.Base; WireKeys.DirtyAtBaseline; WireKeys.Includes ] [ WireKeys.BaseRef ] props
             let! baseOid = stringProperty WireKeys.Base props
             let! baseRef = optionalStringProperty WireKeys.BaseRef props
-            let! dirtyJson = arrayProperty WireKeys.Dirty props
-            let! dirty = dirtyJson |> List.map parseFileIdentity |> collectResults
+            let! dirtyJson = arrayProperty WireKeys.DirtyAtBaseline props
+            let! dirty = dirtyJson |> List.map parseDirtyPath |> collectResults
             let! includes = stringsProperty WireKeys.Includes props
-            return ({ Base = baseOid; BaseRef = baseRef; Dirty = dirty; Includes = includes }: ChangeBaselineDto)
+            return ({ Base = baseOid; BaseRef = baseRef; DirtyAtBaseline = dirty; Includes = includes }: ChangeBaselineDto)
         }
 
     let private parseReviewedChange element : Result<ReviewedChangeDto, RuntimeError> =
@@ -4701,10 +4729,21 @@ module private Domain =
                 elif validBaseRef baseline.BaseRef then Ok(Some baseline.BaseRef)
                 else Error(InvalidInput "change baseline baseRef is invalid")
 
-            let! dirty = baseline.Dirty |> List.map changeIdentityFromDto |> collectResults
+            let! dirty =
+                baseline.DirtyAtBaseline
+                |> List.map (fun entry ->
+                    result {
+                        let! identity = changeIdentityFromDto entry.Identity
 
-            if dirty.Length > ChangesRules.maxDirty || not (allDistinct (dirty |> List.map _.Path)) then
-                return! Error(InvalidInput $"change baseline dirty paths must be unique and at most {ChangesRules.maxDirty}")
+                        if not (validContentId entry.IndexId) || not (validContentId entry.HeadId) then
+                            return! Error(InvalidInput $"dirty-at-baseline path '{entry.Identity.Path}' has an invalid indexId or headId")
+
+                        return ({ Identity = identity; IndexId = entry.IndexId; HeadId = entry.HeadId }: DirtyPath)
+                    })
+                |> collectResults
+
+            if dirty.Length > ChangesRules.maxDirty || not (allDistinct (dirty |> List.map _.Identity.Path)) then
+                return! Error(InvalidInput $"change baseline dirty-at-baseline paths must be unique and at most {ChangesRules.maxDirty}")
 
             if baseline.Includes.Length > ChangesRules.maxIncludes then
                 return! Error(InvalidInput $"change baseline includes must not exceed {ChangesRules.maxIncludes}")
@@ -4724,11 +4763,13 @@ module private Domain =
                     })
                 |> collectResults
 
-            if reviewed.Length > ChangesRules.maxReviewed || not (allDistinct reviewed) then
-                return! Error(InvalidInput $"reviewed changes must be unique and at most {ChangesRules.maxReviewed}")
+            let reviewedKeys = reviewed |> List.map (fun entry -> evidenceKindToString entry.ReviewScope, entry.Identity.Path)
+
+            if reviewed.Length > ChangesRules.maxReviewed || not (allDistinct reviewedKeys) then
+                return! Error(InvalidInput $"reviewed changes must be unique per scope and path and at most {ChangesRules.maxReviewed}")
 
             return
-                ({ Baseline = ({ Base = baseline.Base; BaseRef = baseRef; Dirty = dirty; Includes = includes }: ChangeBaseline)
+                ({ Baseline = ({ Base = baseline.Base; BaseRef = baseRef; DirtyAtBaseline = dirty; Includes = includes }: ChangeBaseline)
                    Reviewed = reviewed }: ChangeTracking)
         }
 
@@ -5977,12 +6018,24 @@ module private Domain =
             if baseline.BaseRef <> normalized.BaseRef || baseline.Includes <> normalized.Includes then
                 return! Error(codedTransition ChangesCodes.stale "the captured baseline does not match the request")
 
-            if not (commitIdRegex.IsMatch baseline.Base) || baseline.Dirty.Length > ChangesRules.maxDirty then
+            if not (commitIdRegex.IsMatch baseline.Base) || baseline.DirtyAtBaseline.Length > ChangesRules.maxDirty then
                 return! Error(codedTransition ChangesCodes.invalid "the captured baseline is not valid")
 
             return [ ChangeBaselineEstablished baseline ]
         }
         |> Result.mapError List.singleton
+
+    let private reviewKey (entry: ReviewedChange) = evidenceKindToString entry.ReviewScope, entry.Identity.Path
+
+    // One entry per scope and path: a replaced identity keeps its position, new ones are appended.
+    let mergeReviews (existing: ReviewedChange list) (recorded: ReviewedChange list) (pruned: ReviewedChange list) : ReviewedChange list =
+        let dropped = pruned |> List.map reviewKey |> Set.ofList
+        let latest = recorded |> List.map (fun entry -> reviewKey entry, entry) |> Map.ofList
+        let kept = existing |> List.filter (fun entry -> not (dropped.Contains(reviewKey entry)))
+        let keptKeys = kept |> List.map reviewKey |> Set.ofList
+
+        (kept |> List.map (fun entry -> latest |> Map.tryFind (reviewKey entry) |> Option.defaultValue entry))
+        @ (recorded |> List.filter (fun entry -> not (keptKeys.Contains(reviewKey entry))))
 
     let private decideRecordReview (task: TaskModel) (observed: Observed) (submission: ReviewSubmission) =
         result {
@@ -6023,18 +6076,24 @@ module private Domain =
                     | Some _ -> Ok())
                 |> collectResults
 
+            let latest = tracking.Reviewed |> List.map (fun entry -> reviewKey entry, entry.Identity.ContentId) |> Map.ofList
+
             let fresh =
                 submission.Items
                 |> List.map (fun item -> ({ ReviewScope = submission.ReviewScope; Identity = item }: ReviewedChange))
-                |> List.filter (fun entry -> not (List.contains entry tracking.Reviewed))
+                |> List.filter (fun entry -> Map.tryFind (reviewKey entry) latest <> Some entry.Identity.ContentId)
 
             if fresh.IsEmpty then
-                return! Error(codedTransition ChangesCodes.noop "every item is already recorded for this scope; nothing changed")
+                return! Error(codedTransition ChangesCodes.noop "every item is already the latest reviewed identity for this scope; nothing changed")
 
-            if tracking.Reviewed.Length + fresh.Length > ChangesRules.maxReviewed then
-                return! Error(codedTransition ChangesCodes.limit $"at most {ChangesRules.maxReviewed} reviewed identities are retained")
+            // Entries for paths that left the inventory are dropped, so history alone can never exhaust the limit.
+            let present = observation.Changes |> List.map (fun change -> change.Identity.Path) |> Set.ofList
+            let pruned = tracking.Reviewed |> List.filter (fun entry -> not (present.Contains entry.Identity.Path))
 
-            return [ ReviewRecorded fresh ]
+            if (mergeReviews tracking.Reviewed fresh pruned).Length > ChangesRules.maxReviewed then
+                return! Error(codedTransition ChangesCodes.limit $"at most {ChangesRules.maxReviewed} active scope and path identities are retained")
+
+            return [ ReviewRecorded(fresh, pruned) ]
         }
         |> Result.mapError List.singleton
 
@@ -6043,11 +6102,14 @@ module private Domain =
         | ReviewNew
         | ReviewStale
 
+    // Attribution (dirty at baseline) and divergence are independent: a path dirty at baseline may belong
+    // to the task, and divergence is a property of the current repository state alone.
     type ClassifiedChange =
         { Change: ObservedChange
           Review: ReviewState
-          Preexisting: bool
-          Divergent: bool option }
+          DirtyAtBaseline: bool
+          UnchangedSinceBaseline: bool
+          Divergent: bool }
 
     type ChangeSummary =
         { Entries: ClassifiedChange list
@@ -6061,18 +6123,20 @@ module private Domain =
         | ReviewNew -> "new"
         | ReviewStale -> "changed"
 
-    // Review state is exact-identity per scope; divergence is path-based and never compares raw blobs.
+    // A path stays in the remaining view until its current working-tree identity is reviewed and it is
+    // not divergent. Divergent covers index/working-tree and commits/working-tree divergence; other
+    // index/working-tree differences are documented limits, not hidden by this predicate.
+    let isRemaining (entry: ClassifiedChange) = entry.Review <> ReviewCurrent || entry.Divergent
+
+    // Review state is exact-identity per scope against the one latest reviewed identity of each path.
     let classifyChanges (tracking: ChangeTracking) (scope: EvidenceKind) (observation: ChangeObservation) : ChangeSummary =
         let recorded =
             tracking.Reviewed
             |> List.filter (fun entry -> entry.ReviewScope = scope)
-            |> List.groupBy (fun entry -> entry.Identity.Path)
+            |> List.map (fun entry -> entry.Identity.Path, entry.Identity.ContentId)
             |> Map.ofList
 
-        let dirty =
-            tracking.Baseline.Dirty
-            |> List.map (fun identity -> identity.Path, identity.ContentId)
-            |> Map.ofList
+        let dirty = tracking.Baseline.DirtyAtBaseline |> List.map (fun entry -> entry.Identity.Path, entry) |> Map.ofList
 
         let entries =
             observation.Changes
@@ -6082,18 +6146,21 @@ module private Domain =
                 let review =
                     match Map.tryFind identity.Path recorded with
                     | None -> ReviewNew
-                    | Some entries when entries |> List.exists (fun entry -> entry.Identity.ContentId = identity.ContentId) -> ReviewCurrent
+                    | Some contentId when contentId = identity.ContentId -> ReviewCurrent
                     | Some _ -> ReviewStale
 
-                let preexisting = dirty.ContainsKey identity.Path
-                let unchanged = preexisting && dirty[identity.Path] = identity.ContentId
+                let captured = Map.tryFind identity.Path dirty
+
+                let unchanged =
+                    captured
+                    |> Option.exists (fun entry ->
+                        entry.Identity.ContentId = identity.ContentId && entry.IndexId = change.IndexId && entry.HeadId = change.HeadId)
 
                 { Change = change
                   Review = review
-                  Preexisting = preexisting
-                  Divergent =
-                    if unchanged then None
-                    else Some((change.Staged && change.Unstaged) || (change.Committed && change.HeadChanged)) })
+                  DirtyAtBaseline = captured.IsSome
+                  UnchangedSinceBaseline = unchanged
+                  Divergent = (change.Staged && change.Unstaged) || (change.Committed && change.HeadChanged) })
 
         let present = observation.Changes |> List.map (fun change -> change.Identity.Path) |> Set.ofList
 
@@ -6108,7 +6175,10 @@ module private Domain =
           Fingerprint =
             canonicalHash (
                 [ "changes"; tracking.Baseline.Base ]
-                @ counted (observation.Changes |> List.collect (fun change -> [ change.Identity.Path; change.Identity.ContentId; flags change ]))
+                @ counted (
+                    observation.Changes
+                    |> List.collect (fun change -> [ change.Identity.Path; change.Identity.ContentId; change.IndexId; change.HeadId; flags change ])
+                )
                 @ counted observation.Excluded
             ) }
 
@@ -7392,11 +7462,11 @@ module private Domain =
                     current
                 | ChangeBaselineEstablished baseline ->
                     { current with ChangeTracking = Some({ Baseline = baseline; Reviewed = [] }: ChangeTracking) }
-                | ReviewRecorded entries ->
+                | ReviewRecorded (recorded, pruned) ->
                     { current with
                         ChangeTracking =
                             current.ChangeTracking
-                            |> Option.map (fun tracking -> { tracking with Reviewed = tracking.Reviewed @ entries }) }
+                            |> Option.map (fun tracking -> { tracking with Reviewed = mergeReviews tracking.Reviewed recorded pruned }) }
                 | ChecklistRegistered round -> { current with Checklists = current.Checklists @ [ round ] }
                 | ChecklistResultsRecorded (workItemId, mandate, results) ->
                     let target =
@@ -8883,31 +8953,30 @@ let private changesProjection
               "new", projectionNode (count (fun entry -> entry.Review = Domain.ReviewNew))
               "changed", projectionNode (count (fun entry -> entry.Review = Domain.ReviewStale))
               "removed", projectionNode summary.Removed.Length
-              "preexistingUnchanged", projectionNode (count (fun entry -> entry.Divergent.IsNone))
-              "divergent", projectionNode (count (fun entry -> entry.Divergent = Some true))
+              "remaining", projectionNode (count Domain.isRemaining)
+              "dirtyAtBaseline", projectionNode (count (fun entry -> entry.DirtyAtBaseline))
+              "unchangedSinceBaseline", projectionNode (count (fun entry -> entry.UnchangedSinceBaseline))
+              "divergent", projectionNode (count (fun entry -> entry.Divergent))
               "excluded", projectionNode summary.Excluded.Length ]
 
     let itemNode (entry: Domain.ClassifiedChange) =
-        let divergent: JsonNode =
-            match entry.Divergent with
-            | Some value -> projectionNode value
-            | None -> null
-
         jsonObject
             [ "path", projectionNode entry.Change.Identity.Path
               "contentId", projectionNode entry.Change.Identity.ContentId
+              "indexId", projectionNode entry.Change.IndexId
               "state", projectionNode (Domain.reviewStateName entry.Review)
-              "preexisting", projectionNode entry.Preexisting
-              "divergent", divergent
+              "dirtyAtBaseline", projectionNode entry.DirtyAtBaseline
+              "unchangedSinceBaseline", projectionNode entry.UnchangedSinceBaseline
+              "divergent", projectionNode entry.Divergent
               "changes", jsonStrings (changeRelations entry.Change) ]
 
     let removedNode (path: string) =
         jsonObject [ "path", projectionNode path; "state", projectionNode "removed" ]
 
-    // The remaining view omits reviewed paths and removed records alike.
+    // The remaining view omits reviewed paths without divergence and removed records.
     let sequence =
         (entries
-         |> List.filter (fun entry -> viewAll || entry.Review <> Domain.ReviewCurrent)
+         |> List.filter (fun entry -> viewAll || Domain.isRemaining entry)
          |> List.map itemNode)
         @ (if viewAll then summary.Removed |> List.map removedNode else [])
 
@@ -8920,7 +8989,7 @@ let private changesProjection
             [ "base", projectionNode baseline.Base
               "baseRef", nullableString baseline.BaseRef
               "includes", jsonStrings baseline.Includes
-              "preexistingDirty", projectionNode baseline.Dirty.Length ]
+              "capturedDirty", projectionNode baseline.DirtyAtBaseline.Length ]
 
     let nextOffset: JsonNode =
         if page.Length > 0 && offset + page.Length < total then projectionNode (offset + page.Length) else null

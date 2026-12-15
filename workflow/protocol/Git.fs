@@ -460,6 +460,9 @@ let private identifyPaths (repository: Repository) (paths: string list) : Async<
     }
 
 module private ChangeArg =
+    let indexStage = [ "ls-files"; "--stage"; "-z"; "--" ]
+    let headTree = [ "ls-tree"; "-r"; "-z" ]
+
     let diff =
         [ "diff"; "--raw"; "-z"; "--no-abbrev"; "--no-renames"; "--no-ext-diff"; "--no-textconv"; "--ignore-submodules=none" ]
 
@@ -568,6 +571,60 @@ let private rejectStatusProblems (status: StatusEntry list) (paths: string list)
     | None -> Ok()
 
 let private sortedOrdinal (values: string list) = values |> List.sortWith (fun left right -> String.CompareOrdinal(left, right))
+
+// Index and tree listings are "<fields>\t<path>" records; only exact requested paths are parsed, so a
+// directory-prefix match never decides the outcome.
+let private listedIdentities
+    (repository: Repository)
+    (arguments: string list)
+    (identityOf: string list -> Result<string, RuntimeError>)
+    (paths: string list)
+    : Async<Result<Map<string, string>, RuntimeError>> =
+    asyncResult {
+        let requested = Set.ofList paths
+        let! outputs = batches paths |> traverse (fun batch -> run repository (arguments @ batch) [||])
+        let! tokens = outputs |> List.map strictTokens |> collectResults
+
+        let! found =
+            tokens
+            |> List.concat
+            |> List.choose (fun token ->
+                match token.IndexOf '\t' with
+                | -1 -> Some(fail Code.ambiguous "unexpected git listing output")
+                | split ->
+                    let path = token.Substring(split + 1)
+
+                    if requested.Contains path then
+                        Some(token.Substring(0, split).Split(' ') |> Array.toList |> identityOf |> Result.map (fun identity -> path, identity))
+                    else
+                        None)
+            |> collectResults
+
+        return Map.ofList found
+    }
+
+let private identityOrAbsent (identities: Map<string, string>) (path: string) =
+    identities |> Map.tryFind path |> Option.defaultValue absent
+
+// Staged identity per path from the index; reads no working-tree content.
+let private indexIdentities (repository: Repository) (paths: string list) : Async<Result<Map<string, string>, RuntimeError>> =
+    let identityOf (fields: string list) =
+        match fields with
+        | [ mode; oid; "0" ] when mode <> gitlinkMode && objectIdPattern.IsMatch oid -> Ok(objectIdentity mode oid)
+        | _ -> fail Code.ambiguous "unexpected git ls-files output, or a submodule or unmerged entry"
+
+    listedIdentities repository ChangeArg.indexStage identityOf paths
+
+// Committed identity per path at HEAD; an unborn HEAD holds nothing.
+let private headIdentities (repository: Repository) (head: string option) (paths: string list) : Async<Result<Map<string, string>, RuntimeError>> =
+    let identityOf (fields: string list) =
+        match fields with
+        | [ mode; "blob"; oid ] when mode <> gitlinkMode && objectIdPattern.IsMatch oid -> Ok(objectIdentity mode oid)
+        | _ -> fail Code.ambiguous "unexpected git ls-tree output, or a submodule entry"
+
+    match head with
+    | Some oid -> listedIdentities repository (ChangeArg.headTree @ [ oid; "--" ]) identityOf paths
+    | None -> async { return Ok Map.empty }
 
 // Name-only: a hidden index flag can suppress Git's own change discovery, so the whole index is checked
 // (anything but the H tag is ambiguous) before discovery runs. The tracked secret-like names it returns
@@ -728,12 +785,16 @@ let private observeChanges (repository: Repository) (baseline: ChangeBaseline) :
             do! rejectStatusProblems status (candidates @ baseline.Includes |> List.distinct)
             let! _ = inspectFiles repository baseline.Includes
             let! identities = identifyFiles repository candidates
+            let! indexed = indexIdentities repository candidates
+            let! committedIds = headIdentities repository head candidates
 
             return
                 { Changes =
                     candidates
                     |> List.map (fun path ->
                         ({ Identity = ({ Path = path; ContentId = identities[path] }: FileIdentity)
+                           IndexId = identityOrAbsent indexed path
+                           HeadId = identityOrAbsent committedIds path
                            Staged = stagedSet.Contains path
                            Committed = committedSet.Contains path
                            Unstaged = unstagedSet.Contains path
@@ -741,7 +802,7 @@ let private observeChanges (repository: Repository) (baseline: ChangeBaseline) :
                   Excluded = sortedOrdinal excluded }
     }
 
-// Pre-existing dirty paths are the uncommitted differences from HEAD at capture, plus explicit ignored includes.
+// Dirty-at-baseline paths are the uncommitted differences from HEAD at capture, plus explicit ignored includes.
 let private captureBaseline (repository: Repository) (request: ChangeBaselineRequest) : Async<Result<ChangeBaseline, RuntimeError>> =
     asyncResult {
         let includes = Set.ofList request.Includes
@@ -770,18 +831,25 @@ let private captureBaseline (repository: Repository) (request: ChangeBaselineReq
             |> List.filter (ChangePaths.secretLike >> not)
             |> sortedOrdinal
 
-        do! exceedsBound ChangesCodes.baselineTooLarge ChangesRules.maxDirty "the pre-existing dirty set" discovered
+        do! exceedsBound ChangesCodes.baselineTooLarge ChangesRules.maxDirty "the dirty-at-baseline set" discovered
 
         match unsafeDiscovered discovered with
         | Some path -> return! fail Code.ambiguous $"'{path}' is not a safe repository-relative path"
         | None ->
             do! rejectStatusProblems status (discovered @ request.Includes |> List.distinct)
             let! identities = identifyFiles repository discovered
+            let! indexed = indexIdentities repository discovered
+            let! committedIds = headIdentities repository head discovered
 
             return
                 ({ Base = baseOid
                    BaseRef = request.BaseRef
-                   Dirty = discovered |> List.map (fun path -> ({ Path = path; ContentId = identities[path] }: FileIdentity))
+                   DirtyAtBaseline =
+                    discovered
+                    |> List.map (fun path ->
+                        ({ Identity = ({ Path = path; ContentId = identities[path] }: FileIdentity)
+                           IndexId = identityOrAbsent indexed path
+                           HeadId = identityOrAbsent committedIds path }: DirtyPath))
                    Includes = request.Includes }: ChangeBaseline)
     }
 
