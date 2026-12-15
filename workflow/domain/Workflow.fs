@@ -665,6 +665,12 @@ type internal TrustedDecisionContext =
           Target: DecisionTarget
           ConfirmationRef: string }
 
+// Required capabilities the authority check compares for a reclassification; CurrentRequired is None when
+// the task's profile is no longer in the registry, which the check treats as weakening.
+type internal ProfileCapabilities =
+    { CurrentRequired: string list option
+      TargetRequired: string list }
+
 type internal TrustedDecisionRequest =
     { TaskId: string
       StateRevision: int
@@ -676,7 +682,14 @@ type internal TrustedDecisionRequest =
       // apply will sync) lets the host render the confirmation; binding ignores it.
       Task: TaskModel
       // Profile guards the same apply adds; shown in the confirmation; binding ignores it.
-      GuardAdditions: Guard list }
+      GuardAdditions: Guard list
+      // Resolved profile context of a reclassification, shown in the confirmation; the binding covers the profiles.
+      Capabilities: ProfileCapabilities option
+      // The command as decide normalizes and persists it; hosts render this, while Command stays the bound identity.
+      Canonical: TaskCommand
+      // Stateless digest of the command, task, effective task and profile context the request was prepared
+      // from; a host preview fingerprint extends it with the rendered text. Binding ignores it.
+      Binding: string }
 
 // Matching task state and command prevents stale confirmation reuse.
 let internal bindTrustedDecisionRequest
@@ -1012,7 +1025,7 @@ let parseGuardCheckpoint (value: string) : Result<GuardCheckpoint, RuntimeError>
     | "beforeComplete" -> Ok BeforeComplete
     | _ -> Error (InvalidInput "guard checkpoint is not recognized")
 
-let private guardOriginToString origin =
+let internal guardOriginToString origin =
     match origin with
     | ProfileMaterialized -> "profileMaterialized"
     | TaskDesign -> "taskDesign"
@@ -1023,7 +1036,7 @@ let private parseGuardOrigin (value: string) : Result<GuardOrigin, RuntimeError>
     | "taskDesign" -> Ok TaskDesign
     | _ -> Error (InvalidInput "guard origin is not recognized")
 
-let private applicabilityToString policy =
+let internal applicabilityToString policy =
     match policy with
     | Always -> "always"
     | ExplicitDecision authority -> $"explicitDecision:{minimumAuthorityToString authority}"
@@ -1038,7 +1051,7 @@ let parseApplicability (value: string) : Result<ApplicabilityPolicy, RuntimeErro
     else
         Error (InvalidInput "guard applicability must be 'always' or 'explicitDecision:<authority>'")
 
-let private waiverToString policy =
+let internal waiverToString policy =
     match policy with
     | NotWaivable -> "notWaivable"
     | WaivableBy authority -> $"waivableBy:{minimumAuthorityToString authority}"
@@ -6315,6 +6328,13 @@ module private Domain =
         }
         |> Result.mapError List.singleton
 
+    let private canonicalPlanExceptions (exceptions: PlanExceptions) : PlanExceptions =
+        let trimmed (item: PlanException) =
+            { item with Reason = if String.IsNullOrWhiteSpace item.Reason then "" else item.Reason.Trim() }
+
+        { NotApplicable = exceptions.NotApplicable |> List.map trimmed
+          Waived = exceptions.Waived |> List.map trimmed }
+
     // One trusted User confirmation approves the current plan and its named guard exceptions.
     // Each exception gets its own User Decision of the disposition's kind, so existing disposition rules apply unchanged.
     let private decidePlanApproval
@@ -6333,9 +6353,11 @@ module private Domain =
             if planApproved task then
                 return! Error(InvalidTransition "the plan is already approved")
 
+            let canonical = canonicalPlanExceptions proposed
+
             let requested =
-                (proposed.NotApplicable |> List.map (fun item -> item, true))
-                @ (proposed.Waived |> List.map (fun item -> item, false))
+                (canonical.NotApplicable |> List.map (fun item -> item, true))
+                @ (canonical.Waived |> List.map (fun item -> item, false))
 
             if (requested |> List.map (fun (item, _) -> item.GuardId) |> List.distinct).Length <> requested.Length then
                 return! Error(InvalidInput "a guard can be named only once in a plan approval")
@@ -6355,7 +6377,7 @@ module private Domain =
                         Error(InvalidTransition $"Guard '{id}' is always applicable and cannot be marked NotApplicable")
                     | Some { Waiver = NotWaivable } when not isNotApplicable ->
                         Error(InvalidTransition $"Guard '{id}' is not waivable")
-                    | Some _ -> Ok(id, item.Reason.Trim(), isNotApplicable))
+                    | Some _ -> Ok(id, item.Reason, isNotApplicable))
                 |> collectResults
 
             let! outcome =
@@ -7171,6 +7193,21 @@ module private Domain =
             snd (draftProfileSync profile task)
         | _ -> task
 
+    // The command as decide normalizes and persists it, derived with the same validation decide runs.
+    // A command that reached the User-authority denial has already passed that validation.
+    let internal canonicalCommand (task: TaskModel) (command: TaskCommand) : TaskCommand =
+        match command with
+        | ApplyContractPatch (patch, decisionRef) ->
+            match validateContractPatch task patch with
+            | Ok valid -> ApplyContractPatch(valid, decisionRef)
+            | Error _ -> command
+        | ApprovePlan exceptions -> ApprovePlan(canonicalPlanExceptions exceptions)
+        | ReclassifyTask request ->
+            match nonEmpty "reclassification reason" request.Reason with
+            | Ok reason -> ReclassifyTask { request with Reason = reason }
+            | Error _ -> command
+        | _ -> command
+
     // A missing or drifted profile no longer refuses mutation. The guards
     // materialized when the task was created remain the policy; a Draft contract
     // still absorbs the current profile so its guards are materialized before the
@@ -7498,6 +7535,77 @@ module private Domain =
 let decideAt (profiles: Map<string, EffectiveProfile>) (now: DateTimeOffset) (task: TaskModel) command =
     Domain.decide profiles now task command
 
+// Only the commands that can require a User decision need an identity; the rest are never prepared.
+let private trustedCommandParts (command: TaskCommand) =
+    let reference (decisionRef: DecisionRef option) =
+        decisionRef |> Option.map (fun (DecisionRef text) -> text) |> Option.defaultValue ""
+
+    match command with
+    | ApprovePlan exceptions ->
+        let entries (items: PlanException list) = counted (items |> List.collect (fun item -> [ item.GuardId; item.Reason ]))
+        ("approve-plan" :: entries exceptions.NotApplicable) @ entries exceptions.Waived
+    | ApplyContractPatch (patch, decisionRef) -> [ "patch"; contractPatchIdOf patch; reference decisionRef ]
+    | ReconcileContractDrift plan -> [ "reconcile"; contractReconciliationId plan ]
+    | ReclassifyTask request ->
+        [ "reclassify"
+          request.Kind |> Option.map kindToString |> Option.defaultValue ""
+          request.Profile |> Option.defaultValue ""
+          request.Reason ]
+    | MarkGuardNotApplicable (id, decisionRef) -> [ "mark-not-applicable"; id; reference decisionRef ]
+    | WaiveGuard (id, decisionRef) -> [ "waive-guard"; id; reference decisionRef ]
+    | _ -> []
+
+let private trustedBinding
+    (profiles: Map<string, EffectiveProfile>)
+    (task: TaskModel)
+    (effective: TaskModel)
+    (command: TaskCommand)
+    (operation: string)
+    (kind: DecisionKind)
+    (target: DecisionTarget)
+    (additions: Guard list)
+    =
+    let snapshot (model: TaskModel) = model |> Dto.fromDomain |> Dto.toJson
+
+    let profileParts =
+        profiles
+        |> Map.toList
+        |> List.collect (fun (id, profile) ->
+            let origin =
+                match profile.Origin with
+                | BuiltIn -> "builtIn"
+                | Global -> "global"
+                | Project -> "project"
+                | Overlay -> "overlay"
+
+            [ id; profile.Fingerprint; origin ])
+
+    let guardParts (guard: Guard) =
+        let spec: GuardSpec =
+            { Id = guard.Id
+              Target = guard.Target
+              Checkpoint = guard.Checkpoint
+              Requirement = guard.Requirement
+              Applicability = guard.Applicability
+              Waiver = guard.Waiver }
+
+        canonicalGuardSpec spec + "|" + guardOriginToString guard.Origin
+
+    [ "trusted-binding"
+      task.Id
+      string task.StateRevision
+      string task.ContractRevision
+      task.ContractFingerprint
+      snapshot task
+      snapshot effective
+      operation
+      decisionKindToString kind
+      decisionTargetToString target ]
+    @ counted (trustedCommandParts command)
+    @ counted profileParts
+    @ counted (additions |> List.map guardParts)
+    |> canonicalHash
+
 let internal prepareTrustedDecision
     (profiles: Map<string, EffectiveProfile>)
     (now: DateTimeOffset)
@@ -7515,6 +7623,24 @@ let internal prepareTrustedDecision
             && metadata.DecisionKind.IsSome ->
             match metadata.DecisionKind, metadata.Target with
             | Some kind, Some target ->
+                let effective = Domain.effectiveTask profiles task
+
+                let additions =
+                    match command with
+                    | ReclassifyTask request -> Domain.reclassificationGuardAdditions profiles task request
+                    | _ -> []
+
+                let capabilities =
+                    match command with
+                    | ReclassifyTask request ->
+                        let required (profile: EffectiveProfile) = profile.Definition.CapabilityEnvelope.Required
+
+                        Map.tryFind (request.Profile |> Option.defaultValue task.Profile) profiles
+                        |> Option.map (fun target ->
+                            { CurrentRequired = Map.tryFind task.Profile profiles |> Option.map required
+                              TargetRequired = required target })
+                    | _ -> None
+
                 Ok
                     { TaskId = task.Id
                       StateRevision = task.StateRevision
@@ -7522,13 +7648,33 @@ let internal prepareTrustedDecision
                       Operation = metadata.Operation
                       Kind = kind
                       Target = target
-                      Task = Domain.effectiveTask profiles task
-                      GuardAdditions =
-                        (match command with
-                         | ReclassifyTask request -> Domain.reclassificationGuardAdditions profiles task request
-                         | _ -> []) }
+                      Task = effective
+                      GuardAdditions = additions
+                      Capabilities = capabilities
+                      Canonical = Domain.canonicalCommand effective command
+                      Binding = trustedBinding profiles task effective command metadata.Operation kind target additions }
             | _ -> Error errors
         | _ -> Error errors
+
+// Only this canonical denial can lead from the ordinary Coordinator path to a native confirmation.
+let internal isUserAuthorityDenial (error: RuntimeError) =
+    match error with
+    | AuthorityDenied (metadata, _) ->
+        metadata.RequiredAuthority = MinimumAuthority.UserAuthority
+        && metadata.Target.IsSome
+        && metadata.DecisionKind.IsSome
+    | _ -> false
+
+// A command that needs no new User decision, or fails for another reason, keeps its own diagnostic.
+let private preparedTrustedDecision
+    (profiles: Map<string, EffectiveProfile>)
+    (task: TaskModel)
+    (command: TaskCommand)
+    : Result<TrustedDecisionRequest, RuntimeError> =
+    match prepareTrustedDecision profiles DateTimeOffset.UtcNow task command with
+    | Ok request -> Ok request
+    | Error [ error ] -> Error error
+    | Error errors -> Error(InvalidInput(errors |> List.map errorMessage |> String.concat "; "))
 
 // Revalidation under the lock prevents stale confirmation from authorizing a changed task.
 let internal decideTrustedAt
@@ -8607,6 +8753,13 @@ let private decideWithObservation
                     return events
             })
 
+// The structured authority remediation passes through unchanged instead of being flattened into a
+// text-only InvalidInput; every other error list keeps its flattened envelope.
+let private decisionFailure (errors: RuntimeError list) : RuntimeError =
+    match errors |> List.tryPick (fun error -> match error with AuthorityDenied _ -> Some error | _ -> None) with
+    | Some authorityError -> authorityError
+    | None -> InvalidInput(errors |> List.map errorMessage |> String.concat "; ")
+
 let private applyCore profilesDirectory root id expectedRevision command (observer: PathObserver option) : Async<Result<TaskModel, RuntimeError>> =
     async {
         match sidecarPath root id with
@@ -8629,23 +8782,7 @@ let private applyCore profilesDirectory root id expectedRevision command (observ
                                     return Error(Conflict(expectedRevision, task.StateRevision))
                                 else
                                     match! decideWithObservation profiles task command observer with
-                                    | Error errors ->
-                                        // carry the structured authority remediation
-                                        // through unchanged instead of flattening it
-                                        // into a text-only InvalidInput. Every other
-                                        // error list keeps its existing flattened
-                                        // envelope.
-                                        match
-                                            errors
-                                            |> List.tryPick (fun error ->
-                                                match error with
-                                                | AuthorityDenied _ -> Some error
-                                                | _ -> None)
-                                        with
-                                        | Some authorityError -> return Error authorityError
-                                        | None ->
-                                            return
-                                                Error(InvalidInput(errors |> List.map errorMessage |> String.concat "; "))
+                                    | Error errors -> return Error(decisionFailure errors)
                                     | Ok events ->
                                         let next = evolve task events
                                         let next = { next with StateRevision = task.StateRevision + 1 }
@@ -8703,14 +8840,9 @@ let internal applyTrustedTask
                             | Ok task when task.StateRevision <> expectedRevision ->
                                 return Error(Conflict(expectedRevision, task.StateRevision))
                             | Ok task ->
-                                match prepareTrustedDecision profiles DateTimeOffset.UtcNow task command with
-                                | Error [ (AuthorityDenied(metadata, _) as error) ] when
-                                    metadata.DecisionRefStatus = DecisionRefStatus.Present ->
-                                    return Error error
-                                | Error _ ->
-                                    return Error(InvalidTransition "the command does not require a new trusted User decision")
-                                | Ok request ->
-                                    return Ok(profiles, task, request, rawBytes)
+                                match preparedTrustedDecision profiles task command with
+                                | Error error -> return Error error
+                                | Ok request -> return Ok(profiles, task, request, rawBytes)
                     })
 
             match prepared with
@@ -8775,6 +8907,50 @@ let internal applyTrustedTask
                                                     | Ok() -> return Ok next
                             })
       }
+
+type internal PreviewClassification =
+    | OrdinaryCommand
+    | UserAuthorityRequired of TrustedDecisionRequest
+
+// Read-only: classifies the command exactly as task_apply would reach it, without prompting, deciding for effect or persisting.
+let internal classifyTask
+    profilesDirectory
+    root
+    id
+    expectedRevision
+    command
+    (observer: PathObserver)
+    : Async<Result<PreviewClassification, RuntimeError>> =
+    async {
+        match sidecarPath root id with
+        | Error error -> return Error error
+        | Ok(path, taskDirectory) ->
+            let! profilesResult = resolveProfiles profilesDirectory root
+
+            match profilesResult with
+            | Error error -> return Error error
+            | Ok profiles ->
+                return!
+                    withExistingSidecar root taskDirectory path (fun () ->
+                        async {
+                            let! taskResult = readTaskWithSnapshot root id profiles path
+
+                            match taskResult with
+                            | Error error -> return Error error
+                            | Ok(task, _) when task.Id <> id ->
+                                return Error(InvalidInput "runtime task identity does not match requested task")
+                            | Ok(task, _) when task.StateRevision <> expectedRevision ->
+                                return Error(Conflict(expectedRevision, task.StateRevision))
+                            | Ok(task, _) ->
+                                match! decideWithObservation profiles task command (Some observer) with
+                                | Ok _ -> return Ok OrdinaryCommand
+                                | Error errors ->
+                                    match decisionFailure errors with
+                                    | denial when isUserAuthorityDenial denial ->
+                                        return preparedTrustedDecision profiles task command |> Result.map UserAuthorityRequired
+                                    | failure -> return Error failure
+                        })
+    }
 
 let validateTask profilesDirectory root id : Async<Result<TaskModel, RuntimeError>> =
     async {

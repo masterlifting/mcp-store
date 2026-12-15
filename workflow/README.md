@@ -62,7 +62,7 @@ violation. The rollback guarantee is narrow. A task without `changeTracking`
 stays readable and usable by a 9.x producer, and ordinary evidence and work
 recorded there are preserved. A 9.x producer rejects a sidecar that carries
 `changeTracking` with `task schema is invalid` in every tool and Workflow does
-not strip or migrate it, so finish and archive such tasks on 10.0.1 before
+not strip or migrate it, so finish and archive such tasks on 11.0.0 before
 downgrading; active change-tracked tasks are not preserved across a downgrade,
 and a rollback does not restore a previous complete revision of a task.
 
@@ -101,7 +101,10 @@ User-authority requirements fail closed: ordinary `add-decision` cannot
 manufacture User authority. For `task_apply`, only a canonical User-authority
 denial from the ordinary Coordinator path can start the client's native form
 confirmation; routine Coordinator applies stay prompt-free. The confirmation is
-not a tool argument and does not change the public tool schema.
+not a tool argument and no argument grants authority. The only related
+argument is the optional `previewFingerprint`, which merely selects the prompt
+text of a command that still needs a new User decision (see
+[Confirmation preview](#confirmation-preview)).
 
 - A client without form elicitation gets a distinct
   unsupported-native-confirmation diagnostic before any prompt.
@@ -119,6 +122,111 @@ rather than retry.
 User-required mutations run only through the host's exact-context
 prepare/confirm/revalidate/apply seam, which is not model-callable. Do not forge
 authority, edit task records directly, or infer permission to mutate user data.
+
+### Confirmation preview
+
+`task_preview {projectRoot, taskId, expectedStateRevision, command}` takes the
+`task_apply` command schema and is read-only: it never prompts, creates a
+Decision, persists or changes a revision, and persists no preview. It prepares
+the command through the same profile resolution, task read and User-authority
+classification as `task_apply` and returns `taskId`, `stateRevision` and
+`requiresUserAuthority`. For a command that needs no User authority that is all
+(`false`). For a User-authority command it adds `operation`, `decisionKind`,
+`target`, `previewText` and `previewFingerprint`. An invalid, stale or
+otherwise denied command fails exactly as `task_apply` would, without a prompt.
+
+The authority is the same set as before: `approve-plan`; baselined weakening
+`apply-contract-patch`; `reconcile-contract-drift` with `acceptExternalContract`;
+baselined weakening `reclassify-task`; and `mark-not-applicable` or
+`waive-guard` where the guard requires User authority.
+
+`previewText` shows the command as `task_apply` stores it, not as it was typed.
+The preview, the prompt and the compact action name are rendered from the
+canonical command that the same validation `task_apply` runs produces: contract
+patches carry trimmed identifiers and text and sorted dependencies, plan
+exception and reclassification reasons are trimmed, and a padded criterion or
+WorkItem identifier resolves its target. A padded `setObjective` therefore
+previews the trimmed stored objective, a padded criterion identifier shows the
+verified-to-pending warning, and dependencies appear sorted. A command that fails
+validation fails the preview exactly as it fails `task_apply`. The
+`previewFingerprint` still binds the command exactly as submitted, so a
+differently padded but equivalent command has its own fingerprint.
+
+`previewText` is deterministic and shows every character that renders nothing.
+Backslash, line feed and every control, format, separator, private-use,
+unassigned, unpaired-surrogate, non-space whitespace or default-ignorable
+character is escaped (`\\`, `\n` followed by a cosmetic line break inside
+multi-line value blocks, `\uXXXX`, or `\UXXXXXXXX` for a non-printing
+supplementary-plane scalar; printable ones such as emoji stay literal). The
+default-ignorable set beyond the format category is U+034F, the Hangul and
+Khmer fillers, the Mongolian and variation selectors U+180B–U+180F and
+U+FE00–U+FE0F, U+3164, U+FFA0 and the supplementary variation selectors
+U+E0100–U+E01EF, so a change made only of such a character is visible. Other
+combining marks stay literal and render with their base character. A space stays
+literal only between two other characters, so leading, trailing and repeated
+spaces are visible. Nothing is truncated. It shows:
+
+- `approve-plan`: the effective contract (objective, scope, non-goals,
+  acceptance criteria), the WorkItem tree with titles, states and
+  dependencies, every effective guard including profile-synced ones with
+  origin, policies and disposition, and the named exceptions grouped as not
+  applicable and waived, each with guard, reason and consequence.
+- `acceptExternalContract`: the current contract text and the recorded
+  fingerprint, with an explicit statement that the previously recorded text is
+  unavailable (only its fingerprint is kept).
+- Patches, dependency changes, reclassification and guard dispositions: the
+  existing details, warnings and word changes, plus the complete current and new
+  values. A reclassification also shows what makes it a weakening: the required
+  capabilities of the current and the new profile and the capabilities removed
+  and added (a kind change is shown as such; a current profile missing from the
+  registry is stated and counts as weakening), the existing guards that stay in
+  force, and each newly materialized guard with its origin, applicability,
+  waiver policy and disposition, or `(none)`.
+
+`previewFingerprint` is a SHA-256 hex digest computed statelessly and never
+stored. It covers the prepared command, operation, decision kind and target;
+task identity, `stateRevision`, `contractRevision`, contract fingerprint and the
+serialized stored and effective task; the effective profile context (identifier,
+fingerprint and origin of every profile); the guard additions of a
+reclassification; and the exact `previewText`. `task_preview` and `task_apply`
+share the calculation.
+
+`task_apply` accepts an optional `previewFingerprint` (64 lowercase hexadecimal
+characters). It is read only by the trusted User-authority path; an apply
+without it keeps the existing behavior: an ordinary command stays prompt-free,
+`approve-plan` and `reconcile-contract-drift` with `acceptExternalContract` keep
+their existing compact action/task prompt, and every other User-authority
+command takes the full-content prompt.
+
+- Absent: for every User-authority command except `approve-plan` and
+  `acceptExternalContract`, the native prompt is the same `previewText` followed
+  by `Approve this change?`, so a client that cannot show the preview first still
+  shows the full content. `approve-plan` and `acceptExternalContract` keep their
+  existing compact action/task prompt because consumers such as Harness present
+  their detail in chat; `task_preview` still returns their full content.
+- Present: the call goes straight to the trusted preparation and never applies
+  as an ordinary command first. If the command no longer needs a new User
+  decision (for example a profile edit after the preview made a
+  reclassification non-weakening) or fails for another reason, the call fails
+  with that diagnostic, before any prompt, and persists nothing; a fingerprint
+  never turns into an unprompted apply.
+- Present and equal to the fingerprint of the request `task_apply` prepared: the
+  native prompt names only the action and the task, for example
+  `Approve the removal of work item W2 for GHI-2?`, with no diff or explanation.
+- Present but different (state, profile or command changed, or never previewed):
+  the call fails with `INVALID_TRANSITION` asking for a fresh preview, before any
+  prompt, and persists nothing.
+
+The unsupported-client diagnostic, the confirmation answer rules, the exact
+revalidation and the atomic apply are unchanged. The preview is authoritative
+content: a consumer must display `previewText` to the User before passing its
+`previewFingerprint`, because the compact prompt no longer carries the details.
+Workflow cannot verify what was displayed. A consumer that does not display the
+preview, or whose client presentation is not qualified, omits the fingerprint
+and keeps the canonical full-content fallback, or the existing compact action
+prompt for `approve-plan` and `acceptExternalContract`. The preview and the
+prompt are not a new authority: only the native acceptance of the elicitation
+approves.
 
 ### Trust model
 
@@ -209,8 +317,9 @@ before any prompt.
 It then asks one native User confirmation showing only
 `Approve the execution plan for <TASK-ID>?`. Before invoking it, consumers must
 display the full effective plan: contract, WorkItems, guards, exceptions with
-reasons and effects, and profile-drift guard sync. Workflow does not verify what
-was displayed. On approval one atomic write records a User
+reasons and effects, and profile-drift guard sync. `task_preview` returns exactly
+that content ([Confirmation preview](#confirmation-preview)). Workflow does not
+verify what was displayed. On approval one atomic write records a User
 `userDecision` targeting `planApproval:<taskId>`, baselines a Draft contract,
 and per exception adds a User `applicabilityDecision` or `waiverDecision` with
 the same confirmation reference and the reason as rationale, and sets the
@@ -223,12 +332,13 @@ later plan version.
 A started research task that is reclassified to execution is already baselined:
 further starts need `approve-plan`, which then does not re-baseline.
 
-Accepting an externally edited contract shows only
-`Accept the externally edited contract for <TASK-ID>?`; consumers must display
-the drifted contract before invoking it. Other baselined confirmations show
-only changed words (removed/added, with invisible differences escaped),
-removed/added dependencies, or (for weakening reclassification) changed values,
-reason, warning and added guards. Warnings remain visible.
+Weakening patches, reclassification and guard dispositions without a
+`previewFingerprint` show the `task_preview` text, with invisible differences
+escaped and warnings visible, followed by `Approve this change?`. `approve-plan`
+and `acceptExternalContract` keep their existing compact action/task prompt
+without a fingerprint while their `task_preview` text remains the full plan or
+contract for consumers to display. With a matching `previewFingerprint` every
+User-authority confirmation is one line naming the action and the task instead.
 
 Guard evidence scope: a task-target `evidenceRequired` guard counts task Evidence;
 a WorkItem-target `evidenceRequired` guard counts the Evidence the WorkItem
@@ -590,9 +700,10 @@ still blocks delivery.
 
 ## MCP host
 
-The ten tools are served over stdio by the official MCP SDK through the shared
-[`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter; schemas,
-validation and payloads are unchanged. The runtime closure adds
+The eleven tools are served over stdio by the official MCP SDK through the shared
+[`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter; existing
+schemas, validation and payloads are unchanged except for the added
+`task_preview` tool and the optional `task_apply` argument `previewFingerprint`. The runtime closure adds
 `DiffPlex.dll`, `ModelContextProtocol.Core.dll` and
 `Microsoft.Extensions.AI.Abstractions.dll`.
 The protocol is pinned to `2025-11-25` because OpenCode prefers `2026-07-28`,

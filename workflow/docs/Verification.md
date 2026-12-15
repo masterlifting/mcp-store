@@ -255,10 +255,12 @@ requires separate exact operator authorization.
 
 ## Plan approval (disposable only)
 
-The native form shows only `Approve the execution plan for <TASK-ID>?`.
-Before invoking approval, the consumer displays the full effective plan:
-contract, WorkItems, guards, exceptions with reasons and effects, and any
-profile-drift guard sync. Workflow does not verify what was displayed.
+`approve-plan` always asks the compact `Approve the execution plan for
+<TASK-ID>?` prompt. Before invoking it, the consumer must display the full
+effective plan (the `task_preview` text: contract, WorkItems, guards, exceptions
+with reasons and effects, and any profile-drift guard sync). Supplying a
+matching `previewFingerprint` binds that displayed preview; without one the
+existing compact prompt remains. Workflow does not verify what was displayed.
 
 Use the isolated setup of the previous section. On a Draft execution task with
 two WorkItems (one depending on the other) and three task-design guards (one
@@ -270,7 +272,8 @@ two WorkItems (one depending on the other) and three task-design guards (one
   the `always` guard, an unknown or repeated guard ID, a blank reason, or a waiver
   of a `notWaivable` guard fails with no prompt and no write.
 - `{"type":"approve-plan","notApplicable":[{"guardId":"G1","reason":"..."}],"waive":[{"guardId":"G2","reason":"..."}]}`
-  shows the question-only form. Decline:
+  requests the compact `Approve the execution plan for <TASK-ID>?` form while
+  `task_preview` returns the full plan. Decline:
   bytes unchanged. Change the task during an open form, then accept: stale
   rejection, no write.
 - Accept on unchanged state: one revision increment, Baselined contract, a User
@@ -292,9 +295,80 @@ two WorkItems (one depending on the other) and three task-design guards (one
 
 ## Compact confirmations (disposable only)
 
-- Objective, scope, non-goal, criterion-text and WorkItem-title changes show only changed words (removed/added); invisible characters are escaped as `\uXXXX`.
-- Dependency changes show only removed and added dependencies; removal shows the removed member. Warnings are retained.
-- Weakening reclassification shows only changed values, reason, warning and added guards.
+- For weakening patches, reclassification and guard dispositions, the prompt without a fingerprint and `previewText` are one canonical rendering (the prompt adds `Approve this change?`). `approve-plan` and `acceptExternalContract` keep their existing compact no-fingerprint action/task prompts while `previewText` carries their full content. Objective, scope, non-goal, criterion-text and WorkItem-title changes show the changed words (removed/added) and both complete values. Invisible BMP characters (including default-ignorable ones such as U+034F and U+FE0F) are escaped as `\uXXXX` and non-printing supplementary scalars (including U+E0100–U+E01EF) as `\UXXXXXXXX`.
+- Dependency changes show the removed and added dependencies and both complete sorted sets; removal shows the removed member. Warnings are retained.
+- Weakening reclassification shows the changed values, reason, capabilities, retained and newly materialized guards, and the warning.
+- Canonical values: with surrounding spaces, a `setObjective` text, a criterion or WorkItem identifier, dependency identifiers (also unsorted), a plan exception reason and a reclassification reason appear trimmed and sorted by `task_apply` validation; the apply stores the same values (a reclassification reason is validated for display and is not persisted). A padded identifier of a verified criterion shows the verified-to-pending warning, and the apply stores the same trimmed values the preview showed.
+
+## Confirmation preview (disposable only)
+
+These are candidate instructions, not execution evidence, and they do not
+qualify any client's presentation of the native form. Use a disposable root and
+a client that supports form elicitation; contract and plan content is in the
+[README](../README.md#confirmation-preview).
+
+1. `tools/list` shows `task_preview` with the same `command` schema as
+   `task_apply`, and `task_apply` with the optional `previewFingerprint`.
+2. Read-only. On a Draft execution task with guards (one `explicitDecision:user`,
+   one `waivableBy:user`), capture `runtime.json` bytes and `stateRevision`, call
+   `task_preview` with `approve-plan` and named exceptions (reasons with a tab,
+   a backslash, a line break, a zero-width space and trailing and repeated
+   spaces), and verify no prompt appeared and the bytes and revision are
+   unchanged. Verify `requiresUserAuthority` is `true`, the operation, decision
+   kind and target match the authority block of an ordinary `task_apply` denial,
+   and `previewText` shows the full contract, the WorkItem tree with states and
+   dependencies, every effective guard, and the exceptions grouped as not
+   applicable and waived with reason and consequence. Verify the invisible
+   characters appear only as escapes (`\uXXXX`, or `\UXXXXXXXX` for a
+   non-printing supplementary scalar such as U+E0001) and nothing is truncated.
+   A baselined `setObjective` that only appends U+034F, U+FE0F or U+E0100 shows
+   the character as an escape in both the changed words and the new value, and
+   an emoji stays literal. A second call
+   returns an identical `previewText` and `previewFingerprint`, including from
+   another server process.
+3. Classification and errors. An ordinary command (for example `add-question`)
+   returns `requiresUserAuthority: false` and no text or fingerprint. An unknown
+   guard, a blank reason, a stale `expectedStateRevision`, an unknown task and a
+   malformed command fail as `task_apply` fails, with no prompt and no write.
+4. Other operations on a baselined task: `setObjective`, `setScope`,
+   `setNonGoals`, criterion and WorkItem title updates, criterion and WorkItem
+   removal and a dependency drop show the existing changes and warnings plus the
+   complete current and new values. `mark-not-applicable` and `waive-guard`
+   show the guard and warning, a weakening `reclassify-task` shows the changed
+   values, reason, the required capabilities of the current and new profile with
+   those removed and added (a same-kind profile change that drops a required
+   capability and adds no guard shows the removal and `(none)` newly
+   materialized guards; a current profile missing from the registry is
+   stated), the existing guards that stay in force, the newly materialized guards
+   with origin, applicability, waiver
+   and disposition, and the warning, and `reconcile-contract-drift` with
+   `acceptExternalContract` on a task whose persisted contract was edited out of
+   band shows the current contract text and states that the prior recorded text
+   is unavailable.
+5. Binding. Apply with the returned `previewFingerprint` on unchanged state: the
+   native prompt is the one-line action and task question without details; decline
+   leaves bytes and revision unchanged and accept applies once. Without
+   `previewFingerprint`, a weakening patch or reclassification prompt is the
+   `previewText` followed by `Approve this change?`, while `approve-plan` keeps
+   `Approve the execution plan for <TASK-ID>?` and `acceptExternalContract` keeps
+   `Accept the externally edited contract for <TASK-ID>?` (their `previewText`
+   still carries the full plan or contract). With a fingerprint of another command or text, a
+   fingerprint taken before any state change, profile edit or revision change,
+   or a malformed value, `task_apply` fails (`INVALID_TRANSITION` or
+   `INVALID_INPUT`) without a prompt and without a write. An ordinary command
+   applied with a fingerprint is rejected, never applied. A fingerprint is never
+   applied as an ordinary command: after a preview of a weakening
+   `reclassify-task`, edit the target profile so it requires every capability the
+   current profile requires (the reclassification no longer needs User authority,
+   revision unchanged) and apply with the earlier fingerprint: it fails
+   (`INVALID_TRANSITION`, the command does not require a new User decision) with no
+   prompt, no write and the revision unchanged, while the same command without a
+   fingerprint applies prompt-free. A command that fails for another reason keeps
+   its own diagnostic. A client without form
+   elicitation still gets the unsupported-confirmation diagnostic, with or without a
+   fingerprint, while `task_preview` still answers.
+
+Record each unrun case as unqualified.
 
 ## Review evidence (disposable only)
 
@@ -312,8 +386,8 @@ authenticated.
    effective owner and complete `W2` with it: expect the guard to deny
    completion with `runtime.json` bytes and `stateRevision` unchanged. Repeat
    with no `producerId`: also denied.
-3. Retired surface: `tools/list` shows exactly ten tools (the nine task and
-   profile tools plus `task_changes`) and no `task_coverage`; calling
+3. Retired surface: `tools/list` shows exactly eleven tools (the nine task and
+   profile tools plus `task_changes` and `task_preview`) and no `task_coverage`; calling
    `task_coverage` is refused as an unknown tool; `task_apply` rejects
    `track-changes` and `record-coverage` as unknown command types; `add-guard`
    with `"requirement":"coverageRequired"` is rejected. Each rejection persists
@@ -534,25 +608,25 @@ fixture in item 8 relies on that.
     restores reads. A top-level `tracking` or `coverage` property remains
     rejected with `task schema is invalid` as in
     [Review evidence](#review-evidence-disposable-only).
-11. Retired surface. `tools/list` shows exactly ten tools including
-    `task_changes` and no `task_coverage`; calling `task_coverage` is refused;
+11. Retired surface. `tools/list` shows exactly eleven tools including
+    `task_changes` and `task_preview` and no `task_coverage`; calling `task_coverage` is refused;
     `task_apply` still rejects `track-changes` and `record-coverage`, and
     `add-guard` still rejects `coverageRequired`.
 12. Rollback to 9.x (narrow guarantee). Obtain the installed 9.0.0 producer
     and its `distribution.json` (version and revision) and compare it with the
     candidate; do not read or copy credentials or session stores.
-    - A task without `changeTracking`: create it and record evidence on 10.0.1,
+    - A task without `changeTracking`: create it and record evidence on 11.0.0,
       then start the 9.x producer on the same root. It reads the task (nine
       tools, no `task_changes`), accepts ordinary commands such as `start` and
-      `add-evidence`, and validates it. Return to 10.0.1: the task, the
+      `add-evidence`, and validates it. Return to 11.0.0: the task, the
       evidence recorded by both producers and the work state are all present.
     - A task with `changeTracking`: `task_get`, `task_status`, `task_ready`,
       `task_validate`, `task_apply` and `task_clean` on 9.x each fail with
       `task schema is invalid` (unknown property `changeTracking`), and
-      `runtime.json` bytes are unchanged; 10.0.1 still reads it. The guarantee
+      `runtime.json` bytes are unchanged; 11.0.0 still reads it. The guarantee
       stops there: Workflow does not migrate or strip `changeTracking`, and it
       does not keep such a task usable across a downgrade. Finish and archive
-      the task on 10.0.1 (`task_clean` `archive`) before downgrading; after
+      the task on 11.0.0 (`task_clean` `archive`) before downgrading; after
       that, 9.x no longer meets the rejected sidecar and creates new tasks in
       the same root normally. Rollback does not restore a previous complete
       revision of a task.
