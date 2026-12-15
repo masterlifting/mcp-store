@@ -18,7 +18,17 @@ type ApplyOperation =
     { Root: string
       TaskId: string
       ExpectedStateRevision: int
-      Command: TaskCommand }
+      Command: TaskCommand
+      // Fingerprint of the preview the caller displayed; only a User-authority apply reads it.
+      PreviewFingerprint: string option }
+
+// The deterministic content and binding of one prepared User-authority operation; nothing is stored.
+type TrustedPreview =
+    { Operation: string
+      Kind: DecisionKind
+      Target: DecisionTarget
+      Text: string
+      Fingerprint: string }
 
 type ValidateOperation =
     { Root: string
@@ -65,21 +75,58 @@ let execute profilesDirectory operation : Async<Result<TaskModel, RuntimeError>>
 let executeGet (request: GetOperation) =
     getTaskWithChecklistStatus request.Root request.TaskId (Some (WorkflowGit.observer request.Root))
 
+// Preview and apply prepare the same request, so a fingerprint matches only the exact content the caller displayed.
+let internal executePreview profilesDirectory (request: ApplyOperation) : Async<Result<TrustedPreview option, RuntimeError>> =
+    async {
+        let! classified =
+            classifyTask profilesDirectory request.Root request.TaskId request.ExpectedStateRevision request.Command (WorkflowGit.observer request.Root)
+
+        return
+            classified
+            |> Result.map (fun classification ->
+                match classification with
+                | OrdinaryCommand -> None
+                | UserAuthorityRequired trusted ->
+                    Some(
+                        { Operation = trusted.Operation
+                          Kind = trusted.Kind
+                          Target = trusted.Target
+                          Text = WorkflowConfirmation.preview request.Root trusted
+                          Fingerprint = WorkflowConfirmation.fingerprint request.Root trusted }
+                        : TrustedPreview
+                    ))
+    }
+
+// A supplied fingerprint selects the compact prompt only for the exact preview it was computed from.
+let private confirmationMessage (request: ApplyOperation) (trusted: TrustedDecisionRequest) : Result<string, RuntimeError> =
+    match request.PreviewFingerprint with
+    | None -> Ok(WorkflowConfirmation.message request.Root trusted.Operation trusted.Task trusted.GuardAdditions trusted.Command)
+    | Some fingerprint when fingerprint = WorkflowConfirmation.fingerprint request.Root trusted ->
+        Ok(WorkflowConfirmation.compact trusted)
+    | Some _ -> Error(InvalidTransition "the preview fingerprint does not match the current request; refresh the preview, display it, and retry")
+
 // Limiting prompts to canonical denials avoids changing routine Coordinator applies.
 let internal executeApplyWithTrustedConfirmation
     profilesDirectory
     (request: ApplyOperation)
     (nativeConfirmationSupported: bool)
-    (confirm: TrustedConfirmationCallback)
+    (prompt: string -> Async<string option>)
     : Async<Result<TaskModel, RuntimeError>> =
+    // A mismatched fingerprint fails here, before any prompt is shown.
+    let confirm (trusted: TrustedDecisionRequest) : Async<Result<string option, RuntimeError>> =
+        async {
+            match confirmationMessage request trusted with
+            | Error error -> return Error error
+            | Ok message ->
+                let! reference = prompt message
+                return Ok reference
+        }
+
     async {
         let! ordinary = applyObserved profilesDirectory request
 
         match ordinary with
-        | Error(AuthorityDenied (metadata, _))
-            when metadata.RequiredAuthority = MinimumAuthority.UserAuthority
-                 && metadata.Target.IsSome
-                 && metadata.DecisionKind.IsSome ->
+        | Error error when isUserAuthorityDenial error ->
             if not nativeConfirmationSupported then
                 return
                     Error(
