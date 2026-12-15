@@ -292,7 +292,7 @@ two WorkItems (one depending on the other) and three task-design guards (one
 
 ## Compact confirmations (disposable only)
 
-- Objective, scope, non-goal, criterion-text and WorkItem-title changes show only changed words (removed/added); the detailed prompt keeps its existing `\uXXXX` escaping and does not use `\UXXXXXXXX`. In `previewText`, invisible BMP characters are escaped as `\uXXXX` and non-printing supplementary scalars as `\UXXXXXXXX`.
+- Objective, scope, non-goal, criterion-text and WorkItem-title changes show only changed words (removed/added); the detailed prompt keeps its existing `\uXXXX` escaping and does not use `\UXXXXXXXX`. In `previewText`, invisible BMP characters (including default-ignorable ones such as U+034F and U+FE0F) are escaped as `\uXXXX` and non-printing supplementary scalars (including U+E0100–U+E01EF) as `\UXXXXXXXX`.
 - Dependency changes show only removed and added dependencies; removal shows the removed member. Warnings are retained.
 - Weakening reclassification shows only changed values, reason, warning and added guards.
 
@@ -316,7 +316,10 @@ a client that supports form elicitation; contract and plan content is in the
    dependencies, every effective guard, and the exceptions grouped as not
    applicable and waived with reason and consequence. Verify the invisible
    characters appear only as escapes (`\uXXXX`, or `\UXXXXXXXX` for a
-   non-printing supplementary scalar such as U+E0001) and nothing is truncated. A second call
+   non-printing supplementary scalar such as U+E0001) and nothing is truncated.
+   A baselined `setObjective` that only appends U+034F, U+FE0F or U+E0100 shows
+   the character as an escape in both the changed words and the new value, and
+   an emoji stays literal. A second call
    returns an identical `previewText` and `previewFingerprint`, including from
    another server process.
 3. Classification and errors. An ordinary command (for example `add-question`)
@@ -328,8 +331,13 @@ a client that supports form elicitation; contract and plan content is in the
    removal and a dependency drop show the existing changes and warnings plus the
    complete current and new values. `mark-not-applicable` and `waive-guard`
    show the guard and warning, a weakening `reclassify-task` shows the changed
-   values, reason, warning and added guards with origin, applicability, waiver
-   and disposition, and `reconcile-contract-drift` with
+   values, reason, the required capabilities of the current and new profile with
+   those removed and added (a same-kind profile change that drops a required
+   capability and adds no guard shows the removal and `(none)` newly
+   materialized guards; a current profile missing from the registry is
+   stated), the existing guards that stay in force, the newly materialized guards
+   with origin, applicability, waiver
+   and disposition, and the warning, and `reconcile-contract-drift` with
    `acceptExternalContract` on a task whose persisted contract was edited out of
    band shows the current contract text and states that the prior recorded text
    is unavailable.
@@ -341,7 +349,15 @@ a client that supports form elicitation; contract and plan content is in the
    fingerprint taken before any state change, profile edit or revision change,
    or a malformed value, `task_apply` fails (`INVALID_TRANSITION` or
    `INVALID_INPUT`) without a prompt and without a write. An ordinary command
-   applied with a fingerprint is applied without a prompt. A client without form
+   applied with a fingerprint is rejected, never applied. A fingerprint is never
+   applied as an ordinary command: after a preview of a weakening
+   `reclassify-task`, edit the target profile so it requires every capability the
+   current profile requires (the reclassification no longer needs User authority,
+   revision unchanged) and apply with the earlier fingerprint: it fails
+   (`INVALID_TRANSITION`, the command does not require a new User decision) with no
+   prompt, no write and the revision unchanged, while the same command without a
+   fingerprint applies prompt-free. A command that fails for another reason keeps
+   its own diagnostic. A client without form
    elicitation still gets the unsupported-confirmation diagnostic, with or without a
    fingerprint, while `task_preview` still answers.
 

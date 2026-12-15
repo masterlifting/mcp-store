@@ -665,6 +665,12 @@ type internal TrustedDecisionContext =
           Target: DecisionTarget
           ConfirmationRef: string }
 
+// Required capabilities the authority check compares for a reclassification; CurrentRequired is None when
+// the task's profile is no longer in the registry, which the check treats as weakening.
+type internal ProfileCapabilities =
+    { CurrentRequired: string list option
+      TargetRequired: string list }
+
 type internal TrustedDecisionRequest =
     { TaskId: string
       StateRevision: int
@@ -677,6 +683,8 @@ type internal TrustedDecisionRequest =
       Task: TaskModel
       // Profile guards the same apply adds; shown in the confirmation; binding ignores it.
       GuardAdditions: Guard list
+      // Resolved profile context of a reclassification, shown in the confirmation; the binding covers the profiles.
+      Capabilities: ProfileCapabilities option
       // Stateless digest of the command, task, effective task and profile context the request was prepared
       // from; a host preview fingerprint extends it with the rendered text. Binding ignores it.
       Binding: string }
@@ -7596,6 +7604,17 @@ let internal prepareTrustedDecision
                     | ReclassifyTask request -> Domain.reclassificationGuardAdditions profiles task request
                     | _ -> []
 
+                let capabilities =
+                    match command with
+                    | ReclassifyTask request ->
+                        let required (profile: EffectiveProfile) = profile.Definition.CapabilityEnvelope.Required
+
+                        Map.tryFind (request.Profile |> Option.defaultValue task.Profile) profiles
+                        |> Option.map (fun target ->
+                            { CurrentRequired = Map.tryFind task.Profile profiles |> Option.map required
+                              TargetRequired = required target })
+                    | _ -> None
+
                 Ok
                     { TaskId = task.Id
                       StateRevision = task.StateRevision
@@ -7605,6 +7624,7 @@ let internal prepareTrustedDecision
                       Target = target
                       Task = effective
                       GuardAdditions = additions
+                      Capabilities = capabilities
                       Binding = trustedBinding profiles task effective command metadata.Operation kind target additions }
             | _ -> Error errors
         | _ -> Error errors
@@ -7618,7 +7638,7 @@ let internal isUserAuthorityDenial (error: RuntimeError) =
         && metadata.DecisionKind.IsSome
     | _ -> false
 
-// A denial that already carries a decision reference is returned as is; any other failure is not a prompt candidate.
+// A command that needs no new User decision, or fails for another reason, keeps its own diagnostic.
 let private preparedTrustedDecision
     (profiles: Map<string, EffectiveProfile>)
     (task: TaskModel)
@@ -7626,8 +7646,8 @@ let private preparedTrustedDecision
     : Result<TrustedDecisionRequest, RuntimeError> =
     match prepareTrustedDecision profiles DateTimeOffset.UtcNow task command with
     | Ok request -> Ok request
-    | Error [ (AuthorityDenied(metadata, _) as error) ] when metadata.DecisionRefStatus = DecisionRefStatus.Present -> Error error
-    | Error _ -> Error(InvalidTransition "the command does not require a new trusted User decision")
+    | Error [ error ] -> Error error
+    | Error errors -> Error(InvalidInput(errors |> List.map errorMessage |> String.concat "; "))
 
 // Revalidation under the lock prevents stale confirmation from authorizing a changed task.
 let internal decideTrustedAt

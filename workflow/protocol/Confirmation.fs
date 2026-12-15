@@ -29,8 +29,20 @@ let private clean (text: string) =
     |> Seq.map string
     |> String.concat ""
 
+// Default-ignorable code points outside the control, format and unassigned categories render no glyph.
+let private isDefaultIgnorable (value: int) =
+    value = 0x034F
+    || (value >= 0x115F && value <= 0x1160)
+    || (value >= 0x17B4 && value <= 0x17B5)
+    || (value >= 0x180B && value <= 0x180F)
+    || value = 0x3164
+    || (value >= 0xFE00 && value <= 0xFE0F)
+    || value = 0xFFA0
+    || (value >= 0xE0100 && value <= 0xE01EF)
+
 let private isInvisible (character: char) =
     Char.IsWhiteSpace character
+    || isDefaultIgnorable (int character)
     || (match Char.GetUnicodeCategory character with
         | UnicodeCategory.Control
         | UnicodeCategory.Format
@@ -44,6 +56,7 @@ let private isInvisible (character: char) =
 
 let private isInvisibleScalar (scalar: Rune) =
     Rune.IsWhiteSpace scalar
+    || isDefaultIgnorable scalar.Value
     || (match Rune.GetUnicodeCategory scalar with
         | UnicodeCategory.Control
         | UnicodeCategory.Format
@@ -54,9 +67,9 @@ let private isInvisibleScalar (scalar: Rune) =
         | UnicodeCategory.OtherNotAssigned -> true
         | _ -> false)
 
-// Lossless: the backslash, the line feed and every non-printing character become an escape, and a
-// space stays literal only between two other characters. A line feed escape is followed by a cosmetic
-// line break when breakLines is set, so no difference between two texts can be invisible.
+// The backslash, the line feed and every non-printing or default-ignorable character become an escape, and
+// a space stays literal only between two other characters. A line feed escape is followed by a cosmetic
+// line break when breakLines is set. Other combining marks stay literal; they render with their base.
 // A BMP character or an unpaired surrogate is \uXXXX; a non-printing supplementary scalar is \UXXXXXXXX.
 let private escape (breakLines: bool) (text: string) =
     let at index = if index < 0 || index >= text.Length then None else Some(text[index])
@@ -406,7 +419,15 @@ let private patchMessage (fidelity: Fidelity) (root: string) (task: TaskModel) (
     | ContractPatch.AddWorkItem _ -> render "Apply this contract change?" []
 
 // operation names a command that never requires trusted confirmation; it is only a diagnostic label.
-let private body (fidelity: Fidelity) (root: string) (operation: string) (task: TaskModel) (guardAdditions: Guard list) (command: TaskCommand) : string =
+let private body
+    (fidelity: Fidelity)
+    (root: string)
+    (operation: string)
+    (task: TaskModel)
+    (guardAdditions: Guard list)
+    (capabilities: ProfileCapabilities option)
+    (command: TaskCommand)
+    : string =
     match command with
     | RegisterChecklist _
     | RecordChecklistResults _
@@ -437,6 +458,31 @@ let private body (fidelity: Fidelity) (root: string) (operation: string) (task: 
             | Exact -> guardPolicyLines task guard
             | Detailed -> guardLines Detailed task guard
 
+        // The authority check weakens on a kind change or a dropped required capability; the preview names both.
+        let capabilityLines =
+            match capabilities with
+            | None -> [ ""; "Required capabilities: unavailable (the target profile is not resolved)." ]
+            | Some resolved ->
+                let listed (label: string) (names: string list) = items Exact label (names |> List.sortWith (fun a b -> String.CompareOrdinal(a, b)))
+
+                match resolved.CurrentRequired with
+                | None ->
+                    [ ""; "Current profile: unavailable in the registry, so the change counts as weakening." ]
+                    @ listed "New profile requires" resolved.TargetRequired
+                | Some currentRequired ->
+                    let removed = currentRequired |> List.filter (fun name -> not (List.contains name resolved.TargetRequired))
+                    let gained = resolved.TargetRequired |> List.filter (fun name -> not (List.contains name currentRequired))
+
+                    listed "Current profile requires" currentRequired
+                    @ listed "New profile requires" resolved.TargetRequired
+                    @ listed "Required capabilities removed" removed
+                    @ listed "Required capabilities added" gained
+
+        let guardLinesExact =
+            items Exact "Existing guards retained" (task.Guards |> List.map _.Id)
+            @ [ ""; "Guards newly materialized:" ]
+            @ (if guardAdditions.IsEmpty then [ "  (none)" ] else guardAdditions |> List.collect added)
+
         render
             fidelity
             root
@@ -445,7 +491,9 @@ let private body (fidelity: Fidelity) (root: string) (operation: string) (task: 
             ((if request.Kind |> Option.exists ((<>) task.Kind) then change fidelity "kind" (kind task.Kind) (request.Kind |> Option.defaultValue task.Kind |> kind) else [])
              @ (if request.Profile |> Option.exists ((<>) task.Profile) then change fidelity "profile" task.Profile (request.Profile |> Option.defaultValue task.Profile) else [])
              @ value fidelity "Reason" request.Reason
-             @ (if guardAdditions.IsEmpty then [] else [ ""; "Guards added:" ] @ (guardAdditions |> List.collect added))
+             @ (match fidelity with
+                | Exact -> capabilityLines @ guardLinesExact
+                | Detailed -> if guardAdditions.IsEmpty then [] else [ ""; "Guards added:" ] @ (guardAdditions |> List.collect added))
              @ warning "this reclassification weakens the task's requirements.")
     | MarkGuardNotApplicable (id, _) ->
         render
@@ -489,12 +537,12 @@ let private body (fidelity: Fidelity) (root: string) (operation: string) (task: 
     | CompleteTask _ -> render fidelity root task $"Apply {oneLine fidelity operation}?" []
 
 // The default native prompt carries the details itself.
-let message (root: string) (operation: string) (task: TaskModel) (guardAdditions: Guard list) (command: TaskCommand) : string =
-    body Detailed root operation task guardAdditions command
+let message (root: string) (request: TrustedDecisionRequest) : string =
+    body Detailed root request.Operation request.Task request.GuardAdditions request.Capabilities request.Command
 
 // The authoritative content a consumer displays before it supplies the fingerprint of what it displayed.
 let preview (root: string) (request: TrustedDecisionRequest) : string =
-    body Exact root request.Operation request.Task request.GuardAdditions request.Command
+    body Exact root request.Operation request.Task request.GuardAdditions request.Capabilities request.Command
 
 // Any change to a bound fact or to the displayed text changes the fingerprint; nothing is stored.
 let fingerprint (root: string) (request: TrustedDecisionRequest) : string =

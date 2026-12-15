@@ -103,7 +103,8 @@ denial from the ordinary Coordinator path can start the client's native form
 confirmation; routine Coordinator applies stay prompt-free. The confirmation is
 not a tool argument and no argument grants authority. The only related
 argument is the optional `previewFingerprint`, which merely selects the prompt
-text (see [Confirmation preview](#confirmation-preview)).
+text of a command that still needs a new User decision (see
+[Confirmation preview](#confirmation-preview)).
 
 - A client without form elicitation gets a distinct
   unsupported-native-confirmation diagnostic before any prompt.
@@ -139,13 +140,19 @@ The authority is the same set as before: `approve-plan`; baselined weakening
 baselined weakening `reclassify-task`; and `mark-not-applicable` or
 `waive-guard` where the guard requires User authority.
 
-`previewText` is deterministic and lossless. Backslash, line feed and every
-control, format, separator, private-use, unassigned, unpaired-surrogate or
-non-space whitespace character is escaped (`\\`, `\n` followed by a cosmetic
-line break inside multi-line value blocks, `\uXXXX`, or `\UXXXXXXXX` for a
-non-printing supplementary-plane scalar; printable ones such as emoji stay literal); a space stays literal only between two other characters,
-so leading, trailing and repeated spaces are visible. Nothing is truncated. It
-shows:
+`previewText` is deterministic and shows every character that renders nothing.
+Backslash, line feed and every control, format, separator, private-use,
+unassigned, unpaired-surrogate, non-space whitespace or default-ignorable
+character is escaped (`\\`, `\n` followed by a cosmetic line break inside
+multi-line value blocks, `\uXXXX`, or `\UXXXXXXXX` for a non-printing
+supplementary-plane scalar; printable ones such as emoji stay literal). The
+default-ignorable set beyond the format category is U+034F, the Hangul and
+Khmer fillers, the Mongolian and variation selectors U+180B–U+180F and
+U+FE00–U+FE0F, U+3164, U+FFA0 and the supplementary variation selectors
+U+E0100–U+E01EF, so a change made only of such a character is visible. Other
+combining marks stay literal and render with their base character. A space stays
+literal only between two other characters, so leading, trailing and repeated
+spaces are visible. Nothing is truncated. It shows:
 
 - `approve-plan`: the effective contract (objective, scope, non-goals,
   acceptance criteria), the WorkItem tree with titles, states and
@@ -157,8 +164,12 @@ shows:
   unavailable (only its fingerprint is kept).
 - Patches, dependency changes, reclassification and guard dispositions: the
   existing details, warnings and word changes, plus the complete current and new
-  values. A reclassification also shows each added guard with its origin,
-  applicability, waiver policy and disposition.
+  values. A reclassification also shows what makes it a weakening: the required
+  capabilities of the current and the new profile and the capabilities removed
+  and added (a kind change is shown as such; a current profile missing from the
+  registry is stated and counts as weakening), the existing guards that stay in
+  force, and each newly materialized guard with its origin, applicability,
+  waiver policy and disposition, or `(none)`.
 
 `previewFingerprint` is a SHA-256 hex digest computed statelessly and never
 stored. It covers the prepared command, operation, decision kind and target;
@@ -169,10 +180,17 @@ reclassification; and the exact `previewText`. `task_preview` and `task_apply`
 share the calculation.
 
 `task_apply` accepts an optional `previewFingerprint` (64 lowercase hexadecimal
-characters). Only a User-authority apply reads it; an ordinary apply with or
-without it stays prompt-free and unchanged.
+characters). It is read only by the trusted User-authority path; an apply
+without it keeps the existing behavior, so an ordinary command stays
+prompt-free and a User-authority command takes the detailed prompt.
 
 - Absent: the native prompt is the detailed form described above, unchanged.
+- Present: the call goes straight to the trusted preparation and never applies
+  as an ordinary command first. If the command no longer needs a new User
+  decision (for example a profile edit after the preview made a
+  reclassification non-weakening) or fails for another reason, the call fails
+  with that diagnostic, before any prompt, and persists nothing; a fingerprint
+  never turns into an unprompted apply.
 - Present and equal to the fingerprint of the request `task_apply` prepared: the
   native prompt names only the action and the task, for example
   `Approve the removal of work item W2 for GHI-2?`, with no diff or explanation.

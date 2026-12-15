@@ -19,7 +19,7 @@ type ApplyOperation =
       TaskId: string
       ExpectedStateRevision: int
       Command: TaskCommand
-      // Fingerprint of the preview the caller displayed; only a User-authority apply reads it.
+      // Fingerprint of the preview the caller displayed; a supplied value is applied only as a User-authority decision.
       PreviewFingerprint: string option }
 
 // The deterministic content and binding of one prepared User-authority operation; nothing is stored.
@@ -100,10 +100,14 @@ let internal executePreview profilesDirectory (request: ApplyOperation) : Async<
 // A supplied fingerprint selects the compact prompt only for the exact preview it was computed from.
 let private confirmationMessage (request: ApplyOperation) (trusted: TrustedDecisionRequest) : Result<string, RuntimeError> =
     match request.PreviewFingerprint with
-    | None -> Ok(WorkflowConfirmation.message request.Root trusted.Operation trusted.Task trusted.GuardAdditions trusted.Command)
+    | None -> Ok(WorkflowConfirmation.message request.Root trusted)
     | Some fingerprint when fingerprint = WorkflowConfirmation.fingerprint request.Root trusted ->
         Ok(WorkflowConfirmation.compact trusted)
     | Some _ -> Error(InvalidTransition "the preview fingerprint does not match the current request; refresh the preview, display it, and retry")
+
+let private unsupportedConfirmation =
+    InvalidTransition
+        "native User confirmation is unsupported: the connected client must negotiate protocol 2025-11-25 and form elicitation"
 
 // Limiting prompts to canonical denials avoids changing routine Coordinator applies.
 let internal executeApplyWithTrustedConfirmation
@@ -122,27 +126,27 @@ let internal executeApplyWithTrustedConfirmation
                 return Ok reference
         }
 
-    async {
-        let! ordinary = applyObserved profilesDirectory request
+    let trustedApply (callback: TrustedConfirmationCallback) =
+        applyTrustedTask profilesDirectory request.Root request.TaskId request.ExpectedStateRevision request.Command callback
 
-        match ordinary with
-        | Error error when isUserAuthorityDenial error ->
-            if not nativeConfirmationSupported then
-                return
-                    Error(
-                        InvalidTransition
-                            "native User confirmation is unsupported: the connected client must negotiate protocol 2025-11-25 and form elicitation"
-                    )
-            else
-                return!
-                    applyTrustedTask
-                        profilesDirectory
-                        request.Root
-                        request.TaskId
-                        request.ExpectedStateRevision
-                        request.Command
-                        confirm
-        | result -> return result
+    async {
+        match request.PreviewFingerprint with
+        | Some _ ->
+            // The command must still need a new User decision; an ordinary apply never runs first, so a
+            // fingerprint cannot be dropped after the task state or profiles changed what the command needs.
+            return!
+                trustedApply (fun trusted ->
+                    if nativeConfirmationSupported then confirm trusted else async { return Error unsupportedConfirmation })
+        | None ->
+            let! ordinary = applyObserved profilesDirectory request
+
+            match ordinary with
+            | Error error when isUserAuthorityDenial error ->
+                if nativeConfirmationSupported then
+                    return! trustedApply confirm
+                else
+                    return Error unsupportedConfirmation
+            | result -> return result
     }
 
 let executeProjection profilesDirectory (request: ProjectionOperation) =
