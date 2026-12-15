@@ -433,18 +433,34 @@ fixture in item 8 relies on that.
      `divergent`. `divergent` is evaluated for every path.
    - Final consumer sequence (README, "Final delivery sequence"): stage the
      reviewed deliverables; record the `contentId` values; refresh until
-     `counts.divergent` and `counts.remaining` are 0; commit; compare
-     `git ls-tree HEAD -- <path>` with the reviewed `contentId` for each
-     deliverable. A reviewed deletion has reviewed identity `absent` and matches
-     an absent path in `HEAD`; a reviewed present file missing from `HEAD` is a
-     mismatch. A staged revision that differs from the reviewed bytes is
-     `divergent` and stays unresolved before the commit; a commit that differs
-     is caught by the final comparison.
+     `counts.divergent` and `counts.remaining` are 0; commit; enumerate the
+     actual committed change set against the verified task baseline (`git diff
+     --name-status <base> HEAD`) and reconcile every path that is not a reviewed
+     deliverable (including an extra staged path, a hook-added change, or a path
+     recorded in `excluded`); compare `git ls-tree HEAD -- <path>` with the
+     reviewed `contentId` for each deliverable. A reviewed deletion has reviewed
+     identity `absent` and matches an absent path in `HEAD`; a reviewed present
+     file missing from `HEAD` is a mismatch. A staged revision that differs from
+     the reviewed bytes is `divergent` and stays unresolved before the commit; a
+     commit that differs is caught by the final comparison. Also stage and commit
+     an extra path that was never reviewed and confirm the baseline diff exposes
+     it so the consumer rejects or reconciles it before acceptance.
    - Conversion and mode limit: a path whose staged bytes are converted by Git
      (a clean filter, `text`/`eol` attributes or `core.autocrlf`) or whose Git
      mode differs from the filesystem mode (for example a tracked `100755` file
      on Windows) is `divergent` after it is staged, because `contentId` hashes
-     raw bytes with the filesystem mode; the signal over-reports.
+     raw bytes with the filesystem mode; the signal over-reports. Concrete
+     fixture: commit `.gitattributes` with `crlf.txt text`, establish a baseline,
+     write `a\r\nb\r\nc\r\n` to `crlf.txt`, run `git add crlf.txt`, and record the
+     raw `contentId`. The reviewed path stays `divergent` in `remaining` even
+     after staging and refresh (`counts.remaining` 1), and after commit its
+     `HEAD` identity differs from the reviewed raw identity. Concrete consumer
+     action: do not disable repository or global Git settings or claim a zero
+     `remaining` count; independently inspect the actual staged and committed
+     diff/object (`git diff --cached -- crlf.txt`, `git diff <base> HEAD --
+     crlf.txt`, `git show HEAD:crlf.txt`), confirm the intended LF content was
+     delivered, and report the limitation explicitly in the consumer delivery
+     decision. Workflow adds no certification machinery for this path.
    - Late baseline and ownership: commit task work T2, leave task work T1 and
      an unrelated edit U1 uncommitted, then baseline with `baseRef` set to the
      commit before T2. T1 and U1 are both `dirtyAtBaseline` and `new`; T2 is
@@ -516,18 +532,18 @@ fixture in item 8 relies on that.
 12. Rollback to 9.x (narrow guarantee). Obtain the installed 9.0.0 producer
     and its `distribution.json` (version and revision) and compare it with the
     candidate; do not read or copy credentials or session stores.
-    - A task without `changeTracking`: create it and record evidence on 10.0.0,
+    - A task without `changeTracking`: create it and record evidence on 10.0.1,
       then start the 9.x producer on the same root. It reads the task (nine
       tools, no `task_changes`), accepts ordinary commands such as `start` and
-      `add-evidence`, and validates it. Return to 10.0.0: the task, the
+      `add-evidence`, and validates it. Return to 10.0.1: the task, the
       evidence recorded by both producers and the work state are all present.
     - A task with `changeTracking`: `task_get`, `task_status`, `task_ready`,
       `task_validate`, `task_apply` and `task_clean` on 9.x each fail with
       `task schema is invalid` (unknown property `changeTracking`), and
-      `runtime.json` bytes are unchanged; 10.0.0 still reads it. The guarantee
+      `runtime.json` bytes are unchanged; 10.0.1 still reads it. The guarantee
       stops there: Workflow does not migrate or strip `changeTracking`, and it
       does not keep such a task usable across a downgrade. Finish and archive
-      the task on 10.0.0 (`task_clean` `archive`) before downgrading; after
+      the task on 10.0.1 (`task_clean` `archive`) before downgrading; after
       that, 9.x no longer meets the rejected sidecar and creates new tasks in
       the same root normally. Rollback does not restore a previous complete
       revision of a task.

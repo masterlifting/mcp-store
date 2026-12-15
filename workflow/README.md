@@ -62,7 +62,7 @@ violation. The rollback guarantee is narrow. A task without `changeTracking`
 stays readable and usable by a 9.x producer, and ordinary evidence and work
 recorded there are preserved. A 9.x producer rejects a sidecar that carries
 `changeTracking` with `task schema is invalid` in every tool and Workflow does
-not strip or migrate it, so finish and archive such tasks on 10.0.0 before
+not strip or migrate it, so finish and archive such tasks on 10.0.1 before
 downgrading; active change-tracked tasks are not preserved across a downgrade,
 and a rollback does not restore a previous complete revision of a task.
 
@@ -461,14 +461,27 @@ read-only `task_changes` tool and two `task_apply` commands. Operator procedure:
      index differs from the working tree: stage the reviewed bytes and refresh
      again. Unstaging a tracked path does not clear it (an unstaged edit is
      still `divergent`). Continue only when `counts.remaining` is 0, or when each
-     remaining path is deliberately not a deliverable.
-  4. Commit the index, then compare what Git actually committed with what was
-     reviewed: for each deliverable, the `HEAD` object (`git ls-tree HEAD --
-     <path>`) must equal the reviewed `contentId` (`<mode>:<object id>`). A
-     reviewed deletion has `contentId` `absent`, so its correct committed result
-     is also absent from `HEAD` and matches; an unexpected absence for a reviewed
-     present file is a mismatch. On any mismatch, restore or amend and review
-     again; never accept it on the strength of the earlier working-tree review.
+     remaining path is deliberately not a deliverable (including a documented
+     conversion or mode limitation handled as described below).
+  4. Commit the index, then verify the actual committed change set and each
+     deliverable against what was reviewed (the recorded list alone is not
+     sufficient):
+     - Enumerate every path changed between the task's verified baseline commit
+       (`changeTracking.base`) and `HEAD`, for example `git diff --name-status
+       <base> HEAD` (with rename/copy detection as needed). Every changed path
+       must be one of the reviewed deliverables whose committed identity matches
+       below, or an explicitly reconciled path. Any additional path — a staged
+       path that was not in the reviewed list, a hook-added change, or a path
+       recorded in `excluded` that was never reviewed — must be reconciled under
+       the task contract (restore/amend or review and record it) before
+       acceptance.
+     - For each deliverable, the `HEAD` object (`git ls-tree HEAD -- <path>`)
+       must equal the reviewed `contentId` (`<mode>:<object id>`). A reviewed
+       deletion has `contentId` `absent`, so its correct committed result is
+       also absent from `HEAD` and matches; an unexpected absence for a reviewed
+       present file is a mismatch. On any mismatch, restore or amend and review
+       again; never accept it on the strength of the earlier working-tree
+       review.
   Workflow performs none of steps 1, 3 (the decision) or 4; they are Git
   operations by the consumer, and steps 2 to 3 are the only part Workflow
   reports.
@@ -556,7 +569,16 @@ clean filter, `text`/`eol` attributes, `core.autocrlf`, and a mode difference
 tree): the signal over-reports and never hides a mismatch, and the final
 delivery sequence's committed-content comparison fails for the same reason. Such
 a path cannot be cleared through Workflow, so the consumer decides it explicitly
-outside the `remaining` view.
+outside the `remaining` view. Concrete consumer action: do not change
+repository or global Git settings to try to clear `remaining`. When a reviewed
+intended deliverable remains there for this documented conversion or mode
+reason, the consumer independently inspects the actual staged and committed
+change (for example `git diff --cached -- <path>`, `git diff <base> HEAD --
+<path>`, and `git show HEAD:<path>`), confirms the converted bytes or mode are
+intended, and records the limitation and that verification in the task report
+and its delivery decision. The path stays counted in `remaining`; the consumer
+reports the limitation explicitly instead of claiming a zero count, while any
+other unresolved path still blocks delivery.
 
 ## MCP host
 
