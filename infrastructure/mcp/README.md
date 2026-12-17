@@ -22,7 +22,9 @@ separate assembly. Domain and runtime code stay free of SDK types.
   stdin closes. `protocolVersion` is `None` for the SDK default or `Some` to pin
   `McpServerOptions.ProtocolVersion`.
 
-## Verified SDK behavior (2.4.1)
+## SDK behavior
+
+The selected SDK version is owned by [Adapter.props](Adapter.props).
 
 - At stdin EOF the SDK lets running calls finish and awaits them before
   `RunAsync` returns; `runStdio` cancels their tokens, so child processes stop
@@ -35,19 +37,4 @@ separate assembly. Domain and runtime code stay free of SDK types.
   of a private F# record, and `[<JsonRequired>]` does not work on F# records, so
   required fields are checked by the handler.
 
-## Extension points (not implemented)
-
-- Streamable HTTP: `tool` values are transport-independent; only `runStdio` is
-  stdio. Core has `StreamableHttpServerTransport`, but HTTP hosting
-  (`StreamableHttpHandler`, `WithHttpTransport`) is in
-  `ModelContextProtocol.AspNetCore`, which a consumer adds with its own run
-  function.
-
-## Later producers
-
-- VM (#96): reuses the adapter as an F# stdio producer.
-- Telegram (#97): the planned F#/.NET MTProto producer reuses the adapter over
-  stdio. If its consumers need Streamable HTTP,
-  it adds the AspNetCore run path above (localhost only); otherwise HTTP is
-  deferred. The existing Python package under `telegram/` is separate and does
-  not use this module.
+The adapter exposes stdio hosting only; HTTP hosting is outside its contract.

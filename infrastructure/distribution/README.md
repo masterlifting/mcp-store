@@ -19,18 +19,31 @@ exactly this one shape and rejects every other document, so changing the shape i
 a breaking contract change that moves the parser and the renderer together; there
 is no compatibility reader for an older shape.
 
+Illustrative manifest structure; replace placeholders with actual verified values:
+
 ```json
 {
   "id": "dotnet",
-  "version": "1.0.5",
+  "version": "<version>",
   "revision": "<40 lowercase hex>",
   "producer": { "sdk": "…", "platform": "…" },
   "launch": {
     "kind": "dotnet-exec",
     "entrypoint": "Mcp.Dotnet.dll",
-    "arguments": [ { "flag": "--dotnet-host", "input": "dotnetHost", "type": "absolute-file" } ]
+    "arguments": [
+      { "flag": "--dotnet-host", "input": "dotnetHost", "type": "absolute-file" },
+      { "flag": "--artifact-root", "input": "artifactRoot", "type": "absolute-directory" }
+    ]
   },
-  "files": [ { "path": "Mcp.Dotnet.dll", "sha256": "<64 lowercase hex>" } ]
+  "files": [
+    { "path": "FSharp.Core.dll", "sha256": "<64 lowercase hex>" },
+    { "path": "Mcp.Dotnet.deps.json", "sha256": "<64 lowercase hex>" },
+    { "path": "Mcp.Dotnet.dll", "sha256": "<64 lowercase hex>" },
+    { "path": "Mcp.Dotnet.runtimeconfig.json", "sha256": "<64 lowercase hex>" },
+    { "path": "Microsoft.Extensions.AI.Abstractions.dll", "sha256": "<64 lowercase hex>" },
+    { "path": "ModelContextProtocol.Core.dll", "sha256": "<64 lowercase hex>" },
+    { "path": "NOTICE.txt", "sha256": "<64 lowercase hex>" }
+  ]
 }
 ```
 
@@ -98,7 +111,7 @@ renderer, and one whole-record comparison.
 ```json
 {
   "id": "dotnet",
-  "version": "1.0.8",
+  "version": "<version>",
   "digest": "sha256:<64 lowercase hex>"
 }
 ```
@@ -109,9 +122,10 @@ renderer, and one whole-record comparison.
 - The three fields are required and exclusive: any other field is malformed.
   The digest is `sha256:` plus 64 lowercase hex characters of the complete ZIP.
 - The archive name and asset URI are derived members of the pin (see `Contract.fs`),
-  never serialized. The source revision, launch descriptor, runtime and producer
-  provenance live in the manifest, which the Resolver trusts only after it has
-  authenticated the whole archive against `digest`.
+  never serialized. The source revision, launch descriptor and producer provenance live in the
+  manifest. The runtime prerequisite is derived from the packaged runtime
+  configuration. Resolver trusts both only after authenticating the whole
+  archive against `digest`.
 - `id` and `version` pass `validateIdentity`.
 - `compare` covers every field, so an existing remote asset or an existing pin
   cannot be silently reused for a different artifact. Published revision and

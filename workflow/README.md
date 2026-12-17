@@ -38,33 +38,15 @@ changes nor generated artifacts update a consumer's installed producer or pin.
 strict task format with no format version field. A task file that does not
 match the format fails with a `task schema is invalid` error that suggests
 recreating the task. Workflow never migrates or rewrites the file outside
-ordinary operations. Task files written by 4.x producers (they carry
-`integrityReceipt`) are rejected this way, and 4.x producers cannot read tasks
-written by 5.0.0; recreate such tasks.
+ordinary operations. Unknown fields and unsupported values fail closed.
 
-Since 6.0.0 the sidecar has no `lifecycle` or `contractState` keys. A task is
-complete while it has a terminal handoff and Draft while `contractFingerprint`
-is empty; sidecars containing either removed key (all 5.x task files) are
-rejected and the task must be recreated.
-
-Since 8.0.0 the sidecar has no `tracking` or `coverage` keys, Evidence records
-carry no `certifiedBindingId` or `certifiedSnapshotId`, and no guard has the
-`coverageRequired` requirement. A sidecar with any of these shapes is rejected
-by every tool, `task_clean` included, so finish and archive such tasks with
-the 7.2.0 producer before switching; otherwise recreate them.
-
-Since 10.0.0 a sidecar may carry one optional `changeTracking` key, written by
-`establish-change-baseline` (see [Change tracking](#change-tracking)). It is
-unrelated to the retired `tracking` key, which stays rejected. A task without a
-baseline has no such key, so existing tasks need no migration. A `changeTracking`
-value that does not match its strict shape is rejected like any other schema
-violation. The rollback guarantee is narrow. A task without `changeTracking`
-stays readable and usable by a 9.x producer, and ordinary evidence and work
-recorded there are preserved. A 9.x producer rejects a sidecar that carries
-`changeTracking` with `task schema is invalid` in every tool and Workflow does
-not strip or migrate it, so finish and archive such tasks on 11.0.0 before
-downgrading; active change-tracked tasks are not preserved across a downgrade,
-and a rollback does not restore a previous complete revision of a task.
+A task is complete while it has a terminal handoff and Draft while its
+`contractFingerprint` is empty. The optional `changeTracking` field is written
+by `establish-change-baseline` (see [Change tracking](#change-tracking)); its
+strict shape is validated whenever a task is read. A task without a baseline
+has no such field. Before changing producer versions, finish and archive tasks
+that would be incompatible with the selected producer. Workflow does not
+migrate task records or restore previous revisions during a producer rollback.
 
 The task root permits only four entries: a regular `runtime.json` file and
 optional `docs/`, `scripts/`, and `temp/` directories. Their nested contents
@@ -291,10 +273,9 @@ closed without it. Reopen applies only to a completed task. The singleton
 target `task` reopens its lifecycle; `acceptance:<AC-id>`, `workItem:<W-id>`
 and `guard:<G-id>` targets are accepted only when they invalidate at least one
 completion requirement. Reopen is Coordinator-authorized, preserves records,
-and does not change `contractRevision`. Every reopen path (explicit reopen, profile-drift reopen,
-and evidence invalidation that makes a complete task incomplete) archives the
-current handoff once into `completionHistory`. Reopen is Coordinator-authorized
-and asks no native confirmation.
+and does not change `contractRevision` or ask native confirmation. Every reopen
+path (explicit reopen, profile-drift reopen and evidence invalidation that makes
+a complete task incomplete) archives the current handoff once into `completionHistory`.
 
 Lifecycle cycle detection models each WorkItem's start before its finish,
 parent start before child start, child finish before parent finish, and
@@ -305,8 +286,8 @@ repair them incrementally, subject to the existing authority rules.
 ### Plan approval
 
 An execution task starts no WorkItem until its plan is approved; `start` and
-`task_ready` report `planApprovalRequired`. Research tasks are unchanged and
-baseline on their first start. Planning (patches, guards, evidence, questions)
+`task_ready` report `planApprovalRequired`. Research tasks baseline on their
+first start. Planning (patches, guards, evidence, questions)
 stays available before approval.
 
 `task_apply` command `approve-plan` takes optional `notApplicable` and `waive`
@@ -364,16 +345,18 @@ install or activate a producer.
 
 ## Review evidence
 
-Review is ordinary evidence. Workflow stores no review-specific inventory, receipt
-or staleness state. A `review` Evidence record is added, verified, superseded and
-attached like any other Evidence, and an evidence guard constrains it only through
-the declared `kind`, `minimumCount`, `producerRole` and `independent` fields.
+Review Evidence is ordinary Evidence: it is added, verified, superseded and
+attached like any other Evidence. Evidence guards constrain it through the
+stated `kind`, `minimumCount`, `producerRole` and `independent` fields. The
+separate [change tracking](#change-tracking) inventory records reviewed Git
+identities; it neither certifies Evidence nor gates completion.
 
-`independent: true` on a WorkItem-target evidence guard requires at least one matching
-Evidence record whose `producerId` differs from the guarded WorkItem's effective
-owner `AgentId`. Producer identities are asserted by the single trusted operator; they
-are not authenticated. A `task`-target guard cannot require independence, because it
-has no owner identity to differ from.
+`independent: true` on a WorkItem-target evidence guard requires at least
+`minimumCount` distinct valid matching Evidence records, each with a concrete
+`producerId` different from the guarded WorkItem's concrete effective owner
+`AgentId`. Producer identities are asserted by the single trusted operator;
+they are not authenticated. A task-target guard cannot require independence,
+because it has no owner identity to differ from.
 
 ## Checklists
 
@@ -472,7 +455,7 @@ Change tracking gives a reviewer an incremental inventory of the Git changes a
 task made. Git remains the source of the inventory: Workflow persists only the
 facts Git cannot express, namely the captured baseline and the latest identity a
 reviewer recorded per evidence-kind scope and path. It is a review aid, not a
-completion gate, and it proves nothing about code correctness. It adds the
+completion gate, and it proves nothing about code correctness. It exposes the
 read-only `task_changes` tool and two `task_apply` commands. Operator procedure:
 [Verification.md](docs/Verification.md#change-tracking-disposable-only).
 
@@ -701,13 +684,10 @@ still blocks delivery.
 ## MCP host
 
 The eleven tools are served over stdio by the official MCP SDK through the shared
-[`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter; existing
-schemas, validation and payloads are unchanged except for the added
-`task_preview` tool and the optional `task_apply` argument `previewFingerprint`. The runtime closure adds
-`DiffPlex.dll`, `ModelContextProtocol.Core.dll` and
-`Microsoft.Extensions.AI.Abstractions.dll`.
+[`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter. `protocol/Mcp.fs` owns the tool catalog and request schemas;
+[release/Config.json](release/Config.json) owns the runtime inventory.
 The protocol is pinned to `2025-11-25` because OpenCode prefers `2026-07-28`,
-whose multi-round-trip elicitation is unqualified. Accepted SDK differences:
+whose multi-round-trip elicitation is unqualified. Current host behavior:
 `initialize` always answers `2025-11-25`; capabilities are `tools.listChanged`
 and `logging`; transport errors follow [`dotnet/README.md`](../dotnet/README.md);
 the form has an SDK request id, `mode: "form"` and no `additionalProperties`
@@ -717,8 +697,8 @@ check does not stop the approved apply.
 
 ## Build and distribution
 
-The producer targets `net11.0`. Build, package gates and the no-automated-tests
-rule are in the repository `AGENTS.md`; the manual smoke is in
+The producer uses the repository toolchain. Build, package gates and the no-automated-tests
+rule are in [AGENTS.md](../AGENTS.md); the manual smoke is in
 [Verification.md](docs/Verification.md). The shared resolver
 (`infrastructure/resolver/README.md`) installs, verifies and launches the archive
 with `dotnet exec <entry-dll> --profiles-directory <absolute-directory>`.

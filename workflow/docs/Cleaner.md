@@ -11,7 +11,6 @@ Cleanup requires a complete task with a current terminal handoff and removes onl
 the contents of `temp/`, preserving the empty directory when present. Archive
 requires a complete task, removes `temp/`, then moves the whole remaining task
 directory to `.tasks/.archive/<TASK-ID>` without replacing an existing entry.
-Existing `.tasks/archives/` entries are not moved or read as aliases.
 Neither operation changes runtime bytes, complete state, or revision; archive is not
 looked up by active task operations.
 

@@ -2,13 +2,13 @@
 
 This directory is the standalone producer boundary for the bounded .NET
 build/test MCP server. It owns the Dotnet producer implementation and publishes
-the `dotnet` framework-dependent `net11.0` runtime distribution. Consumers
-do not build or run this source checkout at runtime.
+the `dotnet` framework-dependent distribution using the repository toolchain.
+Consumers do not build or run this source checkout at runtime.
 
 ## Consumer installation
 
 Installation, verification, and launch are owned by the shared resolver
-(`infrastructure/resolver/README.md`). The consumer takes this component's pin
+([Resolver](../infrastructure/resolver/README.md)). The consumer takes this component's pin
 from verified published release metadata and starts the MCP through that boundary;
 it does not select an extraction root, verify release hashes, or compose the
 process itself.
@@ -49,20 +49,19 @@ workspace or project SDK selection; the producer neither pins nor overrides it.
 
 The server exposes the fixed tools `build`, `test`, and `details` over stdio
 through the official MCP SDK (`ModelContextProtocol.Core`) and the shared
-[`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter. Tool schemas,
-result payloads, error codes, and budgets are unchanged except as listed below. The runtime closure is
-six files: `Mcp.Dotnet.dll`, its `.deps.json` and `.runtimeconfig.json`,
-`FSharp.Core.dll`, `ModelContextProtocol.Core.dll`, and
-`Microsoft.Extensions.AI.Abstractions.dll`.
+[`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter. `protocol/Host.fs`
+owns tool schemas and result shaping;
+`domain/Budgets.fs` owns resource budgets. The runtime inventory is defined
+by [release/Config.json](release/Config.json).
 
-The SDK owns the protocol. Accepted differences from the former host:
+The SDK owns the protocol. Current host behavior:
 
 - an unknown tool returns JSON-RPC `-32602`; a malformed JSON line returns
   `-32700` when its `id` is readable and otherwise gets no reply, as does a
   request id of an invalid type; a duplicate in-flight request id is not rejected;
   SDK protocol error messages are not shortened;
 - the protocol version is negotiated; duplicate JSON keys are collapsed;
-  the non-MCP `shutdown`/`exit` methods are gone;
+  only the supported MCP protocol is exposed;
 - capabilities are the SDK defaults `tools.listChanged: true` (the list never
   changes) and `logging: {}`;
 - argument binding failures return `INVALID_INPUT` with
@@ -78,43 +77,19 @@ consumer descriptor, launcher, and tool-facing contracts.
 ## Verification
 
 The producer has no automated behavioral test suite. Verify a change by building
-`dotnet/Dotnet.fsproj` in Release, running the package gate below, and, when a
+`dotnet/Dotnet.fsproj` in Release, running the linked package gate, and, when a
 behavioral check is needed, a manual smoke: extract the packaged archive and start
 the MCP through the Resolver contract. Adding automated tests requires explicit,
 specific approval. The production MCP `test` tool is unrelated and remains.
 
 ## Producer packaging
 
-From the repository root, build and pin the versioned archive with:
+Use the ordered build, pin and package-gate commands in [AGENTS.md](../AGENTS.md).
+The archive uses the [shared manifest and pin contract](../infrastructure/distribution/README.md)
+and this component's release configuration. The packaging scripts stage the
+allowlisted runtime files under `dotnet/dist/dotnet/`; package qualification
+requires a clean source tree. The packaged runtime configuration determines the
+consumer runtime prerequisite.
 
-```text
-dotnet fsi dotnet/release/Build.fsx
-dotnet fsi dotnet/release/Pin.fsx
-dotnet fsi dotnet/tests/distribution/Run.fsx
-```
-
-The package gate only reads the built and pinned output; it does not build or
-regenerate. The scripts stage only the allowlisted runtime files under
-`dotnet/dist/dotnet/`. `distribution.json` records the exact archive
-allowlist and a lowercase SHA-256 for every runtime file. The generated archive
-contains the runtime files, `NOTICE.txt`, and the manifest; source, project,
-build output, PDB, and apphost files are rejected. The archive filename
-encodes the version only (`v<version>.zip`); the producer identity already comes
-from the producer directory, the manifest `id`, the project/assembly
-identity, the release context, and the consumer descriptor. Packaging refuses
-to run from a dirty source tree and stamps each manifest with the clean
-`HEAD` revision it built from.
-
-The manifest is the shared distribution contract with no format version field
-(`infrastructure/distribution/README.md`): `producer` (build provenance only:
-`sdk` and `platform`), `launch` (`kind = dotnet-exec`, the entry DLL, and the
-ordered required `--dotnet-host` / `--artifact-root` argument descriptors with
-their closed value types), and `files` (`{ "path", "sha256" }` for every
-non-manifest archive member, `NOTICE.txt` included, sorted ordinally). The
-packaged `Mcp.Dotnet.runtimeconfig.json` must be one of those members; the
-Resolver derives the runtime prerequisite from its hashed bytes. Archive
-membership is exactly `files ∪ { "distribution.json" }`; there is no separate
-`archiveFiles` list. `path` is an exact slash-separated relative member path;
-paths are unique case-insensitively and each payload hash is lowercase SHA-256.
 The local `dotnet/dist/consumer-pins.json` is a build output, not a published
 release identity.
