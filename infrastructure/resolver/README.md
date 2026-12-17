@@ -177,7 +177,10 @@ Resolver authenticates the complete ZIP against the selected pin before reading
 the manifest, checks manifest identity and exact archive membership, decompresses
 and hashes the packaged files, and compares the installed file inventory and
 digests with the verified payload. A cache that does not match the trusted pin
-is never launched.
+is never launched. Within one resolution, repeated reads authenticate the
+retained ZIP against the same pin and reuse the fully verified payload when
+the digest matches; installed inventories are checked again at the existing
+coordination boundaries. No verification result persists across invocations.
 
 If that check fails, Resolver releases the shared lease, acquires the exclusive
 install guard and rechecks the cache. If materialization is needed it acquires
