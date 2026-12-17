@@ -171,11 +171,21 @@ silently skips, or a runtime with file locking disabled — installation fails
 closed with `CoordinationUnsupported` instead of proceeding on a lock that is not
 there.
 
-Every resolution verifies the retained ZIP against the pin before trusting its
-embedded manifest. It checks the manifest identity, exact archive membership,
-and SHA-256 of every packaged file, then compares the installed tree against
-that verified inventory. A cache that does not match the trusted pin is never
-launched. Entry kind is decided before any open, read, hash, or delete, so a
+A warm resolution acquires the shared usage lease before verifying the retained
+ZIP and installed tree; it does not need the install guard or network access.
+Resolver authenticates the complete ZIP against the selected pin before reading
+the manifest, checks manifest identity and exact archive membership, decompresses
+and hashes the packaged files, and compares the installed file inventory and
+digests with the verified payload. A cache that does not match the trusted pin
+is never launched.
+
+If that check fails, Resolver releases the shared lease, acquires the exclusive
+install guard and rechecks the cache. If materialization is needed it acquires
+the exclusive usage lease, verifies or downloads the archive, verifies staging
+and the published tree, then acquires the shared usage lease before releasing
+the guard. `run` holds the shared lease until its child exits; `resolve`
+releases it after producing the snapshot. Neither command grants authority to
+delete an installation while another consumer may use it. Entry kind is decided before any open, read, hash, or delete, so a
 link, FIFO, socket, or device fails the operation closed; the same rule covers the
 pin file and every launch input.
 
