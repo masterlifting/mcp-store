@@ -14,7 +14,7 @@ adapter.
 
 ## Bootstrap
 
-The resolver is a framework-dependent `net11.0` executable. Provision
+The resolver is a framework-dependent executable using the repository toolchain. Provision
 `Resolver.dll`, `Resolver.deps.json`, `Resolver.runtimeconfig.json`, and
 `FSharp.Core.dll` from a trusted build or release, then invoke it with an absolute
 .NET host. A release archive carries those four files plus `NOTICE.txt` and
@@ -36,9 +36,7 @@ CLI-only artifact: its manifest uses the `dotnet-cli` launch kind, with entrypoi
 producer, a consumer must verify the pin, archive and member digests before first
 executing it, and it is never obtained or verified by running the resolver. The
 resolver therefore refuses a `dotnet-cli` manifest as a launch target in both `run`
-and `resolve`, before it stages anything, so it cannot install itself. Resolver 1.0.0
-is the previously published baseline; the revised three-field-pin Resolver release
-is not yet published or verified (see `docs/Distribution.md`).
+and `resolve`, before it stages anything, so it cannot install itself.
 
 ## CLI
 
@@ -53,7 +51,7 @@ is not yet published or verified (see `docs/Distribution.md`).
 | `--root <absolute directory>` | no | Explicit install root. Default: the canonical platform user-local root. Reserved for tests and offline operator use. |
 | `--workspace <absolute directory>` | `run` | Existing directory used as the child's working directory. |
 | `--host <absolute file>` | `run` | The .NET host that runs the entrypoint. Supplied by the caller, never discovered. |
-| `--input <name>=<value>` | no, repeatable | Value for one manifest-declared launch input, matched by its declared `input` name. |
+| `--input <name>=<value>` | `run`, per manifest | Value for one manifest-declared launch input, matched by its declared `input` name. |
 
 Every launch input declared by the manifest is required for `run`. It refuses
 missing, undeclared, or repeated inputs.
@@ -100,17 +98,18 @@ one command that writes a snapshot to stdout, because it launches no child.
   "install": "<absolute installed revision directory>",
   "entrypoint": "<absolute entry file inside the install>",
   "id": "dotnet",
-  "version": "1.0.8",
+  "version": "<version>",
   "digest": "sha256:<64 lowercase hex>",
   "revision": "<40 lowercase hex, from the authenticated manifest>",
   "kind": "dotnet-exec",
   "runtime": {
     "framework": "Microsoft.NETCore.App",
-    "version": "11.0.0",
+    "version": "<runtime version>",
     "config": "Mcp.Dotnet.runtimeconfig.json"
   },
   "arguments": [
-    { "flag": "--dotnet-host", "input": "dotnetHost", "type": "absolute-file" }
+    { "flag": "--dotnet-host", "input": "dotnetHost", "type": "absolute-file" },
+    { "flag": "--artifact-root", "input": "artifactRoot", "type": "absolute-directory" }
   ]
 }
 ```
@@ -119,8 +118,8 @@ one command that writes a snapshot to stdout, because it launches no child.
 pin field difference names a different installation. `revision` is read from the
 manifest after the whole archive is authenticated against `digest`; the archive
 name and asset URI are derived and not reported. `runtime`
-is the prerequisite derived from the packaged, hashed `runtimeconfig.json`, and
-the manifest is rejected when it declares anything else. Producer build
+is the prerequisite derived from the packaged, hashed `runtimeconfig.json`;
+there is no separate runtime field in the manifest. Producer build
 provenance is deliberately absent: it is not a consumer requirement and not a
 supported platform claim.
 
@@ -230,9 +229,6 @@ document as a claim beyond them.
   hosted Unix targets configured in `.github/workflows/unix.yml` (`linux-x64` on
   Ubuntu 24, `osx-arm64` on macOS 15, and `osx-x64` on macOS 15). It does not
   establish support for all Linux architectures, musl, or other OS versions.
-  The published 1.0.0 baseline was independently downloaded and verified
-  (see `docs/Distribution.md`); download verification for the final
-  three-field releases is pending publication.
 - **Unix coordination has bounded runtime evidence.** The guard's exclusivity
   acquisition probe runs at install time; its runtime evidence is bounded to the
   filesystems used by the hosted Unix qualification targets. On Unix, .NET
@@ -284,12 +280,12 @@ document as a claim beyond them.
 ```json
 {
   "id": "dotnet",
-  "version": "1.0.8",
+  "version": "<version>",
   "digest": "sha256:<64 lowercase hex>"
 }
 ```
 
-Now the pin for one exact revision:
+Use a verified pin for one exact revision:
 
 ```text
 dotnet exec /opt/mcp-store/Resolver.dll resolve --pin /etc/mcp-store/dotnet.json

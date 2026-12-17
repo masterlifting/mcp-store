@@ -171,9 +171,10 @@ agrees with start, including direct done-dependency evidence guards.
 For lifecycle cycles, exercise both create and topology patches with a parent
 depending on an item that depends on its child, and the reverse finish-mediated
 arrangement. Expect rejection without persistence; include acyclic controls.
-Load a disposable graph admitted by the previous producer with such a cycle,
+On an isolated structurally valid fixture with an existing lifecycle cycle,
 confirm reads and unrelated mutations remain possible, and repair it by pure
 dependency removals on pending items, including multiple removals when needed.
+Such a fixture is for read/repair qualification only, not a supported creation path.
 For a baselined task use the actual trusted native User confirmation; do not
 forge authority. Check declined confirmation leaves bytes and revisions intact.
 Record these candidate checks as evidence only when actually performed.
@@ -188,10 +189,11 @@ completion (`add-evidence` requires `id`, `kind`, `source`, and `summary`;
 and `{"type":"complete-task","state":"complete","evidenceSummary":"Manual fixture complete","next":"None"}`;
 read current state between writes. Once the task has a terminal handoff, apply the
 singleton task reopen without `decisionRef` (it auto-mints the matching
-Coordinator decision):
+Coordinator decision). Replace the example revision with the current numeric
+`stateRevision` before calling:
 
 ```json
-{"projectRoot":"<root>","taskId":"DEMO-1","expectedStateRevision":<current-stateRevision>,"command":{"type":"reopen","reason":"Resume coordinator lifecycle","targets":["task"]}}
+{"projectRoot":"<root>","taskId":"DEMO-1","expectedStateRevision":0,"command":{"type":"reopen","reason":"Resume coordinator lifecycle","targets":["task"]}}
 ```
 
 Expect the task to be open, previous handoff archived, all records/history
@@ -239,8 +241,6 @@ requirement will be waived. Decline, then verify the same revision and bytes.
 On a disposable copy of a task file that does not match the strict format,
 invoke a read and verify the `task schema is invalid` error and no write. Copy a
 valid task to a different task ID and verify the identity mismatch fails closed.
-A task file written by a 4.x producer (with `integrityReceipt`) fails with
-`task schema is invalid` and no write.
 
 Exercise a client without form elicitation and malformed native responses as
 distinct bounded fail-closed diagnostics, with unchanged state and no pending
@@ -267,7 +267,7 @@ two WorkItems (one depending on the other) and three task-design guards (one
 `explicitDecision:user`, one `waivableBy:user`, one `always`/`notWaivable`):
 
 - `task_ready` and `start` report `planApprovalRequired`; bytes and revision are
-  unchanged. A research task still starts and baselines without approval.
+  unchanged. A research task starts and baselines without approval.
 - `{"type":"approve-plan","notApplicable":[{"guardId":"G3","reason":"..."}]}` for
   the `always` guard, an unknown or repeated guard ID, a blank reason, or a waiver
   of a `notWaivable` guard fails with no prompt and no write.
@@ -287,11 +287,10 @@ two WorkItems (one depending on the other) and three task-design guards (one
   `complete-work` need no prompt; a weakening patch still asks its own
   confirmation.
 - `add-guard` with `"target":"task"`, `"independent":true` and the default
-  evidence requirement is rejected; `"requirement":"coverageRequired"` is
-  rejected as an unsupported requirement.
+  evidence requirement is rejected; an unknown `requirement` is rejected.
 - In a Draft, removing a guard that a Decision references, directly or inside a
   `reopenTask:` target, is refused with no write; a baselined guard removal is
-  refused as before.
+  refused.
 
 ## Compact confirmations (disposable only)
 
@@ -372,34 +371,24 @@ Record each unrun case as unqualified.
 
 ## Review evidence (disposable only)
 
-Review is ordinary evidence; these are candidate instructions, not execution
-evidence. Use a disposable root, distinct engineer and reviewer `agentId` owners
-(for example `rebind-owner` on the implementation and review WorkItems), and pass
-the matching `producerId`. Identities are asserted by the operator, not
-authenticated.
+Use a disposable task with W2 owned by engineer `E` and distinct reviewer `R`.
+Bind the WorkItem owner explicitly; identities are asserted, not authenticated.
+Approve the plan before starting execution work.
 
 1. Add `{"type":"add-guard","id":"G2","target":"workItem:W2","checkpoint":"beforeComplete","kind":"review","independent":true}`
-   for review WorkItem `W2`, owned by reviewer `R`; implementation `W1` is owned
-   by engineer `E`. Add `review` Evidence with `producerId` `R` and complete `W2`
-   with it in `evidenceRefs`: expect success.
-2. On a fresh fixture, add the same Evidence with `producerId` equal to `W2`'s
-   effective owner and complete `W2` with it: expect the guard to deny
-   completion with `runtime.json` bytes and `stateRevision` unchanged. Repeat
-   with no `producerId`: also denied.
-3. Retired surface: `tools/list` shows exactly eleven tools (the nine task and
-   profile tools plus `task_changes` and `task_preview`) and no `task_coverage`; calling
-   `task_coverage` is refused as an unknown tool; `task_apply` rejects
-   `track-changes` and `record-coverage` as unknown command types; `add-guard`
-   with `"requirement":"coverageRequired"` is rejected. Each rejection persists
-   nothing.
-4. Retired persisted shapes: on disposable copies of a valid task, add a
-   top-level `tracking` property, a top-level `coverage` property, a
-   `certifiedBindingId`/`certifiedSnapshotId` pair on an Evidence record, or a
-   guard with `"requirement":"coverageRequired"`. Each copy must fail
-   `task_get`, `task_status`, `task_ready`, `task_validate`, `task_apply` and
-   `task_clean` with `task schema is invalid` and no write. There is no
-   migration: finish or archive such tasks with the 7.2.0 producer before
-   switching, because `task_clean` fails closed on them too.
+   while W2 is Pending. Start W2, add valid review Evidence with `producerId`
+   `R`, then complete W2 with that Evidence in `evidenceRefs`: expect success.
+2. On fresh equivalent fixtures, attempt completion using Evidence whose
+   `producerId` equals the effective owner `E`, or is absent; expect denial
+   with bytes and revision unchanged. Repeat with no concrete owner ID.
+3. With `minimumCount` 2, one independent record plus one owner-produced
+   record is insufficient; two distinct matching independent records satisfy
+   the guard. Repeated references do not increase the count.
+4. Verify `tools/list` matches the current catalog in `protocol/Mcp.fs`.
+   Unknown tools, commands and guard requirements are refused. On disposable
+   copies, introduce unknown properties in the task and nested Evidence;
+   verify reads and mutations of the existing task, including cleanup, reject the invalid schema
+   without writing. Restore the valid bytes before continuing.
 
 ## Change tracking (disposable only)
 
@@ -426,9 +415,7 @@ fixture in item 8 relies on that.
    `false` for the staged and untracked paths (index equals working tree, or no
    index entry) and `true` for the modified-unstaged path (the index still holds
    the `HEAD` bytes), with `counts.dirtyAtBaseline` and
-   `counts.unchangedSinceBaseline` of 3 and `baseline.capturedDirty` of 3. The
-   retired `dirty`, `preexisting`, `preexistingUnchanged` and `preexistingDirty`
-   names must be absent. Repeat the command: expect `CHANGES_BASELINE_EXISTS`; includes cannot
+   `counts.unchangedSinceBaseline` of 3 and `baseline.capturedDirty` of 3. Repeat the command: expect `CHANGES_BASELINE_EXISTS`; includes cannot
    be added later and there is no reset. In a repository without a commit, the
    base is the computed empty tree and no object is written.
 2. Baseline requests. Reject, each on a fresh task without persistence: a
@@ -592,12 +579,12 @@ fixture in item 8 relies on that.
 9. Non-Git and ordinary tasks. In a root that is not a repository, create,
    start, complete, read and clean an ordinary task without establishing a
    baseline: all succeed and the sidecar has no `changeTracking`. A task
-   without a baseline reads, validates and mutates exactly as before.
+   without a baseline reads, validates and mutates without Git change tracking.
 10. Persisted-state rejection. On disposable copies, tamper with
     `changeTracking`: an unknown key, a non-oid `base`, an invalid `baseRef`,
     duplicate or secret-like `dirtyAtBaseline` or `reviewed` paths, a
     `dirtyAtBaseline` entry missing `indexId` or `headId` or carrying an invalid
-    one, the retired `dirty` key, two `reviewed` entries for the same scope and
+    one, two `reviewed` entries for the same scope and
     path, an unnormalized or duplicate include, an invalid `scope`, or more
     than 200 dirty-at-baseline or 2000 reviewed entries. Each copy must fail
     `task_get`, `task_status`, `task_ready`, `task_validate`, `task_changes`, `task_apply` and
@@ -605,31 +592,8 @@ fixture in item 8 relies on that.
     as an unknown key reports `task schema is invalid`, and a value problem
     reports the specific change-tracking message (for example `change baseline
     base must be a full lowercase object id`). Restoring the original bytes
-    restores reads. A top-level `tracking` or `coverage` property remains
-    rejected with `task schema is invalid` as in
-    [Review evidence](#review-evidence-disposable-only).
-11. Retired surface. `tools/list` shows exactly eleven tools including
-    `task_changes` and `task_preview` and no `task_coverage`; calling `task_coverage` is refused;
-    `task_apply` still rejects `track-changes` and `record-coverage`, and
-    `add-guard` still rejects `coverageRequired`.
-12. Rollback to 9.x (narrow guarantee). Obtain the installed 9.0.0 producer
-    and its `distribution.json` (version and revision) and compare it with the
-    candidate; do not read or copy credentials or session stores.
-    - A task without `changeTracking`: create it and record evidence on 11.0.0,
-      then start the 9.x producer on the same root. It reads the task (nine
-      tools, no `task_changes`), accepts ordinary commands such as `start` and
-      `add-evidence`, and validates it. Return to 11.0.0: the task, the
-      evidence recorded by both producers and the work state are all present.
-    - A task with `changeTracking`: `task_get`, `task_status`, `task_ready`,
-      `task_validate`, `task_apply` and `task_clean` on 9.x each fail with
-      `task schema is invalid` (unknown property `changeTracking`), and
-      `runtime.json` bytes are unchanged; 11.0.0 still reads it. The guarantee
-      stops there: Workflow does not migrate or strip `changeTracking`, and it
-      does not keep such a task usable across a downgrade. Finish and archive
-      the task on 11.0.0 (`task_clean` `archive`) before downgrading; after
-      that, 9.x no longer meets the rejected sidecar and creates new tasks in
-      the same root normally. Rollback does not restore a previous complete
-      revision of a task.
+    restores reads. Unknown top-level keys are rejected as in
+     [Review evidence](#review-evidence-disposable-only).
 
 Record each unrun case as unqualified.
 
@@ -711,27 +675,18 @@ instructions, not execution evidence.
    completed; wrong `kind` or `producerRole`; the same Evidence attached twice
    (or to W1 and W2) with `minimumCount` 2; `independent: true` where the
    producer equals W2's effective owner.
-3. Verify a `beforeComplete` guard and a task-target guard are unchanged: they
-   do not count dependency Evidence.
-4. Upgrade of a blocked approved execution task. With the previous producer,
-   create two execution tasks: W2 depends on W1, and an `always`/`notWaivable` G1
-   as in step 1. Approve the plan, complete W1, and verify an acceptance criterion
-   with the Evidence. In variant A, W1 completes with the Evidence in
-   `evidenceRefs`; in variant B, it completes without refs. Verify `start` of W2
-   is denied on the previous producer, and record each `runtime.json` SHA-256.
-   Switch to the candidate without recreating or editing the files, then:
-   - Verify `task_get` keeps the plan approval Decision, the verified criterion,
-     the done W1 and the Valid Evidence. Verify reads leave the hashes unchanged.
-     A `start` of W2 with a stale `expectedStateRevision` returns a revision
-     conflict and leaves the hash unchanged.
-   - Variant A: `task_ready` shows W2 startable and `start` succeeds.
-   - Variant B: `task_ready` still shows the G1 blocker. Apply
-     `apply-contract-patch` `addWorkItem` W3, then `setDependencies` W2 ->
-     `[W1, W3]` (both Coordinator authority; each records a `contractRevision`
-     audit Decision). Start W3, complete it with the existing Evidence in
-     `evidenceRefs`, and verify `task_ready` shows W2 startable and `start`
-     succeeds. Verify no Evidence was added and the approval and criterion stay
-     unchanged.
+3. Verify a WorkItem-target `beforeComplete` guard counts its own Evidence
+   references, not dependency references; a task-target guard counts valid
+   matching task Evidence without requiring WorkItem references.
+4. On an approved execution task, with W1 done and its Evidence valid but not
+   referenced by W1, verify an acceptance criterion with that Evidence, then
+   verify W2 remains blocked by G1. Capture the task bytes,
+   approval Decision and verified acceptance criterion. A stale revision
+   start fails without a write. Add prerequisite W3 by contract patch, set
+   W2 dependencies to [W1, W3], start W3 and complete it with the existing
+   Evidence in `evidenceRefs`. Verify W2 becomes startable and starts; the
+   approval, acceptance criterion and original Evidence remain intact.
+   Verify the Coordinator-authorized patches record contract revision Decisions.
 5. Lifecycle: the guard is checked only at `start`. Superseding the Evidence
    after W2 started leaves W2 active; it prunes the ref from W1 and resets
    criteria that cited it. A `resume` after `wait` or `block` returns W2 to

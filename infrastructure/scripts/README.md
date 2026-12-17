@@ -1,7 +1,6 @@
 # `infrastructure/scripts` analyzer
 
-Lightweight compiled SDK-FCS analyzer for the owned `.fsx` surface under
-`infrastructure/`, `dotnet/`, and `workflow/`. Enforces role, closure, and
+Lightweight compiled SDK-FCS analyzer for the repository's discovered `.fsx` surface. Enforces role, closure, and
 graph contracts without evaluating scripts.
 
 ## CLI
@@ -93,7 +92,8 @@ Discovery walks four roots by default:
 - `dotnet/`,
 - `workflow/`.
 
-Within each root, `*.fsx` files are enumerated. The directories `bin`,
+Within each root, `*.fsx` files are enumerated recursively. The repository-root
+walk also reaches other subdirectories unless excluded. The directories `bin`,
 `obj`, `dist`, `.git`, and `.tasks` are excluded at every depth. `.tasks`
 is platform-owned Task Runtime state (see `.gitignore` and `AGENTS.md`);
 it is not an owned producer surface and the analyzer keeps no central

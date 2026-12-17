@@ -1,6 +1,6 @@
 # MCP store
 
-The clean-slate producer set contains exactly these MCP producers:
+The repository owns these MCP producers:
 
 | Producer | Source boundary | Release/runtime identity |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ verification, and launch boundary for the owned distributions, and Dotnet and
 Workflow both resolve through it. A consumer supplies a standalone pin with
 `id`, `version`, and `digest` from verified release metadata. The local
 `<producer>/dist/consumer-pins.json` is a build output, not a published identity.
-The Resolver downloads, verifies, installs, and launches the MCP:
+The Resolver downloads, verifies, installs, and launches the MCP (supply every manifest-declared input):
 
 ```text
 dotnet exec <absolute>/Resolver.dll resolve --pin <absolute pin file>
@@ -35,8 +35,8 @@ dotnet exec <absolute>/Resolver.dll run --pin <absolute pin file> --workspace <a
 ```
 
 Installation goes to the canonical user-local root (`%LOCALAPPDATA%\mcp-store` on
-Windows, `$XDG_DATA_HOME` or `~/.local/share` on Linux, `~/Library/Application
-Support` on macOS), never to a repository, harness, or workspace directory.
+Windows, `$XDG_DATA_HOME/mcp-store` or `~/.local/share/mcp-store` on Linux, `~/Library/Application
+Support/mcp-store` on macOS), never to a repository, harness, or workspace directory.
 `infrastructure/resolver/README.md` documents the CLI, the resolution snapshot
 schema, retention and cleanup, and the current limitation list.
 

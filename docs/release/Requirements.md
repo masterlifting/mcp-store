@@ -101,9 +101,10 @@ Related current contracts:
   executable instruction, and candidate members are never executed.
 - The canonical manifest and consumer pin are produced by the component's
   release scripts from that policy and the packaged bytes. The manifest records
-  the clean source revision, the exact member inventory and per-member SHA-256,
-  the runtime derived from the packaged runtime configuration, and the launch
-  descriptor. The pin records the exact selected identity: `id`, `version` and the
+  the clean source revision, exact member inventory, per-member SHA-256 and launch
+  descriptor. The runtime is derived from the authenticated packaged runtime
+  configuration, not recorded as a manifest field. The pin records the exact
+  selected identity: `id`, `version` and the
   `sha256:` digest of the complete archive. The published revision and manifest
   hash stay internal release provenance outside the pin. The archive name
   (`v<version>.zip`) and canonical HTTPS asset URI derive from the validated
@@ -227,12 +228,12 @@ Additional requirements:
 - The control plane is rechecked in the credential-bearing step immediately
   before the native publisher call. No hand-written artifact client or direct
   API upload path bypasses the verified publisher.
-- The Resolver trust boundary is unchanged: a Resolver is verified from its pin
+- A Resolver is verified from its pin
   and closure, never by running an unverified Resolver.
 
 ## 8. Verification gates and support boundaries
 
-Current automated verification, deterministic and non-behavioral:
+Current automated verification (package and static checks, plus the bounded Resolver smoke):
 
 - Builds: `dotnet/Dotnet.fsproj`, `workflow/Workflow.fsproj`,
   `infrastructure/resolver/Resolver.fsproj`, and
@@ -272,17 +273,14 @@ specific approval for each addition.
 
 Support boundaries:
 
-- Hosted GitHub Actions behavior is not independently observed: upload
-  semantics, immutable-release detection, and `queue: max` FIFO ordering are
-  configured and guarded but not claimed as hosted verification.
+- Configuration and local guards do not independently establish hosted upload,
+  immutable-release detection or `queue: max` FIFO behavior. Verify hosted
+  outcomes rather than inferring them from configuration.
 - GitHub's changed-file comparison has documented limits: an empty diff does not
   run the workflow, and a very large diff can fall outside the evaluated range.
   The Telegram exclusion is therefore not an absolute claim.
-- Resolver 1.0.0 was published with Dotnet 1.0.7 and Workflow 3.0.1. Those
-  baseline assets were downloaded and independently verified.
-- Releases using the final three-field pin are not yet published. Verify
-  the published downloads before handoff; local qualification hashes are not
-  publication identities.
+- Verify published downloads before consumer handoff; local qualification hashes
+  are not publication identities.
 - Windows x64 is the release platform selection. Unix qualification is a
   read-only pull-request check and is not Unix release publication.
 

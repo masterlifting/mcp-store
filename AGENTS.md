@@ -14,8 +14,10 @@ The official GitHub MCP is an external dependency and is not produced or install
 
 - Producer code, package metadata, manifests, release tooling, package gates, and producer documentation live here.
 - Consumer agents, orchestration, capability selection, launchers, and installed runtime layouts do not live here.
-- No migration/backward-compatibility aliases are maintained for retired Dotnet/Workflow product identities or persisted schemas.
+- Dotnet and Workflow expose only their current product identities and persisted schemas; no migration or compatibility aliases.
 - Consumers own their integrations and take consumer pins from verified published release metadata. The local `dotnet/dist/consumer-pins.json` and `workflow/dist/consumer-pins.json` outputs are not published identities.
+
+Keep declarative files aligned with current implementation and contracts. Remove obsolete instructions, version histories and superseded examples; use Git history for historical context. Give each contract one canonical owner and link to it instead of duplicating it. Preserve current guarantees and limitations.
 
 ## Validation
 
@@ -38,4 +40,4 @@ The official GitHub MCP is an external dependency and is not produced or install
 
 - Never read, print, commit, or transmit `.env`, Telegram session files, tokens, credentials, or private keys. Use `.env.example` and dummy values for local validation.
 - The Telegram HTTP endpoint is unauthenticated; bind it to localhost unless an explicit security decision authorizes otherwise.
-- Workflow task persistence is forward-only: a task that does not match the strict format (including 4.x files with `integrityReceipt`) is rejected without migration or rewrite. Ordinary `add-decision` cannot manufacture User authority; trusted native confirmation remains a separate host-only path. Existing installed task state is not migrated by source changes.
+- Workflow rejects task records that do not match the strict current format without migration or rewrite. Ordinary `add-decision` cannot manufacture User authority; trusted native confirmation remains a separate host-only path. Existing installed task state is not migrated by source changes.
