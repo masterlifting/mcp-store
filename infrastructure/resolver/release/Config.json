@@ -1,6 +1,6 @@
 {
   "componentId": "resolver",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "entryDll": "Resolver.dll",
   "publishedFiles": [
     "FSharp.Core.dll",
