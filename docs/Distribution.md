@@ -4,6 +4,19 @@ Each .NET MCP producer publishes a deterministic ZIP. The shared Resolver
 installs, verifies and launches the selected archive. The same release
 transaction publishes Resolver as a CLI-only artifact.
 
+## Architectural boundary
+
+Distribution is independent of producer implementation language and consumer
+harness. Keep artifact identity, integrity, publication, installation, cache
+and resolution independent of language-specific build and runtime choices.
+Use native toolchains for producer builds and explicit, closed launch
+contracts for execution. New producer types must reuse the common guarantees
+rather than introduce a parallel distribution lifecycle. Add only the
+adaptation required by a concrete producer.
+
+The currently supported release and launch implementation is .NET-specific;
+this architectural constraint does not claim support for other runtimes.
+
 ## Contract ownership
 
 - [Release requirements](release/Requirements.md) — publication invariants,
