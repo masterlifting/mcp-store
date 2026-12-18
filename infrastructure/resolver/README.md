@@ -49,7 +49,7 @@ and `resolve`, before it stages anything, so it cannot install itself.
 | --- | --- | --- |
 | `--pin <absolute file>` | both commands | The canonical trusted pin JSON (`id`, `version`, `digest`) for the exact revision to use. |
 | `--root <absolute directory>` | no | Explicit install root. Default: the canonical platform user-local root. Reserved for tests and offline operator use. |
-| `--workspace <absolute directory>` | `run` | Existing directory used as the child's working directory. |
+| `--workspace <absolute directory>` | no (`run` only) | Existing directory used as the child's working directory. Default: the resolver process's current working directory. |
 | `--host <absolute file>` | `run` | The .NET host that runs the entrypoint. Supplied by the caller, never discovered. |
 | `--input <name>=<value>` | `run`, per manifest | Value for one manifest-declared launch input, matched by its declared `input` name. |
 
@@ -60,9 +60,11 @@ missing, undeclared, or repeated inputs.
 `<host> exec <install>/<entrypoint> <flag> <value>...` from the manifest's ordered
 argument descriptors plus the supplied inputs. Arguments go through
 `ProcessStartInfo.ArgumentList`; no shell is involved at any point. The host and
-entrypoint paths are absolute, and the child's working directory is always the
-explicit `--workspace` value, so the inherited CWD and any project `global.json`
-cannot select a different program.
+entrypoint paths are absolute, so the workspace and any project `global.json`
+cannot select a different program. The child's working directory is the explicit
+`--workspace` value or, when omitted, the resolver process's current working
+directory. Both pass the same absolute-path, directory-kind, link and
+storage-containment checks before launch.
 
 ### Exit codes
 
@@ -285,13 +287,12 @@ document as a claim beyond them.
 }
 ```
 
-Use a verified pin for one exact revision:
+Use a verified pin for one exact revision. Run from the desired project directory, or pass `--workspace` to select it explicitly:
 
 ```text
 dotnet exec /opt/mcp-store/Resolver.dll resolve --pin /etc/mcp-store/dotnet.json
 dotnet exec /opt/mcp-store/Resolver.dll run \
   --pin /etc/mcp-store/dotnet.json \
-  --workspace /home/me/project \
   --host /usr/share/dotnet/dotnet \
   --input dotnetHost=/usr/share/dotnet/dotnet \
   --input artifactRoot=/home/me/.local/state/mcp-dotnet
