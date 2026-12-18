@@ -1,5 +1,5 @@
 // role: reusable module/helper
-// Absolute path inputs prevent caller-relative repository or harness state from leaking in.
+// Explicit paths must be absolute; run defaults its workspace to the process working directory.
 module ResolverCli
 
 open System
@@ -94,11 +94,22 @@ let parse (arguments: string list) : Result<Command, ReleaseError> =
                     else
                         Ok(Resolve { Pin = pinPath; Root = rootPath })
                 else
-                    match workspace, host with
-                    | None, _ -> Error(UsageRejected "option '--workspace' is required")
-                    | _, None -> Error(UsageRejected "option '--host' is required")
-                    | Some workspacePath, Some hostPath ->
-                        match absolutePath "--workspace" workspacePath, absolutePath "--host" hostPath with
+                    match host with
+                    | None -> Error(UsageRejected "option '--host' is required")
+                    | Some hostPath ->
+                        let workspacePath =
+                            match workspace with
+                            | Some path -> absolutePath "--workspace" path
+                            | None ->
+                                try
+                                    absolutePath "--workspace" Environment.CurrentDirectory
+                                with
+                                | :? System.IO.IOException as error ->
+                                    Error(UsageRejected $"cannot obtain the process working directory: {error.Message}")
+                                | :? UnauthorizedAccessException as error ->
+                                    Error(UsageRejected $"cannot obtain the process working directory: {error.Message}")
+
+                        match workspacePath, absolutePath "--host" hostPath with
                         | Error error, _ -> Error error
                         | _, Error error -> Error error
                         | Ok workspacePath, Ok hostPath ->
