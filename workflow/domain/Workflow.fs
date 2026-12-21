@@ -678,17 +678,13 @@ type internal TrustedDecisionRequest =
       Operation: string
       Kind: DecisionKind
       Target: DecisionTarget
-      // The effective task (a drifted Draft already carries the profile guards the
-      // apply will sync) lets the host render the confirmation; binding ignores it.
+      // A drifted Draft includes profile guards that apply will sync.
       Task: TaskModel
-      // Profile guards the same apply adds; shown in the confirmation; binding ignores it.
       GuardAdditions: Guard list
-      // Resolved profile context of a reclassification, shown in the confirmation; the binding covers the profiles.
       Capabilities: ProfileCapabilities option
-      // The command as decide normalizes and persists it; hosts render this, while Command stays the bound identity.
+      // Display uses the normalized command while binding retains the submitted command.
       Canonical: TaskCommand
-      // Stateless digest of the command, task, effective task and profile context the request was prepared
-      // from; a host preview fingerprint extends it with the rendered text. Binding ignores it.
+      // The host incorporates this prepared-context digest and normalized root into the preview fingerprint.
       Binding: string }
 
 // Matching task state and command prevents stale confirmation reuse.

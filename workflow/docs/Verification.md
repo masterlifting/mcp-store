@@ -257,10 +257,10 @@ requires separate exact operator authorization.
 
 `approve-plan` always asks the compact `Approve the execution plan for
 <TASK-ID>?` prompt. Before invoking it, the consumer must display the full
-effective plan (the `task_preview` text: contract, WorkItems, guards, exceptions
+effective plan (using `task_preview` facts: contract, WorkItems, guards, exceptions
 with reasons and effects, and any profile-drift guard sync). Supplying a
-matching `previewFingerprint` binds that displayed preview; without one the
-existing compact prompt remains. Workflow does not verify what was displayed.
+matching `previewFingerprint` binds the prepared request, not the presentation;
+without one the compact prompt remains. Workflow does not verify what was displayed.
 
 Use the isolated setup of the previous section. On a Draft execution task with
 two WorkItems (one depending on the other) and three task-design guards (one
@@ -273,7 +273,7 @@ two WorkItems (one depending on the other) and three task-design guards (one
   of a `notWaivable` guard fails with no prompt and no write.
 - `{"type":"approve-plan","notApplicable":[{"guardId":"G1","reason":"..."}],"waive":[{"guardId":"G2","reason":"..."}]}`
   requests the compact `Approve the execution plan for <TASK-ID>?` form while
-  `task_preview` returns the full plan. Decline:
+  `task_preview` returns plan facts. Decline:
   bytes unchanged. Change the task during an open form, then accept: stale
   rejection, no write.
 - Accept on unchanged state: one revision increment, Baselined contract, a User
@@ -294,9 +294,10 @@ two WorkItems (one depending on the other) and three task-design guards (one
 
 ## Compact confirmations (disposable only)
 
-- For weakening patches, reclassification and guard dispositions, the prompt without a fingerprint and `previewText` are one canonical rendering (the prompt adds `Approve this change?`). `approve-plan` and `acceptExternalContract` keep their existing compact no-fingerprint action/task prompts while `previewText` carries their full content. Objective, scope, non-goal, criterion-text and WorkItem-title changes show the changed words (removed/added) and both complete values. Invisible BMP characters (including default-ignorable ones such as U+034F and U+FE0F) are escaped as `\uXXXX` and non-printing supplementary scalars (including U+E0100–U+E01EF) as `\UXXXXXXXX`.
-- Dependency changes show the removed and added dependencies and both complete sorted sets; removal shows the removed member. Warnings are retained.
-- Weakening reclassification shows the changed values, reason, capabilities, retained and newly materialized guards, and the warning.
+- For weakening patches, reclassification and guard dispositions, the prompt without a fingerprint is an operation-specific fallback ending in `Approve this change?`; plan approval and external-contract acceptance use compact prompts. Present the complete proposal or affected target, a concise advisory explanation and material effects before apply in both modes, with invisible distinctions visible and without raw comparison/JSON or routine old values in chat or fallback.
+- Facts for the five text replacements include exact current and proposed values and comparison status: `unchanged`, `compared` with ordered removed/added runs, or `notCompared` with `lengthBudgetExceeded` above 2048 combined UTF-16 units. Check boundary and over-boundary fixtures, repeated words and insertion/deletion ordering. Unexpected reconstruction or alignment fails preview.
+- Dependency facts include current, proposed and removed dependencies. Fallback shows removed and new dependencies. Weakening reclassification facts include capabilities, retained and newly materialized guards; fallback includes the proposed changes, reason and warning.
+- Verify conditional `literals` paths and escapes for invisible BMP characters (including U+034F and U+FE0F), non-printing supplementary scalars (including U+E0100–U+E01EF), and plan and external-contract facts. Ordinary backslashes alone do not create an entry.
 - Canonical values: with surrounding spaces, a `setObjective` text, a criterion or WorkItem identifier, dependency identifiers (also unsorted), a plan exception reason and a reclassification reason appear trimmed and sorted by `task_apply` validation; the apply stores the same values (a reclassification reason is validated for display and is not persisted). A padded identifier of a verified criterion shows the verified-to-pending warning, and the apply stores the same trimmed values the preview showed.
 
 ## Confirmation preview (disposable only)
@@ -315,43 +316,41 @@ a client that supports form elicitation; contract and plan content is in the
    spaces), and verify no prompt appeared and the bytes and revision are
    unchanged. Verify `requiresUserAuthority` is `true`, the operation, decision
    kind and target match the authority block of an ordinary `task_apply` denial,
-   and `previewText` shows the full contract, the WorkItem tree with states and
+   and `facts` contains the contract, the WorkItem tree with states and
    dependencies, every effective guard, and the exceptions grouped as not
-   applicable and waived with reason and consequence. Verify the invisible
-   characters appear only as escapes (`\uXXXX`, or `\UXXXXXXXX` for a
-   non-printing supplementary scalar such as U+E0001) and nothing is truncated.
+   applicable and waived with reason and disposition. Verify corresponding
+   `literals` entries show invisible characters as escapes (`\uXXXX`, or
+   `\UXXXXXXXX` for a non-printing supplementary scalar such as U+E0001).
    A baselined `setObjective` that only appends U+034F, U+FE0F or U+E0100 shows
-   the character as an escape in both the changed words and the new value, and
-   an emoji stays literal. A second call
-   returns an identical `previewText` and `previewFingerprint`, including from
+   the character in exact facts and escaped literals, and an emoji stays literal. A second call
+   returns identical facts and `previewFingerprint`, including from
    another server process.
 3. Classification and errors. An ordinary command (for example `add-question`)
-   returns `requiresUserAuthority: false` and no text or fingerprint. An unknown
+   returns `requiresUserAuthority: false` and no facts or fingerprint. An unknown
    guard, a blank reason, a stale `expectedStateRevision`, an unknown task and a
    malformed command fail as `task_apply` fails, with no prompt and no write.
 4. Other operations on a baselined task: `setObjective`, `setScope`,
    `setNonGoals`, criterion and WorkItem title updates, criterion and WorkItem
-   removal and a dependency drop show the existing changes and warnings plus the
-   complete current and new values. `mark-not-applicable` and `waive-guard`
-   show the guard and warning, a weakening `reclassify-task` shows the changed
+   removal and a dependency drop return operation-specific facts and effects.
+   `mark-not-applicable` and `waive-guard`
+   include the guard and proposed disposition; a weakening `reclassify-task` includes
    values, reason, the required capabilities of the current and new profile with
    those removed and added (a same-kind profile change that drops a required
-   capability and adds no guard shows the removal and `(none)` newly
-   materialized guards; a current profile missing from the registry is
-   stated), the existing guards that stay in force, the newly materialized guards
+    capability and adds no guard includes the removal and an empty list of newly
+    materialized guards; a current profile missing from the registry is
+    indicated), the existing guards that stay in force, the newly materialized guards
    with origin, applicability, waiver
-   and disposition, and the warning, and `reconcile-contract-drift` with
+   and disposition. `reconcile-contract-drift` with
    `acceptExternalContract` on a task whose persisted contract was edited out of
-   band shows the current contract text and states that the prior recorded text
-   is unavailable.
+   band includes the current contract and `priorTextAvailable: false`.
 5. Binding. Apply with the returned `previewFingerprint` on unchanged state: the
    native prompt is the one-line action and task question without details; decline
    leaves bytes and revision unchanged and accept applies once. Without
-   `previewFingerprint`, a weakening patch or reclassification prompt is the
-   `previewText` followed by `Approve this change?`, while `approve-plan` keeps
-   `Approve the execution plan for <TASK-ID>?` and `acceptExternalContract` keeps
-   `Accept the externally edited contract for <TASK-ID>?` (their `previewText`
-   still carries the full plan or contract). With a fingerprint of another command or text, a
+   `previewFingerprint`, a weakening patch or reclassification prompt is an
+   operation-specific fallback followed by `Approve this change?`, while `approve-plan` uses
+   `Approve the execution plan for <TASK-ID>?` and `acceptExternalContract` uses
+   `Accept the externally edited contract for <TASK-ID>?` (`task_preview`
+   returns plan or contract facts). With a fingerprint of another command, a
    fingerprint taken before any state change, profile edit or revision change,
    or a malformed value, `task_apply` fails (`INVALID_TRANSITION` or
    `INVALID_INPUT`) without a prompt and without a write. An ordinary command

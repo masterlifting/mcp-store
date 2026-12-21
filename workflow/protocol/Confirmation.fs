@@ -5,6 +5,7 @@ open System.Globalization
 open System.IO
 open System.Security.Cryptography
 open System.Text
+open System.Text.Json.Nodes
 open DiffPlex
 open Workflow
 
@@ -89,36 +90,14 @@ let private indented (text: string) =
 let private value (label: string) (text: string) =
     if text = "" then [ ""; label + ": (none)" ] else [ ""; label + ":"; indented text ]
 
-let private change (label: string) (current: string) (next: string) =
-    value ("Current " + label) current @ value ("New " + label) next
-
 let private items (label: string) (entries: string list) =
     let body = if entries.IsEmpty then [ "  (none)" ] else entries |> List.map (fun entry -> "  - " + oneLine entry)
     "" :: label + ":" :: body
 
 let private warning (text: string) = [ ""; "Warning: " + text ]
 
-// The changed words come first and both complete values follow, so nothing material is left out.
-let private textChange (label: string) (current: string) (next: string) =
-    let result = Differ().CreateWordDiffs(current, next, false, [| ' '; '\n'; '\t' |])
-
-    let pieces (source: Collections.Generic.IReadOnlyList<string>) start count =
-        Array.init count (fun index -> source[start + index]) |> String.concat "" |> oneLine
-
-    let delta =
-        if result.DiffBlocks.Count = 0 then
-            [ ""; $"{label}: no textual change" ]
-        else
-            [ ""; $"{label} changes:" ]
-            @ (result.DiffBlocks
-               |> Seq.collect (fun block ->
-                   [ if block.DeleteCountA > 0 then
-                         $"  - removed: \"{pieces result.PiecesOld block.DeleteStartA block.DeleteCountA}\""
-                     if block.InsertCountB > 0 then
-                         $"  + added: \"{pieces result.PiecesNew block.InsertStartB block.InsertCountB}\"" ])
-               |> Seq.toList)
-
-    delta @ change (label.ToLowerInvariant()) current next
+let private textChange (label: string) (next: string) =
+    value ("New " + label.ToLowerInvariant()) next
 
 let rec findWorkItem (id: string) (entries: WorkItem list) : WorkItem option =
     entries
@@ -169,20 +148,9 @@ let private guardDetails (task: TaskModel) (id: string) =
     | Some guard -> guardLines task guard
 
 // Question, task, then the operation-specific body; warnings are separate lines at the end of the body.
-let private render (root: string) (task: TaskModel) (question: string) (body: string list) =
-    let project = Path.GetFileName(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
-
-    [ question; $"Project: {oneLine project}"; $"{oneLine task.Id} - {oneLine task.Title}" ] @ body
+let private render (_root: string) (task: TaskModel) (question: string) (body: string list) =
+    [ question; $"{oneLine task.Id} — {oneLine task.Title}" ] @ body
     |> String.concat "\n"
-
-let private contractLines (task: TaskModel) =
-    let criteria =
-        task.AcceptanceCriteria |> List.map (fun criterion -> $"{criterion.Id}: {criterion.Text}")
-
-    value "Objective" task.Objective
-    @ value "Scope" task.Scope
-    @ value "Non-goals" task.NonGoals
-    @ items "Acceptance criteria" criteria
 
 let private stateText (state: WorkItemState) =
     match state with
@@ -192,21 +160,6 @@ let private stateText (state: WorkItemState) =
     | BlockedWork _ -> "blocked"
     | DoneWork -> "done"
     | SkippedWork _ -> "skipped"
-
-let rec private workItemTree (depth: int) (entries: WorkItem list) : string list =
-    entries
-    |> List.collect (fun entry ->
-        let dependencies =
-            if entry.DependsOn.IsEmpty then
-                ""
-            else
-                ", depends on " + (entry.DependsOn |> List.map oneLine |> String.concat ", ")
-
-        let line =
-            String.replicate (depth + 1) "  "
-            + $"- {oneLine entry.Id} - {oneLine entry.Title} [{stateText entry.State}{dependencies}]"
-
-        line :: workItemTree (depth + 1) entry.Children)
 
 let private guardPolicyLines (task: TaskModel) (guard: Guard) =
     let disposition =
@@ -219,134 +172,105 @@ let private guardPolicyLines (task: TaskModel) (guard: Guard) =
     @ [ $"Origin: {guardOriginToString guard.Origin}; applicability: {applicabilityToString guard.Applicability}; waiver: {waiverToString guard.Waiver}"
         $"Disposition: {disposition}" ]
 
-let private guardBlock (task: TaskModel) (guard: Guard) =
-    guardPolicyLines task guard
-    |> List.mapi (fun index line -> (if index = 0 then "  - " else "    ") + line)
+let private criterionReset (criterion: Acceptance) text =
+    criterion.Text <> text && (match criterion.State with Verified _ -> true | Pending -> false)
 
-// The reason and the consequence of each named guard exception are part of what the User approves.
-let private exceptionBlock (task: TaskModel) (heading: string) (consequence: string) (entries: PlanException list) =
-    let body =
+let private removedValues current proposed =
+    current |> List.filter (fun entry -> not (List.contains entry proposed))
+
+let private criterionWorkItems (task: TaskModel) id =
+    let rec collect entries =
         entries
-        |> List.collect (fun entry ->
-            guardDetails task entry.GuardId @ [ $"Reason: {oneLine entry.Reason}"; $"Consequence: {consequence}" ]
-            |> List.mapi (fun index line -> (if index = 0 then "  - " else "    ") + line))
+        |> List.collect (fun (entry: WorkItem) ->
+            (if List.contains id entry.AcceptanceRefs then [ entry.Id ] else []) @ collect entry.Children)
+    collect task.WorkItems
 
-    "" :: heading :: (if entries.IsEmpty then [ "  (none)" ] else body)
-
-let private planMessage (root: string) (task: TaskModel) (exceptions: PlanExceptions) =
-    render
-        root
-        task
-        $"Approve the execution plan for {oneLine task.Id}?"
-        (contractLines task
-         @ [ ""; "Work items:" ]
-         @ (if task.WorkItems.IsEmpty then [ "  (none)" ] else workItemTree 0 task.WorkItems)
-         @ [ ""; "Effective guards:" ]
-         @ (if task.Guards.IsEmpty then [ "  (none)" ] else task.Guards |> List.collect (guardBlock task))
-         @ exceptionBlock task "Guards marked not applicable:" "the guard will no longer be required for this task." exceptions.NotApplicable
-         @ exceptionBlock task "Guards waived:" "the guard's requirement will be waived." exceptions.Waived
-         @ warning "approval records a User decision, baselines a draft contract and applies the guard exceptions above.")
-
-// The recorded contract text is not kept, only its fingerprint, so only the current text can be shown.
-let private externalContractMessage (root: string) (task: TaskModel) =
-    render
-        root
-        task
-        $"Accept the externally edited contract for {oneLine task.Id}?"
-        ([ ""
-           $"Recorded contract fingerprint: {oneLine task.ContractFingerprint}"
-           "The previously recorded contract text is unavailable; only its fingerprint is kept."
-           ""
-           "Current contract text:" ]
-         @ contractLines task
-         @ warning "accepting records the current contract text above as the task contract.")
+let supported (request: TrustedDecisionRequest) =
+    let task = request.Task
+    let hasCriterion id = task.AcceptanceCriteria |> List.exists (fun criterion -> criterion.Id = id)
+    let hasItem id = findWorkItem id task.WorkItems |> Option.isSome
+    let hasGuard id = task.Guards |> List.exists (fun guard -> guard.Id = id)
+    match request.Canonical with
+    | ApplyContractPatch (patch, _) ->
+        match patch with
+        | ContractPatch.SetObjective _
+        | ContractPatch.SetScope _
+        | ContractPatch.SetNonGoals _ -> true
+        | ContractPatch.UpdateAcceptanceCriterion (id, _)
+        | ContractPatch.RemoveAcceptanceCriterion id -> hasCriterion id
+        | ContractPatch.UpdateWorkItem (id, _)
+        | ContractPatch.RemoveWorkItem id
+        | ContractPatch.SetDependencies (id, _) -> hasItem id
+        | _ -> false
+    | ApprovePlan exceptions ->
+        exceptions.NotApplicable @ exceptions.Waived |> List.forall (fun entry -> hasGuard entry.GuardId)
+    | MarkGuardNotApplicable (id, _)
+    | WaiveGuard (id, _) -> hasGuard id
+    | ReconcileContractDrift ReconciliationPlan.AcceptExternalContract
+    | ReclassifyTask _ -> true
+    | _ -> false
 
 let private patchMessage (root: string) (task: TaskModel) (patch: ContractPatch) =
     let render = render root task
 
     match patch with
-    | ContractPatch.SetObjective text -> render "Update task objective?" (textChange "Objective" task.Objective text)
-    | ContractPatch.SetScope text -> render "Update task scope?" (textChange "Scope" task.Scope text)
-    | ContractPatch.SetNonGoals text -> render "Update task non-goals?" (textChange "Non-goals" task.NonGoals text)
+    | ContractPatch.SetObjective text -> render "Update task objective?" (textChange "Objective" text)
+    | ContractPatch.SetScope text -> render "Update task scope?" (textChange "Scope" text)
+    | ContractPatch.SetNonGoals text -> render "Update task non-goals?" (textChange "Non-goals" text)
     | ContractPatch.UpdateAcceptanceCriterion (id, text) ->
         let verified =
             task.AcceptanceCriteria
-            |> List.exists (fun criterion ->
-                criterion.Id = id
-                && criterion.Text <> text
-                && (match criterion.State with
-                    | Verified _ -> true
-                    | Pending -> false))
+            |> List.exists (fun criterion -> criterion.Id = id && criterionReset criterion text)
 
         render
             "Update acceptance criterion?"
-            ([ $"Criterion: {oneLine id}" ]
-             @ textChange "Text" (criterionText task id) text
+             ([ ""; $"Criterion: {oneLine id}" ]
+              @ textChange "Text" text
              @ (if verified then warning "the criterion is verified; changing its text returns it to pending." else []))
     | ContractPatch.RemoveAcceptanceCriterion id ->
         render
             "Remove acceptance criterion?"
-            ([ $"Criterion: {oneLine id}" ]
-             @ value "Text" (criterionText task id)
-             @ warning "the criterion is removed from the task contract and from work item references.")
+             ([ ""; $"Criterion: {oneLine id}" ]
+              @ value "Text" (criterionText task id)
+              @ items "Work item references removed" (criterionWorkItems task id)
+              @ warning "the criterion is removed from the task contract and from work item references.")
     | ContractPatch.UpdateWorkItem (id, title) ->
-        let current =
-            match findWorkItem id task.WorkItems with
-            | Some entry -> entry.Title
-            | None -> "(not found)"
-
-        render "Update work item title?" ([ $"Work item: {oneLine id}" ] @ textChange "Title" current title)
+        render "Update work item title?" ([ ""; $"Work item: {oneLine id}" ] @ value "New title" title)
     | ContractPatch.RemoveWorkItem id ->
         render
-            "Remove work item?"
-            ([ $"Work item: {workItemLabel task id |> oneLine}" ] @ warning "the selected work item is removed.")
+             "Remove work item?"
+             ([ ""; $"Work item: {workItemLabel task id |> oneLine}" ]
+              @ warning "the selected work item is removed.")
     | ContractPatch.SetDependencies (id, dependencies) ->
         let current =
             match findWorkItem id task.WorkItems with
             | Some entry -> entry.DependsOn
             | None -> []
 
-        let removed = current |> List.filter (fun dependency -> not (List.contains dependency dependencies))
-        let added = dependencies |> List.filter (fun dependency -> not (List.contains dependency current))
-
+        let removed = removedValues current dependencies
         render
             "Change work item dependencies?"
-            ([ $"Work item: {workItemLabel task id |> oneLine}" ]
+             ([ ""; $"Work item: {workItemLabel task id |> oneLine}" ]
              @ (if removed.IsEmpty then [] else items "Removed dependencies" (List.sort removed))
-             @ (if added.IsEmpty then [] else items "Added dependencies" (List.sort added))
-             @ items "Current dependencies" (List.sort current)
              @ items "New dependencies" (List.sort dependencies)
-             @ (if removed.IsEmpty then [] else warning ("removes dependencies: " + (removed |> List.sort |> List.map oneLine |> String.concat ", ") + ".")))
-    // These patches never require trusted confirmation.
+            )
     | ContractPatch.RemoveGuard _
     | ContractPatch.AddAcceptanceCriterion _
     | ContractPatch.AddGuard _
-    | ContractPatch.AddWorkItem _ -> render "Apply this contract change?" []
+    | ContractPatch.AddWorkItem _ -> invalidArg (nameof patch) "unsupported native confirmation patch"
 
-// The canonical command is rendered, so the text shows the values apply stores. operation names a command
-// that never requires trusted confirmation; it is only a diagnostic label.
-let private body (root: string) (request: TrustedDecisionRequest) : string =
+let private nativeBody (root: string) (request: TrustedDecisionRequest) : string =
     let task = request.Task
 
     match request.Canonical with
-    | RegisterChecklist _
-    | RecordChecklistResults _
-    | ChecklistRegistered _
-    | ChecklistResultsRecorded _
-    | EstablishChangeBaseline _
-    | ChangeBaselineEstablished _
-    | RecordReview _
-    | ReviewRecorded _ -> request.Operation
-    | ApprovePlan exceptions -> planMessage root task exceptions
     | ApplyContractPatch (patch, _) -> patchMessage root task patch
-    | ReconcileContractDrift ReconciliationPlan.AcceptExternalContract -> externalContractMessage root task
     | ReclassifyTask proposed ->
         let kind (candidate: Kind) =
             match candidate with
             | Execution -> "execution"
             | Research -> "research"
 
-        // The authority check weakens on a kind change or a dropped required capability; the preview names both.
+        // The authority check weakens on a kind change or a dropped required capability.
         let capabilityLines =
             match request.Capabilities with
             | None -> [ ""; "Required capabilities: unavailable (the target profile is not resolved)." ]
@@ -356,26 +280,25 @@ let private body (root: string) (request: TrustedDecisionRequest) : string =
                     [ ""; "Current profile: unavailable in the registry, so the change counts as weakening." ]
                     @ items "New profile requires" (List.sort resolved.TargetRequired)
                 | Some currentRequired ->
-                    let removed = currentRequired |> List.filter (fun name -> not (List.contains name resolved.TargetRequired))
-                    let gained = resolved.TargetRequired |> List.filter (fun name -> not (List.contains name currentRequired))
+                    let removed = removedValues currentRequired resolved.TargetRequired
+                    let gained = removedValues resolved.TargetRequired currentRequired
 
-                    items "Current profile requires" (List.sort currentRequired)
-                    @ items "New profile requires" (List.sort resolved.TargetRequired)
+                    items "New profile requires" (List.sort resolved.TargetRequired)
                     @ items "Required capabilities removed" (List.sort removed)
                     @ items "Required capabilities added" (List.sort gained)
 
         render
             root
             task
-            "Reclassify task?"
-            ((if proposed.Kind |> Option.exists ((<>) task.Kind) then
-                  change "kind" (kind task.Kind) (proposed.Kind |> Option.defaultValue task.Kind |> kind)
-              else
-                  [])
-             @ (if proposed.Profile |> Option.exists ((<>) task.Profile) then
-                    change "profile" task.Profile (proposed.Profile |> Option.defaultValue task.Profile)
-                else
-                    [])
+             "Reclassify task?"
+             ((if proposed.Kind |> Option.exists ((<>) task.Kind) then
+                   value "New kind" (proposed.Kind |> Option.defaultValue task.Kind |> kind)
+               else
+                   [])
+              @ (if proposed.Profile |> Option.exists ((<>) task.Profile) then
+                     value "New profile" (proposed.Profile |> Option.defaultValue task.Profile)
+                 else
+                     [])
              @ value "Reason" proposed.Reason
              @ capabilityLines
              @ items "Existing guards retained" (task.Guards |> List.map _.Id)
@@ -383,45 +306,222 @@ let private body (root: string) (request: TrustedDecisionRequest) : string =
              @ (if request.GuardAdditions.IsEmpty then [ "  (none)" ] else request.GuardAdditions |> List.collect (guardPolicyLines task))
              @ warning "this reclassification weakens the task's requirements.")
     | MarkGuardNotApplicable (id, _) ->
-        render root task "Mark guard not applicable?" (guardDetails task id @ warning "the guard will no longer be required for this task.")
+        render root task "Mark guard not applicable?" ([ "" ] @ guardDetails task id @ warning "the guard will no longer be required for this task.")
     | WaiveGuard (id, _) ->
-        render root task "Waive guard?" (guardDetails task id @ warning "the guard's requirement will be waived.")
-    // Commands below never require trusted confirmation.
-    | ReconcileContractDrift (ReconciliationPlan.RestoreCanonicalContract _)
-    | ReopenTask _
-    | StartWorkItem _
-    | CompleteWorkItem _
-    | WaitWorkItem _
-    | BlockWorkItem _
-    | ResumeWorkItem _
-    | RebindOwner _
-    | AddEvidence _
-    | SupersedeEvidence _
-    | VerifyAcceptanceCriterion _
-    | AddGuard _
-    | GuardAdded _
-    | GuardDispositionSet _
-    | AddDecision _
-    | DecisionAdded _
-    | AddQuestion _
-    | QuestionOpened _
-    | ResolveQuestion _
-    | QuestionResolved _
-    | OwnerRebound _
-    | TaskReopened _
-    | ContractBaselined _
-    | ContractPatchApplied _
-    | ContractDriftReconciled _
-    | TaskReclassified _
-    | ReconcileProfileDrift
-    | ProfileDriftReconciled _
-    | ProfileGuardsSynced _
-    | CompleteTask _ -> render root task $"Apply {oneLine request.Operation}?" []
+        render root task "Waive guard?" ([ "" ] @ guardDetails task id @ warning "the guard's requirement will be waived.")
+    | _ -> invalidArg (nameof request) "unsupported native confirmation operation"
 
-// The authoritative content a consumer displays before it supplies the fingerprint of what it displayed.
-let preview (root: string) (request: TrustedDecisionRequest) : string = body root request
+let private factValue (value: 'T) : JsonNode = JsonValue.Create<'T>(value) :> JsonNode
 
-// Names the action only; the displayed preview carries the content.
+let private factObject (fields: (string * JsonNode) list) =
+    let result = JsonObject()
+    fields |> List.iter (fun (name, value) -> result[name] <- value)
+    result :> JsonNode
+
+let private factArray (items: JsonNode list) =
+    let result = JsonArray()
+    items |> List.iter (fun item -> result.Add(item))
+    result :> JsonNode
+
+let private factStrings values = values |> List.map factValue |> factArray
+
+let private comparison (current: string) (proposed: string) =
+    let equal a b = String.Equals(a, b, StringComparison.Ordinal)
+    let budget = 2048
+    if equal current proposed then
+        factObject [ "status", factValue "unchanged" ]
+    elif int64 current.Length + int64 proposed.Length > int64 budget then
+        factObject [ "status", factValue "notCompared"; "reason", factValue "lengthBudgetExceeded" ]
+    else
+        let result = Differ().CreateWordDiffs(current, proposed, false, false, [| ' '; '\n'; '\t' |])
+        let oldPieces = result.PiecesOld
+        let newPieces = result.PiecesNew
+        let join (pieces: Collections.Generic.IReadOnlyList<string>) start count =
+            Array.init count (fun index -> pieces[start + index]) |> String.concat ""
+        if not (equal (join oldPieces 0 oldPieces.Count) current)
+           || not (equal (join newPieces 0 newPieces.Count) proposed) then
+            invalidOp "comparison pieces do not reconstruct the canonical values"
+        let mutable oldPosition = 0
+        let mutable newPosition = 0
+        let runs =
+            result.DiffBlocks
+            |> Seq.map (fun block ->
+                let oldUnchanged = block.DeleteStartA - oldPosition
+                let newUnchanged = block.InsertStartB - newPosition
+                if oldUnchanged < 0 || newUnchanged < 0
+                   || block.DeleteCountA < 0 || block.InsertCountB < 0
+                   || block.DeleteStartA > oldPieces.Count - block.DeleteCountA
+                   || block.InsertStartB > newPieces.Count - block.InsertCountB
+                   || oldUnchanged <> newUnchanged then
+                    invalidOp "comparison returned invalid alignment"
+                for index in 0 .. oldUnchanged - 1 do
+                    if not (equal oldPieces[oldPosition + index] newPieces[newPosition + index]) then
+                        invalidOp "comparison returned unequal aligned pieces"
+                let removed = join oldPieces block.DeleteStartA block.DeleteCountA
+                let added = join newPieces block.InsertStartB block.InsertCountB
+                oldPosition <- block.DeleteStartA + block.DeleteCountA
+                newPosition <- block.InsertStartB + block.InsertCountB
+                factObject [ "removed", factValue removed; "added", factValue added ])
+            |> Seq.toList
+        let oldTail = oldPieces.Count - oldPosition
+        let newTail = newPieces.Count - newPosition
+        if oldTail <> newTail then invalidOp "comparison returned invalid trailing alignment"
+        for index in 0 .. oldTail - 1 do
+            if not (equal oldPieces[oldPosition + index] newPieces[newPosition + index]) then
+                invalidOp "comparison returned unequal trailing pieces"
+        if runs.IsEmpty then invalidOp "comparison omitted a canonical change"
+        factObject [ "status", factValue "compared"; "runs", factArray runs ]
+
+let private guardFact (guard: Guard) =
+    let target =
+        match guard.Target with
+        | TaskTarget -> "task"
+        | WorkItemTarget id -> "workItem:" + id
+    let requirement =
+        match guard.Requirement with
+        | EvidenceRequired evidence ->
+            factObject
+                ([ "type", factValue "evidenceRequired"
+                   "kind", factValue (evidenceKindToString evidence.Kind)
+                   "minimumCount", factValue evidence.MinimumCount
+                   "independent", factValue evidence.RequireIndependentProducer ]
+                 @ (evidence.ProducerRole |> Option.map (fun role -> [ "producerRole", factValue role ]) |> Option.defaultValue []))
+        | ChecklistRequired mandate ->
+            factObject [ "type", factValue "checklistRequired"; "kind", factValue (evidenceKindToString mandate) ]
+    let disposition =
+        match guard.Disposition with
+        | GuardDisposition.Applicable -> factObject [ "type", factValue "applicable" ]
+        | GuardDisposition.NotApplicable reference -> factObject [ "type", factValue "notApplicable"; "decisionRef", factValue reference ]
+        | GuardDisposition.Waived reference -> factObject [ "type", factValue "waived"; "decisionRef", factValue reference ]
+    factObject
+        [ "id", factValue guard.Id
+          "target", factValue target
+          "checkpoint", factValue (match guard.Checkpoint with BeforeStart -> "beforeStart" | BeforeComplete -> "beforeComplete")
+          "requirement", requirement
+          "origin", factValue (guardOriginToString guard.Origin)
+          "applicability", factValue (applicabilityToString guard.Applicability)
+          "waiver", factValue (waiverToString guard.Waiver)
+          "disposition", disposition ]
+
+let rec private workFact (item: WorkItem) =
+    factObject
+        ([ "id", factValue item.Id
+           "title", factValue item.Title
+           "state", factValue (stateText item.State)
+           "dependsOn", factStrings item.DependsOn
+           "acceptanceRefs", factStrings item.AcceptanceRefs
+           "children", item.Children |> List.map workFact |> factArray ]
+         @ (match item.State with
+            | WaitingWork (ResumeCondition condition) -> [ "resumeCondition", factValue condition ]
+            | BlockedWork (Blocker blocker) -> [ "blocker", factValue blocker ]
+            | SkippedWork disposition ->
+                [ "skipDisposition", factValue (match disposition with Optional -> "optional" | NotApplicable -> "notApplicable" | Waived -> "waived") ]
+            | _ -> []))
+
+let private contractFact (task: TaskModel) =
+    factObject
+        [ "objective", factValue task.Objective
+          "scope", factValue task.Scope
+          "nonGoals", factValue task.NonGoals
+          "acceptanceCriteria",
+              task.AcceptanceCriteria
+              |> List.map (fun criterion -> factObject [ "id", factValue criterion.Id; "text", factValue criterion.Text ])
+              |> factArray ]
+
+let private factsCore (request: TrustedDecisionRequest) : JsonNode =
+    let task = request.Task
+    let make kind fields = factObject ([ "type", factValue kind; "taskTitle", factValue task.Title ] @ fields)
+    let item id = findWorkItem id task.WorkItems
+    let itemTitle id = item id |> Option.map _.Title |> Option.defaultValue ""
+    let criterion id = task.AcceptanceCriteria |> List.find (fun entry -> entry.Id = id)
+    let guard id = task.Guards |> List.find (fun entry -> entry.Id = id)
+    let textChange kind current proposed = make kind [ "current", factValue current; "proposed", factValue proposed; "comparison", comparison current proposed ]
+    match request.Canonical with
+    | ApplyContractPatch (patch, _) ->
+        match patch with
+        | ContractPatch.SetObjective text -> textChange "setObjective" task.Objective text
+        | ContractPatch.SetScope text -> textChange "setScope" task.Scope text
+        | ContractPatch.SetNonGoals text -> textChange "setNonGoals" task.NonGoals text
+        | ContractPatch.UpdateAcceptanceCriterion (id, text) ->
+            let existing = criterion id
+            let reset = criterionReset existing text
+            make "updateAcceptanceCriterion"
+                [ "id", factValue id; "current", factValue existing.Text; "proposed", factValue text; "comparison", comparison existing.Text text; "resetToPending", factValue reset ]
+        | ContractPatch.RemoveAcceptanceCriterion id ->
+            let refs = criterionWorkItems task id
+            make "removeAcceptanceCriterion"
+                [ "id", factValue id; "text", factValue (criterion id).Text; "prunedWorkItemRefs", factStrings refs ]
+        | ContractPatch.UpdateWorkItem (id, title) ->
+            make "updateWorkItem" [ "id", factValue id; "current", factValue (itemTitle id); "proposed", factValue title; "comparison", comparison (itemTitle id) title ]
+        | ContractPatch.RemoveWorkItem id ->
+            make "removeWorkItem" [ "workItem", item id |> Option.map workFact |> Option.defaultValue (factObject [ "id", factValue id ]) ]
+        | ContractPatch.SetDependencies (id, dependencies) ->
+            let current = item id |> Option.map _.DependsOn |> Option.defaultValue []
+            make "setDependencies"
+                [ "id", factValue id; "title", factValue (itemTitle id); "current", factStrings current
+                  "proposed", factStrings dependencies
+                  "removed", removedValues current dependencies |> factStrings ]
+        | _ -> make "unsupported" []
+    | ApprovePlan exceptions ->
+        let exceptionFacts disposition (entries: PlanException list) =
+            entries |> List.map (fun entry -> factObject [ "guard", guardFact (guard entry.GuardId); "reason", factValue entry.Reason; "disposition", factValue disposition ]) |> factArray
+        make "approvePlan"
+            [ "contract", contractFact task
+              "workItems", task.WorkItems |> List.map workFact |> factArray
+              "guards", task.Guards |> List.map guardFact |> factArray
+              "notApplicable", exceptionFacts "notApplicable" exceptions.NotApplicable
+              "waived", exceptionFacts "waived" exceptions.Waived ]
+    | ReconcileContractDrift ReconciliationPlan.AcceptExternalContract ->
+        make "acceptExternalContract"
+            [ "contract", contractFact task; "recordedFingerprint", factValue task.ContractFingerprint; "priorTextAvailable", factValue false ]
+    | MarkGuardNotApplicable (id, _) -> make "markGuardNotApplicable" [ "guard", guardFact (guard id); "proposedDisposition", factValue "notApplicable" ]
+    | WaiveGuard (id, _) -> make "waiveGuard" [ "guard", guardFact (guard id); "proposedDisposition", factValue "waived" ]
+    | ReclassifyTask proposed ->
+        let kind value = match value with Execution -> "execution" | Research -> "research"
+        let capabilities =
+            match request.Capabilities with
+            | None -> factObject [ "available", factValue false ]
+            | Some resolved ->
+                factObject
+                    ([ "available", factValue true; "targetRequired", factStrings resolved.TargetRequired
+                       "currentAvailable", factValue resolved.CurrentRequired.IsSome ]
+                     @ (resolved.CurrentRequired |> Option.map (fun current ->
+                         [ "currentRequired", factStrings current
+                           "removed", removedValues current resolved.TargetRequired |> factStrings
+                           "added", removedValues resolved.TargetRequired current |> factStrings ]) |> Option.defaultValue []))
+        make "reclassifyTask"
+            [ "currentKind", factValue (kind task.Kind); "proposedKind", factValue (kind (Option.defaultValue task.Kind proposed.Kind))
+              "currentProfile", factValue task.Profile; "proposedProfile", factValue (Option.defaultValue task.Profile proposed.Profile)
+              "reason", factValue proposed.Reason; "capabilities", capabilities
+              "retainedGuards", task.Guards |> List.map guardFact |> factArray
+              "newGuards", request.GuardAdditions |> List.map guardFact |> factArray ]
+    | _ -> make "unsupported" []
+
+let facts (request: TrustedDecisionRequest) : JsonNode =
+    let result = factsCore request
+    let rec literals path (node: JsonNode) =
+        match node with
+        | :? JsonObject as fields ->
+            fields
+            |> Seq.collect (fun field ->
+                let name = field.Key.Replace("~", "~0").Replace("/", "~1")
+                literals (path + "/" + name) field.Value)
+            |> Seq.toList
+        | :? JsonArray as entries ->
+            entries |> Seq.mapi (fun index entry -> literals (path + "/" + string index) entry) |> Seq.collect id |> Seq.toList
+        | :? JsonValue as value ->
+            match value.TryGetValue<string>() with
+            | true, text when not (isNull text) ->
+                let literal = oneLine text
+                if literal = text.Replace("\\", "\\\\") then []
+                else [ factObject [ "path", factValue path; "literal", factValue literal ] ]
+            | _ -> []
+        | _ -> []
+    let distinctions = literals "" result
+    if not distinctions.IsEmpty then
+        (result :?> JsonObject)["literals"] <- factArray distinctions
+    result
+
 let compact (request: TrustedDecisionRequest) : string =
     let action =
         match request.Canonical with
@@ -448,17 +548,16 @@ let compact (request: TrustedDecisionRequest) : string =
 
     $"{action} for {oneLine request.TaskId}?"
 
-// A prompt without a fingerprint keeps the compact action for operations whose details
-// consumers already show in chat; other User-authority commands carry the full content.
 let message (root: string) (request: TrustedDecisionRequest) : string =
     match request.Canonical with
     | ApprovePlan _
     | ReconcileContractDrift ReconciliationPlan.AcceptExternalContract -> compact request
-    | _ -> preview root request + "\n\nApprove this change?"
+    | _ -> nativeBody root request + "\n\nApprove this change?"
 
-// Any change to a bound fact or to the displayed text changes the fingerprint; nothing is stored.
+// The root distinguishes otherwise identical task state in different workspaces.
 let fingerprint (root: string) (request: TrustedDecisionRequest) : string =
-    [ "preview"; request.Binding; preview root request ]
+    let normalizedRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+    [ "preview"; normalizedRoot; request.Binding ]
     |> List.map (fun part -> $"{part.Length}:{part}")
     |> String.concat "|"
     |> Encoding.UTF8.GetBytes

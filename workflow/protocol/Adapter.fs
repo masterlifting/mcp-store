@@ -19,7 +19,7 @@ type ApplyOperation =
       TaskId: string
       ExpectedStateRevision: int
       Command: TaskCommand
-      // Fingerprint of the preview the caller displayed; a supplied value is applied only as a User-authority decision.
+      // A supplied fingerprint is applied only as a User-authority decision.
       PreviewFingerprint: string option }
 
 // The deterministic content and binding of one prepared User-authority operation; nothing is stored.
@@ -27,7 +27,7 @@ type TrustedPreview =
     { Operation: string
       Kind: DecisionKind
       Target: DecisionTarget
-      Text: string
+      Facts: JsonNode
       Fingerprint: string }
 
 type ValidateOperation =
@@ -75,7 +75,10 @@ let execute profilesDirectory operation : Async<Result<TaskModel, RuntimeError>>
 let executeGet (request: GetOperation) =
     getTaskWithChecklistStatus request.Root request.TaskId (Some (WorkflowGit.observer request.Root))
 
-// Preview and apply prepare the same request, so a fingerprint matches only the exact content the caller displayed.
+let private unsupportedShape (trusted: TrustedDecisionRequest) =
+    InvalidTransition $"native User confirmation cannot describe operation '{trusted.Operation}' or its required target; refresh the task and update the confirmation producer if the problem persists"
+
+// Preview and apply prepare the same request, so the fingerprint binds the request state.
 let internal executePreview profilesDirectory (request: ApplyOperation) : Async<Result<TrustedPreview option, RuntimeError>> =
     async {
         let! classified =
@@ -83,27 +86,30 @@ let internal executePreview profilesDirectory (request: ApplyOperation) : Async<
 
         return
             classified
-            |> Result.map (fun classification ->
+            |> Result.bind (fun classification ->
                 match classification with
-                | OrdinaryCommand -> None
+                | OrdinaryCommand -> Ok None
+                | UserAuthorityRequired trusted when not (WorkflowConfirmation.supported trusted) ->
+                    Error(unsupportedShape trusted)
                 | UserAuthorityRequired trusted ->
-                    Some(
+                    Ok(Some(
                         { Operation = trusted.Operation
                           Kind = trusted.Kind
                           Target = trusted.Target
-                          Text = WorkflowConfirmation.preview request.Root trusted
+                          Facts = WorkflowConfirmation.facts trusted
                           Fingerprint = WorkflowConfirmation.fingerprint request.Root trusted }
                         : TrustedPreview
-                    ))
+                    )))
     }
 
-// A supplied fingerprint selects the compact prompt only for the exact preview it was computed from.
+// A fingerprint binds prepared context, not the consumer's presentation.
 let private confirmationMessage (request: ApplyOperation) (trusted: TrustedDecisionRequest) : Result<string, RuntimeError> =
     match request.PreviewFingerprint with
+    | _ when not (WorkflowConfirmation.supported trusted) -> Error(unsupportedShape trusted)
     | None -> Ok(WorkflowConfirmation.message request.Root trusted)
     | Some fingerprint when fingerprint = WorkflowConfirmation.fingerprint request.Root trusted ->
         Ok(WorkflowConfirmation.compact trusted)
-    | Some _ -> Error(InvalidTransition "the preview fingerprint does not match the current request; refresh the preview, display it, and retry")
+    | Some _ -> Error(InvalidTransition "the preview fingerprint does not match the current request; refresh the preview and retry")
 
 let private unsupportedConfirmation =
     InvalidTransition
