@@ -70,13 +70,40 @@ let private crcTable =
 
         table[index] <- value
 
-    table
+    let tables = Array.init 8 (fun _ -> Array.zeroCreate<uint32> 256)
+    tables[0] <- table
+
+    for slice in 1 .. 7 do
+        for index in 0 .. 255 do
+            let value = tables[slice - 1][index]
+            tables[slice][index] <- table[int (value &&& 0xFFu)] ^^^ (value >>> 8)
+
+    tables
 
 let crc32 (bytes: byte[]) : uint32 =
     let mutable value = 0xFFFFFFFFu
+    let mutable offset = 0
 
-    for byte in bytes do
-        value <- crcTable[int ((value ^^^ uint32 byte) &&& 0xFFu)] ^^^ (value >>> 8)
+    while offset <= bytes.Length - 8 do
+        let first =
+            value ^^^ uint32 bytes[offset] ^^^ (uint32 bytes[offset + 1] <<< 8)
+            ^^^ (uint32 bytes[offset + 2] <<< 16) ^^^ (uint32 bytes[offset + 3] <<< 24)
+
+        value <-
+            crcTable[7][int (first &&& 0xFFu)]
+            ^^^ crcTable[6][int ((first >>> 8) &&& 0xFFu)]
+            ^^^ crcTable[5][int ((first >>> 16) &&& 0xFFu)]
+            ^^^ crcTable[4][int (first >>> 24)]
+            ^^^ crcTable[3][int bytes[offset + 4]]
+            ^^^ crcTable[2][int bytes[offset + 5]]
+            ^^^ crcTable[1][int bytes[offset + 6]]
+            ^^^ crcTable[0][int bytes[offset + 7]]
+
+        offset <- offset + 8
+
+    while offset < bytes.Length do
+        value <- crcTable[0][int ((value ^^^ uint32 bytes[offset]) &&& 0xFFu)] ^^^ (value >>> 8)
+        offset <- offset + 1
 
     value ^^^ 0xFFFFFFFFu
 
@@ -355,7 +382,7 @@ let decompress (entry: Entry) : Result<byte[], ReleaseError> =
         try
             use source = new MemoryStream(entry.CompressedData, false)
             use deflate = new DeflateStream(source, CompressionMode.Decompress)
-            use output = new MemoryStream()
+            let payload = Array.zeroCreate<byte> (int (max 0L entry.UncompressedSize))
             let buffer = Array.zeroCreate<byte> 81920
             let mutable total = 0L
             let mutable exceeded = false
@@ -372,14 +399,12 @@ let decompress (entry: Entry) : Result<byte[], ReleaseError> =
                     if total > entry.UncompressedSize then
                         exceeded <- true
                     else
-                        output.Write(buffer, 0, read)
+                        Array.Copy(buffer, 0, payload, int (total - int64 read), read)
 
             if exceeded then
                 Error(MalformedArtifact(entry.Name, "the compressed payload expands beyond its declared uncompressed size"))
             else
-                let payload = output.ToArray()
-
-                if int64 payload.Length <> entry.UncompressedSize then
+                if total <> entry.UncompressedSize then
                     Error(MalformedArtifact(entry.Name, "the decompressed size does not match the declared size"))
                 elif crc32 payload <> entry.Crc32 then
                     Error(MalformedArtifact(entry.Name, "the decompressed payload CRC-32 does not match the declared CRC-32"))
