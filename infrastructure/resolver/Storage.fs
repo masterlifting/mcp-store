@@ -9,7 +9,6 @@ open SharedFailure
 type Platform =
     | Windows
     | Linux
-    | MacOS
 
 type Storage =
     { Root: string
@@ -51,10 +50,6 @@ let rootDirectory
                 match absolute "HOME" homeDirectory with
                 | Ok home -> Ok(join platform [ home; ".local"; "share" ])
                 | Error error -> Error error
-        | Platform.MacOS ->
-            match absolute "HOME" homeDirectory with
-            | Ok home -> Ok(join platform [ home; "Library"; "Application Support" ])
-            | Error error -> Error error
 
     baseDirectory |> Result.map (fun platformRoot -> join platform [ platformRoot; applicationName ])
 
@@ -62,8 +57,6 @@ let rootDirectory
 let hostPlatform () : Platform =
     if OperatingSystem.IsWindows() then
         Platform.Windows
-    elif OperatingSystem.IsMacOS() then
-        Platform.MacOS
     else
         Platform.Linux
 

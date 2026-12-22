@@ -195,24 +195,20 @@ let internal runStat (program: string) (arguments: string list) (radix: int) (pa
 
 let private unix (path: string) (timeout: TimeSpan) : Async<Result<Kind, ReleaseError>> =
     async {
-        if not (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()) then
+        if not (OperatingSystem.IsLinux()) then
             return Error(FileFailure("kind", path, "Unix stat classification is unsupported on this operating system"))
         else
             let arguments = ResizeArray<string>()
 
-            if OperatingSystem.IsLinux() then
-                arguments.Add "--printf=%f"
-                arguments.Add "--"
-            else
-                arguments.Add "-f"
-                arguments.Add "%Op"
+            arguments.Add "--printf=%f"
+            arguments.Add "--"
 
             let absolute = Path.GetFullPath path
             let root = Path.GetPathRoot absolute
             let entryPath = absolute.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
             arguments.Add(if entryPath.Length < root.Length then root else entryPath)
 
-            let! result = runStat "/usr/bin/stat" (List.ofSeq arguments) (if OperatingSystem.IsLinux() then 16 else 8) path timeout
+            let! result = runStat "/usr/bin/stat" (List.ofSeq arguments) 16 path timeout
             return Result.map (fun stat -> stat.Kind) result
     }
 
