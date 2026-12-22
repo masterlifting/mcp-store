@@ -190,7 +190,7 @@ module Invocation =
                 return! Error(InvalidInput "noCache is only supported for .cs files")
             else
                 let arguments =
-                    if isScript then [ "fsi"; "--exec"; file ] @ options.Args
+                    if isScript then [ "fsi"; "--exec"; file; "--" ] @ options.Args
                     else [ "run"; file ] @ (if options.NoCache then [ "--no-cache" ] else []) @ [ "--" ] @ options.Args
                 return
                     AuthorizedInvocation

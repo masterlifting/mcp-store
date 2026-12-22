@@ -111,14 +111,28 @@ module private McpHost =
                 fit isError content
             | None ->
                 let output =
-                    [ "stderr"; "stdout" ]
+                    [ "stdout"; "stderr" ]
                     |> List.tryFind (fun name -> not (isNull content[name]) && content[name].GetValue<string>().Length > 0)
                 match output with
                 | Some name ->
                     let text = content[name].GetValue<string>()
-                    let mutable length = text.Length / 2
-                    if length > 0 && Char.IsHighSurrogate text[length - 1] then length <- length - 1
-                    content[name] <- node (text.Substring(0, length))
+                    let setPrefix length =
+                        let length =
+                            if length > 0 && Char.IsHighSurrogate text[length - 1] then length - 1 else length
+                        content[name] <- node (text.Substring(0, length))
+
+                    setPrefix 0
+                    if wireSize (McpAdapter.result isError content) <= Budgets.Defaults.TotalToolResultSize then
+                        let mutable low = 0
+                        let mutable high = text.Length
+                        while low < high do
+                            let middle = low + (high - low + 1) / 2
+                            setPrefix middle
+                            if wireSize (McpAdapter.result isError content) <= Budgets.Defaults.TotalToolResultSize then
+                                low <- middle
+                            else
+                                high <- middle - 1
+                        setPrefix low
                     fit isError content
                 | None ->
                     McpAdapter.result true (errorPayload "RESULT_BUDGET_EXCEEDED" "verification result exceeded the serialized tool-result budget")

@@ -83,13 +83,15 @@ strings of at most 1024 characters, `stdin` accepts at most 65536 characters,
 default of 180000. `noCache` is valid only for `.cs` files. Arguments are passed
 as individual tokens, without a shell. From the workspace root the commands are
 `dotnet run <absolute-file> [--no-cache] -- <args>` and
-`dotnet fsi --exec <absolute-file> <args>`. Consumers own execution permissions.
+`dotnet fsi --exec <absolute-file> -- <args>`. Consumers own execution permissions.
 
 Each build, test, and run child has redirected stdin. Run writes the supplied
 text as UTF-8 without a byte order mark, then closes stdin; an omitted value is
 empty. Build and test close stdin without writing. Runs of the same normalized
 absolute path are serialized within the service; other paths can run in parallel.
 Lock waiting honors cancellation and does not consume the process timeout.
+A cancelled `run` request receives no response, per MCP cancellation; the
+process tree is killed.
 
 The bounded run result includes the status, exit code, duration, initial stdout
 and stderr, full byte counts, diagnostic counts and initial diagnostics, a
@@ -103,6 +105,8 @@ the diagnostic format can be counted as a diagnostic. C# programs that do not
 set UTF-8 output encoding can produce replacement characters on cached runs.
 The producer decodes captured output as UTF-8 and cannot correct bytes encoded
 by the program in another encoding. Scripts outside the workspace cannot run.
+A project file in the workspace root can cause a `.cs` file-based run to fail
+because the workspace root is the working directory.
 Build-server reuse, peak memory, and descendant survival after tree termination
 are not established.
 
