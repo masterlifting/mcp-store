@@ -1,5 +1,4 @@
 // role: reusable module/helper
-// The lease protects the installed payload until a launched child exits.
 module ResolverRun
 
 open SharedFailure
@@ -29,7 +28,6 @@ let private resolveTarget
             | Ok resolution -> return Ok(pin, resolution)
     }
 
-// A resolve caller launches nothing of its own, so the lease ends with the snapshot.
 let resolve
     (transport: ResolverTransport.Transport)
     (target: ResolverCli.Target)
@@ -41,7 +39,6 @@ let resolve
             match! resolveTarget transport target.Pin storageRoot with
             | Error error -> return Error error
             | Ok(pin, resolution) ->
-                use _lease = resolution.Lease
                 return Ok(ResolverReport.render pin resolution)
     }
 
@@ -62,7 +59,6 @@ let run
                     match! resolveTarget transport options.Pin storageRoot with
                     | Error error -> return Error error
                     | Ok(_, resolution) ->
-                        use _lease = resolution.Lease
                         let descriptor = resolution.Manifest.Launch
 
                         match ResolverLaunch.compose descriptor options.Inputs with

@@ -6,15 +6,13 @@ open System
 open System.IO
 open SharedFailure
 
-// The lease is held for the launched process lifetime; releasing it ends the usage claim.
 type Resolution =
     { Key: string
       Root: string
       Install: string
       Entrypoint: string
       Manifest: DistributionContract.DistributionManifest
-      Runtime: DistributionContract.RuntimeRequirement
-      Lease: ResolverLock.Lock }
+      Runtime: DistributionContract.RuntimeRequirement }
 
 let private recoveryLimit = 16
 
@@ -28,7 +26,7 @@ let private prepare (storage: ResolverStorage.Storage) : Result<unit, ReleaseErr
     match ResolverDisk.ensureRoot storage.Root with
     | Error error -> Error error
     | Ok () ->
-        match ResolverDisk.ensureDirectory storage.Root (Path.GetDirectoryName storage.Lease) with
+        match ResolverDisk.ensureDirectory storage.Root (Path.GetDirectoryName storage.Guard) with
         | Error error -> Error error
         | Ok () -> ResolverDisk.ensureDirectory storage.Root storage.Staging
 
@@ -226,56 +224,29 @@ let private populate
                                     )
     }
 
-let private populateHeld
+let private installHeld
     (transport: ResolverTransport.Transport)
     (pin: DistributionPin.Pin)
     (storage: ResolverStorage.Storage)
     (known: ResolverPayload.Verified option)
     : Async<Result<ResolverPayload.Verified, ReleaseError>> =
     async {
-        // Recheck after the guard wait to avoid conflicting with a consumer of a newly published install.
-        match! probe pin storage known with
-        | Some current, true -> return Ok current
-        | payload, _ ->
-            match! ResolverLock.exclusive storage.Lease with
-            | Error error -> return Error error
-            | Ok held ->
-                // No consumer may observe a tree during publication.
-                use lease = held
-                return! populate transport pin storage payload
-    }
-
-// Holding the guard through lease acquisition closes the publish-to-use race.
-let private installHeld
-    (transport: ResolverTransport.Transport)
-    (pin: DistributionPin.Pin)
-    (storage: ResolverStorage.Storage)
-    (known: ResolverPayload.Verified option)
-    : Async<Result<ResolverPayload.Verified * ResolverLock.Lock, ReleaseError>> =
-    async {
         match! ResolverLock.exclusive storage.Guard with
         | Error error -> return Error error
         | Ok guard ->
-            try
-                match! populateHeld transport pin storage known with
-                | Error error -> return Error error
-                | Ok verified ->
-                    match! ResolverLock.shared storage.Lease with
-                    | Error error -> return Error error
-                    | Ok lease -> return Ok(verified, lease)
-            finally
-                guard.Release()
+            use held = guard
+            // Recheck under the guard: another resolve may have published or repaired while this one waited.
+            match! probe pin storage known with
+            | Some current, true -> return Ok current
+            | payload, _ -> return! populate transport pin storage payload
     }
 
 let private outcome
     (storage: ResolverStorage.Storage)
     (verified: ResolverPayload.Verified)
-    (lease: ResolverLock.Lock)
     : Result<Resolution, ReleaseError> =
     match ResolverLaunch.entrypoint storage.Install verified.Manifest with
-    | Error error ->
-        lease.Release()
-        Error error
+    | Error error -> Error error
     | Ok entrypoint ->
         Ok
             { Key = storage.Key
@@ -283,8 +254,7 @@ let private outcome
               Install = storage.Install
               Entrypoint = entrypoint
               Manifest = verified.Manifest
-              Runtime = verified.Runtime
-              Lease = lease }
+              Runtime = verified.Runtime }
 
 let resolve
     (transport: ResolverTransport.Transport)
@@ -298,15 +268,10 @@ let resolve
             match prepare storage with
             | Error error -> return Error error
             | Ok () ->
-                match! ResolverLock.shared storage.Lease with
-                | Error error -> return Error error
-                | Ok lease ->
-                    match! probe pin storage None with
-                    | Some verified, true -> return outcome storage verified lease
-                    | known, _ ->
-                        lease.Release()
-
-                        match! installHeld transport pin storage known with
-                        | Error error -> return Error error
-                        | Ok(verified, held) -> return outcome storage verified held
+                match! probe pin storage None with
+                | Some verified, true -> return outcome storage verified
+                | known, _ ->
+                    match! installHeld transport pin storage known with
+                    | Error error -> return Error error
+                    | Ok verified -> return outcome storage verified
     }
