@@ -18,18 +18,15 @@ let private read (path: string) : Async<Result<DistributionPin.Pin, ReleaseError
 let private resolveTarget
     (transport: ResolverTransport.Transport)
     (pinPath: string)
-    (overrideRoot: string option)
+    (storageRoot: string)
     : Async<Result<DistributionPin.Pin * ResolverInstall.Resolution, ReleaseError>> =
     async {
-        match root overrideRoot with
+        match! read pinPath with
         | Error error -> return Error error
-        | Ok storageRoot ->
-            match! read pinPath with
+        | Ok pin ->
+            match! ResolverInstall.resolve transport storageRoot pin with
             | Error error -> return Error error
-            | Ok pin ->
-                match! ResolverInstall.resolve transport storageRoot pin with
-                | Error error -> return Error error
-                | Ok resolution -> return Ok(pin, resolution)
+            | Ok resolution -> return Ok(pin, resolution)
     }
 
 // A resolve caller launches nothing of its own, so the lease ends with the snapshot.
@@ -38,12 +35,14 @@ let resolve
     (target: ResolverCli.Target)
     : Async<Result<string, ReleaseError>> =
     async {
-        match! resolveTarget transport target.Pin target.Root with
+        match root target.Root with
         | Error error -> return Error error
-        | Ok(pin, resolution) ->
-            let snapshot = ResolverReport.render pin resolution
-            resolution.Lease.Release()
-            return Ok snapshot
+        | Ok storageRoot ->
+            match! resolveTarget transport target.Pin storageRoot with
+            | Error error -> return Error error
+            | Ok(pin, resolution) ->
+                use _lease = resolution.Lease
+                return Ok(ResolverReport.render pin resolution)
     }
 
 let run
@@ -60,34 +59,22 @@ let run
                 match! ResolverInput.file storageRoot "host" options.Host with
                 | Error error -> return Error error
                 | Ok () ->
-                    match! resolveTarget transport options.Pin options.Root with
+                    match! resolveTarget transport options.Pin storageRoot with
                     | Error error -> return Error error
                     | Ok(_, resolution) ->
+                        use _lease = resolution.Lease
                         let descriptor = resolution.Manifest.Launch
 
-                        let! prepared =
-                            async {
-                                match ResolverLaunch.compose descriptor options.Inputs with
-                                | Error error -> return Error error
-                                | Ok arguments ->
-                                    match! ResolverInput.inputs storageRoot descriptor options.Inputs with
-                                    | Error error -> return Error error
-                                    | Ok () -> return Ok arguments
-                            }
-
-                        match prepared with
-                        | Error error ->
-                            resolution.Lease.Release()
-                            return Error error
+                        match ResolverLaunch.compose descriptor options.Inputs with
+                        | Error error -> return Error error
                         | Ok arguments ->
-// The lease prevents repair from replacing a payload while its child is running.
-                            try
+                            match! ResolverInput.inputs storageRoot descriptor options.Inputs with
+                            | Error error -> return Error error
+                            | Ok () ->
                                 match ResolverChild.start options.Host options.Workspace resolution.Entrypoint arguments with
                                 | Error error -> return Error error
                                 | Ok started ->
                                     use child = started
                                     let! outcome = ResolverChild.await child
                                     return Ok outcome
-                            finally
-                                resolution.Lease.Release()
     }

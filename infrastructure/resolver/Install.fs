@@ -32,32 +32,36 @@ let private prepare (storage: ResolverStorage.Storage) : Result<unit, ReleaseErr
         | Error error -> Error error
         | Ok () -> ResolverDisk.ensureDirectory storage.Root storage.Staging
 
-// An invalid retained archive is replaced only by bytes verified against the trusted pin.
+// Reuse a payload only within this resolve call, for the same pin. Each read
+// still authenticates the retained bytes; only redundant parsing is skipped.
 let private retained
     (pin: DistributionPin.Pin)
     (storage: ResolverStorage.Storage)
+    (known: ResolverPayload.Verified option)
     : Async<ResolverPayload.Verified option> = async {
         if not (ResolverDisk.exists storage.Retained) then return None
         else
             match! ResolverDisk.read storage.Root storage.Retained DistributionArchive.maxArchiveBytes with
             | Error _ -> return None
             | Ok bytes ->
-                match ResolverPayload.verify pin bytes with
-                | Ok verified -> return Some verified
-                | Error _ -> return None
+                match known with
+                | None -> return ResolverPayload.verify pin bytes |> Result.toOption
+                | Some verified ->
+                    match ResolverPayload.authenticate pin bytes with
+                    | Ok () -> return Some verified
+                    | Error _ -> return None
     }
 
-let private usable
-    (pin: DistributionPin.Pin)
-    (storage: ResolverStorage.Storage)
-    : Async<ResolverPayload.Verified option> = async {
-    match! retained pin storage with
-    | None -> return None
+let private probe pin storage known = async {
+    let! payload = retained pin storage known
+
+    match payload with
+    | None -> return None, false
     | Some verified ->
         match! ResolverDisk.inventory storage.Install with
-        | Error _ -> return None
-        | Ok present -> return if (ResolverPayload.difference verified present).IsNone then Some verified else None
-    }
+        | Error _ -> return payload, false
+        | Ok present -> return payload, (ResolverPayload.difference verified present).IsNone
+}
 
 let private stateOf (verified: ResolverPayload.Verified) (storage: ResolverStorage.Storage) : Async<State> = async {
     if ResolverDisk.linked storage.Install then return Blocked "the installation path is a link or reparse point"
@@ -165,9 +169,10 @@ let private retain
     (transport: ResolverTransport.Transport)
     (pin: DistributionPin.Pin)
     (storage: ResolverStorage.Storage)
+    (known: ResolverPayload.Verified option)
     : Async<Result<ResolverPayload.Verified, ReleaseError>> =
     async {
-        match! retained pin storage with
+        match! retained pin storage known with
         | Some verified -> return Ok verified
         | None ->
             match! ResolverTransport.download transport pin with
@@ -188,9 +193,10 @@ let private populate
     (transport: ResolverTransport.Transport)
     (pin: DistributionPin.Pin)
     (storage: ResolverStorage.Storage)
+    (known: ResolverPayload.Verified option)
     : Async<Result<ResolverPayload.Verified, ReleaseError>> =
     async {
-        match! retain transport pin storage with
+        match! retain transport pin storage known with
         | Error error -> return Error error
         | Ok verified ->
             match! stateOf verified storage with
@@ -208,9 +214,9 @@ let private populate
                         | Error error -> return Error error
                         | Ok () ->
                             // Validate publication before reporting a cache hit.
-                            match! usable pin storage with
-                            | Some published -> return Ok published
-                            | None ->
+                            match! probe pin storage (Some verified) with
+                            | Some published, true -> return Ok published
+                            | _ ->
                                 return
                                     Error(
                                         CorruptInstall(
@@ -224,18 +230,19 @@ let private populateHeld
     (transport: ResolverTransport.Transport)
     (pin: DistributionPin.Pin)
     (storage: ResolverStorage.Storage)
+    (known: ResolverPayload.Verified option)
     : Async<Result<ResolverPayload.Verified, ReleaseError>> =
     async {
         // Recheck after the guard wait to avoid conflicting with a consumer of a newly published install.
-        match! usable pin storage with
-        | Some current -> return Ok current
-        | None ->
+        match! probe pin storage known with
+        | Some current, true -> return Ok current
+        | payload, _ ->
             match! ResolverLock.exclusive storage.Lease with
             | Error error -> return Error error
             | Ok held ->
                 // No consumer may observe a tree during publication.
                 use lease = held
-                return! populate transport pin storage
+                return! populate transport pin storage payload
     }
 
 // Holding the guard through lease acquisition closes the publish-to-use race.
@@ -243,13 +250,14 @@ let private installHeld
     (transport: ResolverTransport.Transport)
     (pin: DistributionPin.Pin)
     (storage: ResolverStorage.Storage)
+    (known: ResolverPayload.Verified option)
     : Async<Result<ResolverPayload.Verified * ResolverLock.Lock, ReleaseError>> =
     async {
         match! ResolverLock.exclusive storage.Guard with
         | Error error -> return Error error
         | Ok guard ->
             try
-                match! populateHeld transport pin storage with
+                match! populateHeld transport pin storage known with
                 | Error error -> return Error error
                 | Ok verified ->
                     match! ResolverLock.shared storage.Lease with
@@ -293,12 +301,12 @@ let resolve
                 match! ResolverLock.shared storage.Lease with
                 | Error error -> return Error error
                 | Ok lease ->
-                    match! usable pin storage with
-                    | Some verified -> return outcome storage verified lease
-                    | None ->
+                    match! probe pin storage None with
+                    | Some verified, true -> return outcome storage verified lease
+                    | known, _ ->
                         lease.Release()
 
-                        match! installHeld transport pin storage with
+                        match! installHeld transport pin storage known with
                         | Error error -> return Error error
                         | Ok(verified, held) -> return outcome storage verified held
     }

@@ -115,13 +115,16 @@ let private verifiedPayload (pin: DistributionPin.Pin) (archive: DistributionArc
                 | Error error -> Error error
                 | Ok members -> Ok(manifest, members)
 
-// The retained archive makes this same verification reusable for a cached install.
-let verify (pin: DistributionPin.Pin) (archiveBytes: byte[]) : Result<Verified, ReleaseError> =
+let internal authenticate (pin: DistributionPin.Pin) (archiveBytes: byte[]) : Result<unit, ReleaseError> =
     let actual = DistributionPin.digestFor (ResolverDigest.sha256 archiveBytes)
 
-    if actual <> pin.Digest then
-        Error(IdentityMismatch("digest", pin.Digest, actual))
-    else
+    if actual = pin.Digest then Ok()
+    else Error(IdentityMismatch("digest", pin.Digest, actual))
+
+let verify (pin: DistributionPin.Pin) (archiveBytes: byte[]) : Result<Verified, ReleaseError> =
+    match authenticate pin archiveBytes with
+    | Error error -> Error error
+    | Ok () ->
         match DistributionArchive.parse pin.ArchiveName archiveBytes with
         | Error error -> Error error
         | Ok archive ->
