@@ -136,7 +136,6 @@ harness-relative:
 | --- | --- |
 | Windows | `%LOCALAPPDATA%\mcp-store` |
 | Linux | `$XDG_DATA_HOME/mcp-store`, else `~/.local/share/mcp-store` |
-| macOS | `~/Library/Application Support/mcp-store` |
 
 The root and all of its ancestors must be link-free, because containment is
 decided on path text; a root reached through a link is refused with the offending
@@ -232,12 +231,12 @@ document as a claim beyond them.
   refusal) and the native build; install, guard coordination and process behavior
   are not covered by an automated suite.
   Windows x64 is the release platform selection. Qualification covers only the
-  hosted Unix targets configured in `.github/workflows/unix.yml` (`linux-x64` on
-  Ubuntu 24, `osx-arm64` on macOS 15, and `osx-x64` on macOS 15). It does not
-  establish support for all Linux architectures, musl, or other OS versions.
+  hosted Unix target configured in `.github/workflows/unix.yml` (`linux-x64` on
+  Ubuntu 24). It does not establish support for all Linux architectures, musl,
+  or other OS versions.
 - **Unix coordination has bounded runtime evidence.** The guard's exclusivity
   acquisition probe runs at install time; its runtime evidence is bounded to the
-  filesystems used by the hosted Unix qualification targets. On Unix, .NET
+  filesystems used by the hosted Unix qualification target. On Unix, .NET
   implements `FileShare.None` as a non-blocking
   `flock(LOCK_EX)`, and it ignores lock
   failures other than `EWOULDBLOCK` — exactly the silent absence the acquisition
@@ -245,11 +244,10 @@ document as a claim beyond them.
   behavior on NFS/SMB, or against writers that do not use .NET, is unverified;
   the guard is not a cross-machine lock.
 - **Unix entry-kind classification uses the platform `stat` utility.** Linux
-  requires GNU `stat` at `/usr/bin/stat`; macOS requires its BSD `stat` at that
-  path. The implementation invokes it directly with fixed platform arguments,
-  bounds each call to at most two seconds, and fails closed on unsupported
-  platforms, execution errors, timeout, or malformed output. Its runtime
-  evidence is bounded to the hosted Unix qualification targets; that does not
+  requires GNU `stat` at `/usr/bin/stat`. The implementation invokes it directly
+  with fixed arguments, bounds each call to at most two seconds, and fails closed
+  on unsupported platforms, execution errors, timeout, or malformed output. Its
+  runtime evidence is bounded to the hosted Unix qualification target; that does not
   qualify other Unix platforms or runtime versions.
 - **Classification has subprocess cost.** Inventory and cleanup classify entries
   sequentially and may launch one process per entry (up to the 8,192-entry

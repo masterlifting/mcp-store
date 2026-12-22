@@ -35,8 +35,8 @@ dotnet exec <absolute>/Resolver.dll run --pin <absolute pin file> --workspace <a
 ```
 
 Installation goes to the canonical user-local root (`%LOCALAPPDATA%\mcp-store` on
-Windows, `$XDG_DATA_HOME/mcp-store` or `~/.local/share/mcp-store` on Linux, `~/Library/Application
-Support/mcp-store` on macOS), never to a repository, harness, or workspace directory.
+Windows, `$XDG_DATA_HOME/mcp-store` or `~/.local/share/mcp-store` on Linux), never
+to a repository, harness, or workspace directory.
 `infrastructure/resolver/README.md` documents the CLI, the resolution snapshot
 schema, retention and cleanup, and the current limitation list.
 

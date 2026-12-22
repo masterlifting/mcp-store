@@ -55,8 +55,7 @@ let under (root: string) (path: string) : Result<string, ReleaseError> =
         let pathFull = full (Path.GetFullPath path)
 
         let comparison =
-            // macOS volumes may fold case, so ordinal matching could alias one physical cache path.
-            if OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() then
+            if OperatingSystem.IsWindows() then
                 StringComparison.OrdinalIgnoreCase
             else
                 StringComparison.Ordinal
