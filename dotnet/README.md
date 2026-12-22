@@ -96,11 +96,12 @@ output open, the run ends at the deadline with timed-out status or on cancellati
 with cancelled status; that descendant is not killed.
 
 The bounded run result includes the status, exit code, duration, initial stdout
-and stderr, full byte counts, diagnostic counts and initial diagnostics, a
-`runId`, and `detailsAvailable`. Output starts with at most 8 KiB of stdout and
-4 KiB of stderr and can be shortened further to fit the 16 KiB serialized result
-budget. The `details` kinds `output`, `errors`, and `warnings` expose retained
-evidence, subject to the existing artifact and paging quotas.
+and stderr, byte counts for output read, diagnostic counts and initial diagnostics,
+a `runId`, and `detailsAvailable`. A timed-out run can leave output unread.
+Output starts with at most 8 KiB of stdout and 4 KiB of stderr and can be shortened
+further to fit the 16 KiB serialized result budget. The `details` kinds `output`,
+`errors`, and `warnings` expose retained evidence, subject to the existing artifact
+and paging quotas.
 
 C# build diagnostics and program output can share stdout; program text matching
 the diagnostic format can be counted as a diagnostic. C# programs that do not
