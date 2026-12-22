@@ -3,6 +3,7 @@ namespace Mcp.Dotnet
 open System
 open System.Diagnostics
 open System.IO
+open System.Text
 open System.Threading
 open System.Threading.Tasks
 
@@ -21,6 +22,7 @@ module ProcessRunner =
 
             let buffer = Array.zeroCreate<byte> 81920
             let mutable written = 0L
+            let mutable total = 0L
             let mutable reading = true
 
             // Keep draining after the cap so redirected pipes cannot block the child.
@@ -30,6 +32,7 @@ module ProcessRunner =
                 if read = 0 then
                     reading <- false
                 else
+                    total <- total + int64 read
                     let remaining = maximumBytes - written
                     let copyCount = int (min (int64 read) (max 0L remaining))
 
@@ -38,7 +41,25 @@ module ProcessRunner =
                         written <- written + int64 copyCount
 
             do! output.FlushAsync(CancellationToken.None)
-            return written
+            return total
+        }
+
+    let private writeInput (child: Process) (text: string) =
+        task {
+            try
+                try
+                    let bytes = Encoding.UTF8.GetBytes text
+                    do! child.StandardInput.BaseStream.WriteAsync(bytes, 0, bytes.Length, CancellationToken.None)
+                    do! child.StandardInput.BaseStream.FlushAsync(CancellationToken.None)
+                with
+                | :? IOException -> ()
+                | :? ObjectDisposedException -> ()
+            finally
+                try
+                    child.StandardInput.Close()
+                with
+                | :? IOException -> ()
+                | :? ObjectDisposedException -> ()
         }
 
     let private terminate (child: Process) =
@@ -62,12 +83,26 @@ module ProcessRunner =
                 startInfo.CreateNoWindow <- true
                 startInfo.RedirectStandardOutput <- true
                 startInfo.RedirectStandardError <- true
+                startInfo.RedirectStandardInput <- true
 
                 for argument in AuthorizedInvocation.arguments invocation do
                     startInfo.ArgumentList.Add argument
 
                 use child = new Process(StartInfo = startInfo)
                 let stopwatch = Stopwatch.StartNew()
+                let mutable started = false
+                let mutable streams: Task list = []
+
+                let cleanup () =
+                    task {
+                        if started then
+                            terminate child
+                            do! child.WaitForExitAsync()
+                            try
+                                do! Task.WhenAll(streams |> List.toArray)
+                            with _ ->
+                                ()
+                    }
 
                 try
                     match AuthorizedInvocation.revalidate invocation with
@@ -76,8 +111,13 @@ module ProcessRunner =
                         if not (child.Start()) then
                             return Error(ProcessStartFailure "dotnet process could not be started")
                         else
+                            started <- true
                             let stdoutTask = copyToFile child.StandardOutput.BaseStream paths.Stdout quotas.MaxStdoutBytes
+                            streams <- [ stdoutTask :> Task ]
                             let stderrTask = copyToFile child.StandardError.BaseStream paths.Stderr quotas.MaxStderrBytes
+                            streams <- (stderrTask :> Task) :: streams
+                            let inputTask = writeInput child (AuthorizedInvocation.stdin invocation)
+                            streams <- (inputTask :> Task) :: streams
 
                             use timeoutSource =
                                 new CancellationTokenSource(AuthorizedInvocation.timeout invocation)
@@ -131,6 +171,9 @@ module ProcessRunner =
                                     status <- Some ProcessStatus.TimedOut
 
                             monitorStop.Cancel()
+                            if not child.HasExited then
+                                do! child.WaitForExitAsync()
+                            do! inputTask
 
                             try
                                 do! quotaTask
@@ -159,7 +202,7 @@ module ProcessRunner =
                 with
                 | :? OperationCanceledException when cancellationToken.IsCancellationRequested ->
                     // Cancellation is not an operational failure, and incomplete output is discarded.
-                    terminate child
+                    do! cleanup ()
 
                     return
                         Ok
@@ -170,9 +213,6 @@ module ProcessRunner =
                               StdoutBytes = 0L
                               StderrBytes = 0L }
                 | error ->
-                    terminate child
+                    do! cleanup ()
                     return Error(ProcessStartFailure $"dotnet process execution failed: {error.Message}")
         }
-
-    let run invocation paths cancellationToken =
-        runWithQuotas invocation paths cancellationToken Budgets.DefaultArtifactQuotas (fun () -> Ok())

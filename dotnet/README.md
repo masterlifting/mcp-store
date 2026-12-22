@@ -1,7 +1,7 @@
 # Mcp.Dotnet producer
 
 This directory is the standalone producer boundary for the bounded .NET
-build/test MCP server. It owns the Dotnet producer implementation and publishes
+build/test/run MCP server. It owns the Dotnet producer implementation and publishes
 the `dotnet` framework-dependent distribution using the repository toolchain.
 Consumers do not build or run this source checkout at runtime.
 
@@ -47,7 +47,7 @@ The MCP host/runtime startup prerequisite is consumer-provisioned and is
 independent of project SDK selection. Project build/test runs use the normal
 workspace or project SDK selection; the producer neither pins nor overrides it.
 
-The server exposes the fixed tools `build`, `test`, and `details` over stdio
+The server exposes the fixed tools `build`, `test`, `run`, and `details` over stdio
 through the official MCP SDK (`ModelContextProtocol.Core`) and the shared
 [`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter. `protocol/Host.fs`
 owns tool schemas and result shaping;
@@ -73,6 +73,38 @@ The SDK owns the protocol. Current host behavior:
 
 The implementation has no dependency on OpenCode APIs; OpenCode owns only its
 consumer descriptor, launcher, and tool-facing contracts.
+
+## Run
+
+`run` executes an existing workspace-relative `.cs` file-based app or `.fsx`
+script in a fresh child process. `file` is required; `args` accepts at most 32
+strings of at most 1024 characters, `stdin` accepts at most 65536 characters,
+`noCache` defaults to false, and `timeoutMs` ranges from 100 to 1800000 with a
+default of 180000. `noCache` is valid only for `.cs` files. Arguments are passed
+as individual tokens, without a shell. From the workspace root the commands are
+`dotnet run <absolute-file> [--no-cache] -- <args>` and
+`dotnet fsi --exec <absolute-file> <args>`. Consumers own execution permissions.
+
+Each build, test, and run child has redirected stdin. Run writes the supplied
+text as UTF-8 without a byte order mark, then closes stdin; an omitted value is
+empty. Build and test close stdin without writing. Runs of the same normalized
+absolute path are serialized within the service; other paths can run in parallel.
+Lock waiting honors cancellation and does not consume the process timeout.
+
+The bounded run result includes the status, exit code, duration, initial stdout
+and stderr, full byte counts, diagnostic counts and initial diagnostics, a
+`runId`, and `detailsAvailable`. Output starts with at most 8 KiB of stdout and
+4 KiB of stderr and can be shortened further to fit the 16 KiB serialized result
+budget. The `details` kinds `output`, `errors`, and `warnings` expose retained
+evidence, subject to the existing artifact and paging quotas.
+
+C# build diagnostics and program output can share stdout; program text matching
+the diagnostic format can be counted as a diagnostic. C# programs that do not
+set UTF-8 output encoding can produce replacement characters on cached runs.
+The producer decodes captured output as UTF-8 and cannot correct bytes encoded
+by the program in another encoding. Scripts outside the workspace cannot run.
+Build-server reuse, peak memory, and descendant survival after tree termination
+are not established.
 
 ## Verification
 

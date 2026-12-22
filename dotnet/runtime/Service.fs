@@ -1,7 +1,9 @@
 namespace Mcp.Dotnet
 
 open System
+open System.Collections.Concurrent
 open System.IO
+open System.Text
 open System.Threading
 open System.Threading.Tasks
 
@@ -55,6 +57,10 @@ type DotnetService(
 
     let effectiveBudgets = budgets |> Option.defaultValue Budgets.Defaults
     let injectedHost = dotnetHost |> Option.defaultValue ""
+    let runLocks =
+        ConcurrentDictionary<string, SemaphoreSlim>(
+            if OperatingSystem.IsWindows() then StringComparer.OrdinalIgnoreCase else StringComparer.Ordinal
+        )
 
     do
         match Budgets.validate effectiveBudgets with
@@ -113,6 +119,60 @@ type DotnetService(
         registry.Abort handle
         Error error
 
+    let execute handle invocation cancellationToken =
+        task {
+            let! processResult =
+                ProcessRunner.runWithQuotas invocation handle.Paths cancellationToken Budgets.DefaultArtifactQuotas (fun () -> registry.CheckQuota handle)
+            match processResult with
+            | Error error -> return Error error
+            | Ok execution ->
+                let! outputResult = readOutput execution
+                return outputResult |> Result.map (fun (stdout, stderr) -> execution, stdout, stderr)
+        }
+
+    let prefixBytes maxBytes (value: string) =
+        let bytes = Encoding.UTF8.GetBytes value
+        let chars = Array.zeroCreate<char> (min maxBytes bytes.Length)
+        let count = Encoding.UTF8.GetDecoder().GetChars(bytes, 0, min maxBytes bytes.Length, chars, 0, false)
+        String(chars, 0, count)
+
+    member _.VerifyRun
+        (options: RunOptions, ?cancellationToken: CancellationToken)
+        : Task<Result<CompactRunResult, VerificationError>> =
+        task {
+            let cancellationToken = cancellationToken |> Option.defaultValue CancellationToken.None
+            match Invocation.run root injectedHost effectiveBudgets options emptyPaths with
+            | Error error -> return Error error
+            | Ok initial ->
+                let path = (AuthorizedInvocation.target initial).Value
+                let gate = runLocks.GetOrAdd(path, fun _ -> new SemaphoreSlim(1, 1))
+                do! gate.WaitAsync(cancellationToken)
+                try
+                    match registry.Start VerificationOperation.Run with
+                    | Error error -> return Error error
+                    | Ok handle ->
+                        match Invocation.run root injectedHost effectiveBudgets options handle.Paths with
+                        | Error error -> return abort handle error
+                        | Ok invocation ->
+                            let! processResult = execute handle invocation cancellationToken
+                            match processResult with
+                            | Error error -> return abort handle error
+                            | Ok(execution, stdout, stderr) ->
+                                let diagnostics = Parsers.buildDiagnostics stdout stderr
+                                let! completion = complete handle execution VerificationOperation.Run diagnostics None
+                                match completion with
+                                | Error error -> return abort handle error
+                                | Ok() ->
+                                    return Ok
+                                        { Summary = Budgets.compactBuild effectiveBudgets handle.RunId execution diagnostics
+                                          Stdout = prefixBytes 8192 stdout
+                                          Stderr = prefixBytes 4096 stderr
+                                          StdoutBytes = execution.StdoutBytes
+                                          StderrBytes = execution.StderrBytes }
+                finally
+                    gate.Release() |> ignore
+        }
+
     member _.VerifyBuild
         (options: BuildOptions, ?cancellationToken: CancellationToken)
         : Task<Result<CompactBuildResult, VerificationError>> =
@@ -128,38 +188,27 @@ type DotnetService(
                     match Invocation.build root injectedHost effectiveBudgets options handle.Paths with
                     | Error error -> return abort handle error
                     | Ok invocation ->
-                        let! processResult =
-                            ProcessRunner.runWithQuotas
-                                invocation
-                                handle.Paths
-                                cancellationToken
-                                Budgets.DefaultArtifactQuotas
-                                (fun () -> registry.CheckQuota handle)
+                        let! processResult = execute handle invocation cancellationToken
 
                         match processResult with
                         | Error error -> return abort handle error
-                        | Ok processExecution ->
-                            let! outputResult = readOutput processExecution
+                        | Ok(processExecution, stdout, stderr) ->
+                            let diagnostics = Parsers.buildDiagnostics stdout stderr
 
-                            match outputResult with
+                            let! completion =
+                                complete handle processExecution VerificationOperation.Build diagnostics None
+
+                            match completion with
                             | Error error -> return abort handle error
-                            | Ok(stdout, stderr) ->
-                                let diagnostics = Parsers.buildDiagnostics stdout stderr
-
-                                let! completion =
-                                    complete handle processExecution VerificationOperation.Build diagnostics None
-
-                                match completion with
-                                | Error error -> return abort handle error
-                                | Ok() ->
-                                    return
-                                        Ok(
-                                            Budgets.compactBuild
-                                                effectiveBudgets
-                                                handle.RunId
-                                                processExecution
-                                                diagnostics
-                                        )
+                            | Ok() ->
+                                return
+                                    Ok(
+                                        Budgets.compactBuild
+                                            effectiveBudgets
+                                            handle.RunId
+                                            processExecution
+                                            diagnostics
+                                    )
         }
 
     member _.VerifyTest
@@ -177,37 +226,26 @@ type DotnetService(
                     match Invocation.test root injectedHost effectiveBudgets options handle.Paths with
                     | Error error -> return abort handle error
                     | Ok invocation ->
-                        let! processResult =
-                            ProcessRunner.runWithQuotas
-                                invocation
-                                handle.Paths
-                                cancellationToken
-                                Budgets.DefaultArtifactQuotas
-                                (fun () -> registry.CheckQuota handle)
+                        let! processResult = execute handle invocation cancellationToken
 
                         match processResult with
                         | Error error -> return abort handle error
-                        | Ok processExecution ->
-                            let! outputResult = readOutput processExecution
+                        | Ok(processExecution, stdout, stderr) ->
+                            let! evidence = Parsers.tests handle.Paths.Trx stdout stderr
+                            let diagnostics = Parsers.buildDiagnostics stdout stderr
 
-                            match outputResult with
+                            let! completion =
+                                complete
+                                    handle
+                                    processExecution
+                                    VerificationOperation.Test
+                                    diagnostics
+                                    (Some evidence)
+
+                            match completion with
                             | Error error -> return abort handle error
-                            | Ok(stdout, stderr) ->
-                                let! evidence = Parsers.tests handle.Paths.Trx stdout stderr
-                                let diagnostics = Parsers.buildDiagnostics stdout stderr
-
-                                let! completion =
-                                    complete
-                                        handle
-                                        processExecution
-                                        VerificationOperation.Test
-                                        diagnostics
-                                        (Some evidence)
-
-                                match completion with
-                                | Error error -> return abort handle error
-                                | Ok() ->
-                                    return Ok(Budgets.compactTest effectiveBudgets handle.RunId processExecution evidence)
+                            | Ok() ->
+                                return Ok(Budgets.compactTest effectiveBudgets handle.RunId processExecution evidence)
         }
 
     member _.Details(request: DetailRequest) : Task<Result<DetailPage, VerificationError>> =

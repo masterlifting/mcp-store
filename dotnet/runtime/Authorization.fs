@@ -7,7 +7,8 @@ open System.Text
 
 type AuthorizedPath =
     { WorkspaceRoot: string
-      Target: string option }
+      Target: string option
+      Operation: VerificationOperation }
 
 module PathAuthorization =
     let private comparison =
@@ -149,7 +150,7 @@ module PathAuthorization =
         | :? UnauthorizedAccessException as error ->
             Error(ArtifactFailure $"artifact root could not be created: {error.Message}")
 
-    let private authorizeTarget root value : Result<AuthorizedPath, VerificationError> =
+    let private authorizeTarget operation root value : Result<AuthorizedPath, VerificationError> =
         try
             result {
                 if String.IsNullOrWhiteSpace value then
@@ -163,11 +164,14 @@ module PathAuthorization =
                     let extension = Path.GetExtension fullTarget
 
                     let allowedExtension =
-                        [ ".sln"; ".slnx"; ".csproj"; ".fsproj"; ".vbproj" ]
+                        (if operation = VerificationOperation.Run then
+                             [ ".cs"; ".fsx" ]
+                         else
+                             [ ".sln"; ".slnx"; ".csproj"; ".fsproj"; ".vbproj" ])
                         |> List.exists (fun item -> item.Equals(extension, StringComparison.OrdinalIgnoreCase))
 
                     if not allowedExtension then
-                        return! Error(InvalidInput "target must be a .NET project or solution file")
+                        return! Error(InvalidInput (if operation = VerificationOperation.Run then "file must be a .cs or .fsx file" else "target must be a .NET project or solution file"))
                     elif not (within root fullTarget) then
                         return! Error(UnauthorizedPath "target is outside the trusted workspace")
                     elif not (File.Exists fullTarget) || Directory.Exists fullTarget then
@@ -179,7 +183,8 @@ module PathAuthorization =
 
                         return
                             { WorkspaceRoot = root
-                              Target = Some fullTarget }
+                              Target = Some fullTarget
+                              Operation = operation }
             }
         with
         | :? IOException as error -> Error(InvalidInput $"target is invalid: {error.Message}")
@@ -187,13 +192,14 @@ module PathAuthorization =
         | :? ArgumentException as error -> Error(InvalidInput $"target is invalid: {error.Message}")
         | :? NotSupportedException as error -> Error(InvalidInput $"target is invalid: {error.Message}")
 
-    let authorize workspaceRoot target : Result<AuthorizedPath, VerificationError> =
+    let authorize operation workspaceRoot target : Result<AuthorizedPath, VerificationError> =
         result {
             let! root = validateWorkspace workspaceRoot
 
             match target with
-            | None -> return { WorkspaceRoot = root; Target = None }
-            | Some value -> return! authorizeTarget root value
+            | None when operation = VerificationOperation.Run -> return! Error(InvalidInput "file is required")
+            | None -> return { WorkspaceRoot = root; Target = None; Operation = operation }
+            | Some value -> return! authorizeTarget operation root value
         }
 
     let revalidate authorized =
@@ -201,7 +207,7 @@ module PathAuthorization =
             authorized.Target
             |> Option.map (fun path -> Path.GetRelativePath(authorized.WorkspaceRoot, path))
 
-        authorize authorized.WorkspaceRoot target
+        authorize authorized.Operation authorized.WorkspaceRoot target
         |> Result.bind (fun current ->
             if current = authorized then
                 Ok()
