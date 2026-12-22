@@ -116,8 +116,7 @@ Related current contracts:
   an unknown kind, unknown field, duplicate key, missing member, or malformed
   value fails closed. No compatibility reader or migration path exists.
 - The Resolver refuses a `dotnet-cli` manifest as an MCP launch target in both
-  `run` and `resolve`, before staging or installing, and releases the lease on
-  the refusal branch.
+  `run` and `resolve`, before staging or installing.
 
 ## 4. Per-component publication transaction
 
@@ -253,7 +252,7 @@ Current automated verification (package and static checks, plus the bounded Reso
   preparation job after every candidate is prepared and before any candidate
   upload (the job holds no credential), and on each hosted Unix leg after packing
   and the Resolver build. It covers packaged launch and those two refusals only,
-  not install, lease, process lifetime or consumer acceptance.
+  not install, guard coordination, process lifetime or consumer acceptance.
 - Guards: `infrastructure/release/Check.ps1` (roster, trigger shape, job
   structure, action pins, artifact bindings, transfer roots, CLI paths, credential
   separation, cross-stage ordering) and

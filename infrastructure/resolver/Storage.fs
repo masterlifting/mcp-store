@@ -17,8 +17,7 @@ type Storage =
       Install: string
       Staging: string
       Retained: string
-      Guard: string
-      Lease: string }
+      Guard: string }
 
 let private applicationName = "mcp-store"
 
@@ -97,5 +96,4 @@ let layout (root: string) (pin: DistributionPin.Pin) : Result<Storage, ReleaseEr
                   Install = Path.Combine(root, "installs", key)
                   Staging = Path.Combine(root, "staging", key)
                   Retained = Path.Combine(root, "archives", key, pin.ArchiveName)
-                  Guard = Path.Combine(root, "locks", key + ".guard")
-                  Lease = Path.Combine(root, "locks", key + ".lease") }
+                  Guard = Path.Combine(root, "locks", key + ".guard") }

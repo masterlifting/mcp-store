@@ -9,8 +9,6 @@ open SharedFailure
 type Lock =
     private { Handle: FileStream }
 
-    member this.Release() = this.Handle.Dispose()
-
     interface IDisposable with
         member this.Dispose() = this.Handle.Dispose()
 
@@ -61,13 +59,13 @@ let private admit (path: string) : Async<Result<unit, ReleaseError>> =
                 | Error error -> return Error error
     }
 
-let private openFile (path: string) (access: FileAccess) (share: FileShare) : Async<Attempt> =
+let private openFile (path: string) : Async<Attempt> =
     async {
     match! admit path with
     | Error error -> return Refused error
     | Ok () ->
         try
-            return Acquired(new FileStream(path, FileMode.OpenOrCreate, access, share, 1, FileOptions.None))
+            return Acquired(new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None))
         with
         // Preserve the IO detail because unrelated failures otherwise resemble contention.
         | :? IOException as error -> return Busy error.Message
@@ -85,20 +83,12 @@ let private proven (path: string) : Result<unit, string> =
     | :? IOException -> Ok()
     | error -> Error $"the exclusivity probe failed: {error.GetType().Name}: {error.Message}"
 
-let private acquire
-    (path: string)
-    (role: string)
-    (access: FileAccess)
-    (share: FileShare)
-    (proof: bool)
-    : Async<Result<Lock, ReleaseError>> =
+let exclusive (path: string) : Async<Result<Lock, ReleaseError>> =
     let rec step (remaining: int) (last: string) =
         async {
-            match! openFile path access share with
+            match! openFile path with
             | Acquired stream ->
-                let verdict = if proof then proven path else Ok()
-
-                match verdict with
+                match proven path with
                 | Ok () -> return Ok { Handle = stream }
                 | Error detail ->
                     stream.Dispose()
@@ -107,7 +97,7 @@ let private acquire
             | Busy message ->
                 if remaining <= 0 then
                     let bound = attemptLimit * retryDelay
-                    return Error(InstallInUse(path, $"{role} was not available within {bound} ms and is held by another process: {last}"))
+                    return Error(InstallInUse(path, $"the exclusive install guard was not available within {bound} ms and is held by another process: {last}"))
                 else
                     do! Async.Sleep retryDelay
                     return! step (remaining - 1) message
@@ -118,10 +108,3 @@ let private acquire
         async { return Error(FileFailure("lock", path, "the directory of the coordination file does not exist")) }
     else
         step attemptLimit ""
-
-let exclusive (path: string) : Async<Result<Lock, ReleaseError>> =
-    acquire path "the exclusive install guard" FileAccess.ReadWrite FileShare.None true
-
-// Shared consumers conflict with the exclusive rebuild holder.
-let shared (path: string) : Async<Result<Lock, ReleaseError>> =
-    acquire path "the shared usage lease" FileAccess.ReadWrite FileShare.ReadWrite false

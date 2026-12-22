@@ -70,7 +70,7 @@ storage-containment checks before launch.
 
 - `0`: `resolve` printed a snapshot, or the child exited `0`.
 - `1`: resolver failure, including launch input refusal, transport, integrity,
-  install, lease, and start failures.
+  install, guard coordination, and start failures.
 - `2`: the command line was refused (unknown or repeated option, missing value,
   non-absolute path, missing required option).
 - any other value: the child's own exit status, reported unchanged. When the
@@ -125,8 +125,7 @@ there is no separate runtime field in the manifest. Producer build
 provenance is deliberately absent: it is not a consumer requirement and not a
 supported platform claim.
 
-The snapshot is produced while the shared lease is held and the lease is then
-released, because a `resolve` caller starts no child of its own.
+The snapshot reports a verified install and reserves no usage lifetime.
 
 ## Storage
 
@@ -151,16 +150,15 @@ the validated archive name:
 <root>/archives/<key>/<archive>    retained verified archive bytes
 <root>/staging/<key>/<guid>        one staging tree per install attempt
 <root>/locks/<key>.guard           exclusive install guard
-<root>/locks/<key>.lease           shared usage claim
 ```
 
 Installation is transactional: a staged tree is verified against the trusted pin
 and published by same-filesystem rename, so a partial tree is never a valid
 install and a valid revision is never overwritten in place. Competing processes
-serialize on the guard file, and coordination files are never unlinked, so no
+serialize on the guard file, and the guard is never unlinked, so no
 stale-lock reclamation protocol exists to get wrong.
 
-Before opening a guard or lease, the resolver rejects linked paths, non-directory
+Before opening a guard, the resolver rejects linked paths, non-directory
 ancestors, and existing non-regular leaves; a missing leaf may be created. This
 classification is not atomic with opening, so concurrent same-user filesystem
 mutation remains outside this protection.
@@ -197,12 +195,16 @@ and operator-owned:
   or invalid, the pinned archive is downloaded and verified. The run then fails
   closed telling you to move the tree aside offline; a tree a running consumer
   may be executing stays where it is.
+- Repair of a retained archive does not wait for running children; their installed
+  tree is never changed by the resolver.
 - `<root>/staging/<key>` holds per-attempt trees. An install attempt deletes an
   entry only when its name is a resolver-generated GUID and every file inside is a
   byte-identical copy of a verified member; links, special entries, unrecognized
   names, and leftover `.partial` files are preserved for the operator.
-- Locks are 0-byte coordination files. Deleting one while it is held also defeats
-  the protocol; leave them in place.
+- Guards are 0-byte coordination files. Deleting a guard while it is held defeats
+  the protocol; leave guards in place.
+- The resolver does not use `.lease` files; any such file under `locks/` may stay
+  or be removed offline.
 
 ## Failure reporting
 
@@ -227,8 +229,8 @@ document as a claim beyond them.
   built and pinned `dist`), the
   packaged smoke (`tests/distribution/Smoke.fsx`: the extracted DLL's no-argument
   usage contract, the authenticated CLI-only launch refusal and an archive-digest
-  refusal) and the native build; install, lease and process behavior are not
-  covered by an automated suite.
+  refusal) and the native build; install, guard coordination and process behavior
+  are not covered by an automated suite.
   Windows x64 is the release platform selection. Qualification covers only the
   hosted Unix targets configured in `.github/workflows/unix.yml` (`linux-x64` on
   Ubuntu 24, `osx-arm64` on macOS 15, and `osx-x64` on macOS 15). It does not
@@ -237,13 +239,11 @@ document as a claim beyond them.
   acquisition probe runs at install time; its runtime evidence is bounded to the
   filesystems used by the hosted Unix qualification targets. On Unix, .NET
   implements `FileShare.None` as a non-blocking
-  `flock(LOCK_EX)` and every other share value as `LOCK_SH`, and it ignores lock
+  `flock(LOCK_EX)`, and it ignores lock
   failures other than `EWOULDBLOCK` — exactly the silent absence the acquisition
-  probe detects. The shared lease remains a best-effort usage claim; no safety
-  property depends on it, because an existing installation is never replaced
-  automatically. This evidence is not a guarantee for all filesystems. Locking
+  probe detects. This evidence is not a guarantee for all filesystems. Locking
   behavior on NFS/SMB, or against writers that do not use .NET, is unverified;
-  neither file is a cross-machine lock.
+  the guard is not a cross-machine lock.
 - **Unix entry-kind classification uses the platform `stat` utility.** Linux
   requires GNU `stat` at `/usr/bin/stat`; macOS requires its BSD `stat` at that
   path. The implementation invokes it directly with fixed platform arguments,
@@ -263,9 +263,9 @@ document as a claim beyond them.
   moves it aside offline. That is the cost of never replacing bytes a process the
   resolver did not start may still be executing.
 - **Orphaned children are not tracked.** If the resolver is killed by a signal it
-  cannot intercept, the OS closes its lease handle while the child keeps running.
-  The resolver terminates its child on `SIGINT`/`SIGTERM` and holds the lease until
-  the child exits, but it does not supervise, re-adopt, or reap processes it did
+  cannot intercept, the child may keep running.
+  The resolver terminates its child on `SIGINT`/`SIGTERM`, but it does not
+  supervise, re-adopt, or reap processes it did
   not start; the fail-closed replacement policy above covers that window.
 - **External paths must be canonical.** A symlink anywhere in the chain of the
   pin, host, workspace, or typed input is refused, because containment is decided
