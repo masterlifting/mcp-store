@@ -355,7 +355,8 @@ let decompress (entry: Entry) : Result<byte[], ReleaseError> =
         try
             use source = new MemoryStream(entry.CompressedData, false)
             use deflate = new DeflateStream(source, CompressionMode.Decompress)
-            use output = new MemoryStream()
+            // The declared size is allocated up front to avoid a growing buffer and a final copy; a malformed entry can reserve up to the bound before it is rejected.
+            let payload = Array.zeroCreate<byte> (int (max 0L entry.UncompressedSize))
             let buffer = Array.zeroCreate<byte> 81920
             let mutable total = 0L
             let mutable exceeded = false
@@ -372,14 +373,12 @@ let decompress (entry: Entry) : Result<byte[], ReleaseError> =
                     if total > entry.UncompressedSize then
                         exceeded <- true
                     else
-                        output.Write(buffer, 0, read)
+                        Array.Copy(buffer, 0, payload, int (total - int64 read), read)
 
             if exceeded then
                 Error(MalformedArtifact(entry.Name, "the compressed payload expands beyond its declared uncompressed size"))
             else
-                let payload = output.ToArray()
-
-                if int64 payload.Length <> entry.UncompressedSize then
+                if total <> entry.UncompressedSize then
                     Error(MalformedArtifact(entry.Name, "the decompressed size does not match the declared size"))
                 elif crc32 payload <> entry.Crc32 then
                     Error(MalformedArtifact(entry.Name, "the decompressed payload CRC-32 does not match the declared CRC-32"))

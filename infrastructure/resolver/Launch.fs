@@ -5,26 +5,20 @@ module ResolverLaunch
 open System
 open SharedFailure
 
-let absoluteFile (input: string) (value: string) : Result<string, ReleaseError> =
+// Existence and content are verified at launch.
+let private absolutePath (kind: string) (input: string) (value: string) : Result<string, ReleaseError> =
     if ResolverPath.isAbsolute value then
         Ok value
     else
-        Error(LaunchInputRejected(input, "the value is not an absolute file path"))
-
-// Existence and content are verified at launch; these are the typed shape checks.
-let absoluteDirectory (input: string) (value: string) : Result<string, ReleaseError> =
-    if ResolverPath.isAbsolute value then
-        Ok value
-    else
-        Error(LaunchInputRejected(input, "the value is not an absolute directory path"))
+        Error(LaunchInputRejected(input, $"the value is not an absolute {kind} path"))
 
 let validate
     (argument: DistributionContract.LaunchArgument)
     (value: string)
     : Result<string, ReleaseError> =
     match argument.Type with
-    | DistributionContract.LaunchArgumentType.AbsoluteFile -> absoluteFile argument.Input value
-    | DistributionContract.LaunchArgumentType.AbsoluteDirectory -> absoluteDirectory argument.Input value
+    | DistributionContract.LaunchArgumentType.AbsoluteFile -> absolutePath "file" argument.Input value
+    | DistributionContract.LaunchArgumentType.AbsoluteDirectory -> absolutePath "directory" argument.Input value
 
 // Declared-name matching rejects incomplete or duplicate input before the child receives arguments.
 let compose
