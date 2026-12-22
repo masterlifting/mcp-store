@@ -8,7 +8,7 @@ open System.Threading
 open System.Threading.Tasks
 
 module ProcessRunner =
-    let private copyToFile (source: Stream) path maximumBytes =
+    let private copyToFile (source: Stream) path maximumBytes (cancellationToken: CancellationToken) =
         task {
             use output =
                 new FileStream(
@@ -24,13 +24,23 @@ module ProcessRunner =
             let mutable written = 0L
             let mutable total = 0L
             let mutable reading = true
+            let mutable reachedEnd = false
 
             // Keep draining after the cap so redirected pipes cannot block the child.
             while reading do
-                let! read = source.ReadAsync(buffer, 0, buffer.Length, CancellationToken.None)
+                let! read =
+                    task {
+                        try
+                            return! source.ReadAsync(buffer, 0, buffer.Length, cancellationToken)
+                        with :? OperationCanceledException when cancellationToken.IsCancellationRequested ->
+                            return -1
+                    }
 
-                if read = 0 then
+                if read < 0 then
                     reading <- false
+                elif read = 0 then
+                    reading <- false
+                    reachedEnd <- true
                 else
                     total <- total + int64 read
                     let remaining = maximumBytes - written
@@ -41,19 +51,20 @@ module ProcessRunner =
                         written <- written + int64 copyCount
 
             do! output.FlushAsync(CancellationToken.None)
-            return total
+            return total, reachedEnd
         }
 
-    let private writeInput (child: Process) (text: string) =
+    let private writeInput (child: Process) (text: string) (cancellationToken: CancellationToken) =
         task {
             try
                 try
                     let bytes = Encoding.UTF8.GetBytes text
-                    do! child.StandardInput.BaseStream.WriteAsync(bytes, 0, bytes.Length, CancellationToken.None)
-                    do! child.StandardInput.BaseStream.FlushAsync(CancellationToken.None)
+                    do! child.StandardInput.BaseStream.WriteAsync(bytes, 0, bytes.Length, cancellationToken)
+                    do! child.StandardInput.BaseStream.FlushAsync(cancellationToken)
                 with
                 | :? IOException -> ()
                 | :? ObjectDisposedException -> ()
+                | :? OperationCanceledException when cancellationToken.IsCancellationRequested -> ()
             finally
                 try
                     child.StandardInput.Close()
@@ -92,6 +103,9 @@ module ProcessRunner =
                 let stopwatch = Stopwatch.StartNew()
                 let mutable started = false
                 let mutable streams: Task list = []
+                use timeoutSource = new CancellationTokenSource(AuthorizedInvocation.timeout invocation)
+                use linkedSource =
+                    CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token)
 
                 let cleanup () =
                     task {
@@ -112,18 +126,12 @@ module ProcessRunner =
                             return Error(ProcessStartFailure "dotnet process could not be started")
                         else
                             started <- true
-                            let stdoutTask = copyToFile child.StandardOutput.BaseStream paths.Stdout quotas.MaxStdoutBytes
+                            let stdoutTask = copyToFile child.StandardOutput.BaseStream paths.Stdout quotas.MaxStdoutBytes linkedSource.Token
                             streams <- [ stdoutTask :> Task ]
-                            let stderrTask = copyToFile child.StandardError.BaseStream paths.Stderr quotas.MaxStderrBytes
+                            let stderrTask = copyToFile child.StandardError.BaseStream paths.Stderr quotas.MaxStderrBytes linkedSource.Token
                             streams <- (stderrTask :> Task) :: streams
-                            let inputTask = writeInput child (AuthorizedInvocation.stdin invocation)
+                            let inputTask = writeInput child (AuthorizedInvocation.stdin invocation) linkedSource.Token
                             streams <- (inputTask :> Task) :: streams
-
-                            use timeoutSource =
-                                new CancellationTokenSource(AuthorizedInvocation.timeout invocation)
-
-                            use linkedSource =
-                                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token)
 
                             let mutable status = None
                             let mutable quotaFailure = None
@@ -185,10 +193,22 @@ module ProcessRunner =
                                 return Error quotaFailure.Value
 
                             else
-                                if status.IsNone then
-                                    status <- Some(ProcessStatus.Completed child.ExitCode)
+                                let! drainResults = Task.WhenAll [| stdoutTask; stderrTask |]
+                                let stdoutBytes, stdoutEnded = drainResults.[0]
+                                let stderrBytes, stderrEnded = drainResults.[1]
 
-                                let! byteCounts = Task.WhenAll [| stdoutTask; stderrTask |]
+                                if status.IsNone then
+                                    if not (stdoutEnded && stderrEnded) then
+                                        status <-
+                                            Some(
+                                                if cancellationToken.IsCancellationRequested then
+                                                    ProcessStatus.Cancelled
+                                                else
+                                                    ProcessStatus.TimedOut
+                                            )
+                                    else
+                                        status <- Some(ProcessStatus.Completed child.ExitCode)
+
                                 stopwatch.Stop()
 
                                 return
@@ -197,8 +217,8 @@ module ProcessRunner =
                                           Duration = stopwatch.Elapsed
                                           StdoutPath = paths.Stdout
                                           StderrPath = paths.Stderr
-                                          StdoutBytes = byteCounts.[0]
-                                          StderrBytes = byteCounts.[1] }
+                                          StdoutBytes = stdoutBytes
+                                          StderrBytes = stderrBytes }
                 with
                 | :? OperationCanceledException when cancellationToken.IsCancellationRequested ->
                     // Cancellation is not an operational failure, and incomplete output is discarded.

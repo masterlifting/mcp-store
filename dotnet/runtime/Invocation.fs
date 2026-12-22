@@ -191,7 +191,7 @@ module Invocation =
             else
                 let arguments =
                     if isScript then [ "fsi"; "--exec"; file; "--" ] @ options.Args
-                    else [ "run"; file ] @ (if options.NoCache then [ "--no-cache" ] else []) @ [ "--" ] @ options.Args
+                    else [ "run"; "--file"; file ] @ (if options.NoCache then [ "--no-cache" ] else []) @ [ "--" ] @ options.Args
                 return
                     AuthorizedInvocation
                         { Operation = VerificationOperation.Run
