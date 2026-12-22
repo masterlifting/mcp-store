@@ -70,40 +70,13 @@ let private crcTable =
 
         table[index] <- value
 
-    let tables = Array.init 8 (fun _ -> Array.zeroCreate<uint32> 256)
-    tables[0] <- table
-
-    for slice in 1 .. 7 do
-        for index in 0 .. 255 do
-            let value = tables[slice - 1][index]
-            tables[slice][index] <- table[int (value &&& 0xFFu)] ^^^ (value >>> 8)
-
-    tables
+    table
 
 let crc32 (bytes: byte[]) : uint32 =
     let mutable value = 0xFFFFFFFFu
-    let mutable offset = 0
 
-    while offset <= bytes.Length - 8 do
-        let first =
-            value ^^^ uint32 bytes[offset] ^^^ (uint32 bytes[offset + 1] <<< 8)
-            ^^^ (uint32 bytes[offset + 2] <<< 16) ^^^ (uint32 bytes[offset + 3] <<< 24)
-
-        value <-
-            crcTable[7][int (first &&& 0xFFu)]
-            ^^^ crcTable[6][int ((first >>> 8) &&& 0xFFu)]
-            ^^^ crcTable[5][int ((first >>> 16) &&& 0xFFu)]
-            ^^^ crcTable[4][int (first >>> 24)]
-            ^^^ crcTable[3][int bytes[offset + 4]]
-            ^^^ crcTable[2][int bytes[offset + 5]]
-            ^^^ crcTable[1][int bytes[offset + 6]]
-            ^^^ crcTable[0][int bytes[offset + 7]]
-
-        offset <- offset + 8
-
-    while offset < bytes.Length do
-        value <- crcTable[0][int ((value ^^^ uint32 bytes[offset]) &&& 0xFFu)] ^^^ (value >>> 8)
-        offset <- offset + 1
+    for byte in bytes do
+        value <- crcTable[int ((value ^^^ uint32 byte) &&& 0xFFu)] ^^^ (value >>> 8)
 
     value ^^^ 0xFFFFFFFFu
 
@@ -382,6 +355,7 @@ let decompress (entry: Entry) : Result<byte[], ReleaseError> =
         try
             use source = new MemoryStream(entry.CompressedData, false)
             use deflate = new DeflateStream(source, CompressionMode.Decompress)
+            // The declared size is allocated up front to avoid a growing buffer and a final copy; a malformed entry can reserve up to the bound before it is rejected.
             let payload = Array.zeroCreate<byte> (int (max 0L entry.UncompressedSize))
             let buffer = Array.zeroCreate<byte> 81920
             let mutable total = 0L
