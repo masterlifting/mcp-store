@@ -1,7 +1,6 @@
 namespace Mcp.Dotnet
 
 open System
-open System.IO
 
 module Budgets =
     [<Literal>]
@@ -100,7 +99,7 @@ module Budgets =
     let private fit maxItems maxLength values =
         values |> List.truncate maxItems |> List.map (shorten maxLength)
 
-    let diagnosticText diagnostic =
+    let diagnosticText (diagnostic: Diagnostic) =
         let location =
             match diagnostic.File, diagnostic.Line, diagnostic.Column with
             | Some file, Some line, Some column -> $"{file}({line},{column})"
@@ -210,38 +209,3 @@ module Budgets =
                   Total = total
                   Items = items
                   HasMore = request.Offset + items.Length < total }
-
-    let pageSequence budgets (request: DetailRequest) (values: seq<string>) =
-        let limit = request.Limit |> Option.defaultValue budgets.DetailsPageSize
-
-        if request.Offset < 0 then
-            Error(InvalidPagination "offset must be non-negative")
-        elif limit < 1 || limit > budgets.DetailsMaxPageSize then
-            Error(InvalidPagination $"limit must be between 1 and {budgets.DetailsMaxPageSize}")
-        else
-            try
-                // Single pass over the owned snapshot: count every line while
-                // retaining only the requested bounded page.
-                let mutable total = 0
-                let items = ResizeArray<string>()
-
-                for value in values do
-                    if total >= request.Offset && items.Count < limit then
-                        items.Add(shorten budgets.MessageMaxLength value)
-
-                    total <- total + 1
-
-                let items = List.ofSeq items
-
-                Ok
-                    { RunId = request.RunId
-                      Kind = request.Kind
-                      Offset = request.Offset
-                      Limit = limit
-                      Total = total
-                      Items = items
-                      HasMore = request.Offset + items.Length < total }
-            with
-            | :? IOException as error -> Error(MissingArtifact $"detail artifact could not be paged: {error.Message}")
-            | :? UnauthorizedAccessException as error ->
-                Error(MissingArtifact $"detail artifact could not be paged: {error.Message}")

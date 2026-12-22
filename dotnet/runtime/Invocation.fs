@@ -17,6 +17,7 @@ type private InvocationData =
       Executable: string
       WorkspaceRoot: string
       Arguments: string list
+      Stdin: string
       Timeout: TimeSpan
       AuthorizedPath: AuthorizedPath }
 
@@ -101,6 +102,8 @@ module AuthorizedInvocation =
     let workingDirectory (AuthorizedInvocation invocation) = invocation.WorkspaceRoot
     let arguments (AuthorizedInvocation invocation) = invocation.Arguments
     let timeout (AuthorizedInvocation invocation) = invocation.Timeout
+    let stdin (AuthorizedInvocation invocation) = invocation.Stdin
+    let target (AuthorizedInvocation invocation) = invocation.AuthorizedPath.Target
 
     let revalidate (AuthorizedInvocation invocation) =
         PathAuthorization.revalidate invocation.AuthorizedPath
@@ -113,7 +116,7 @@ module Invocation =
 
     let build workspaceRoot (dotnetHost: string) budgets (options: BuildOptions) (paths: ArtifactPaths) =
         result {
-            let! authorized = PathAuthorization.authorize workspaceRoot options.Target
+            let! authorized = PathAuthorization.authorize VerificationOperation.Build workspaceRoot options.Target
             let! executable = AuthorizedInvocation.validateInjectedHost authorized.WorkspaceRoot dotnetHost
             let! configuration = ConfigurationName.validate options.Configuration
             let! timeout = Budgets.validateTimeout budgets options.Timeout
@@ -133,13 +136,14 @@ module Invocation =
                       Executable = executable
                       WorkspaceRoot = authorized.WorkspaceRoot
                       Arguments = arguments
+                      Stdin = ""
                       Timeout = timeout
                       AuthorizedPath = authorized }
         }
 
     let test workspaceRoot (dotnetHost: string) budgets (options: TestOptions) (paths: ArtifactPaths) =
         result {
-            let! authorized = PathAuthorization.authorize workspaceRoot options.Target
+            let! authorized = PathAuthorization.authorize VerificationOperation.Test workspaceRoot options.Target
             let! executable = AuthorizedInvocation.validateInjectedHost authorized.WorkspaceRoot dotnetHost
             let! configuration = ConfigurationName.validate options.Configuration
             let! filter = TestFilter.validate options.Filter
@@ -166,6 +170,35 @@ module Invocation =
                       Executable = executable
                       WorkspaceRoot = authorized.WorkspaceRoot
                       Arguments = arguments
+                      Stdin = ""
                       Timeout = timeout
                       AuthorizedPath = authorized }
+        }
+
+    let run workspaceRoot (dotnetHost: string) budgets (options: RunOptions) (_paths: ArtifactPaths) =
+        result {
+            let! authorized = PathAuthorization.authorize VerificationOperation.Run workspaceRoot (Some options.File)
+            let! executable = AuthorizedInvocation.validateInjectedHost authorized.WorkspaceRoot dotnetHost
+            let! timeout = Budgets.validateTimeout budgets (Some (options.Timeout |> Option.defaultValue (TimeSpan.FromMinutes 3.0)))
+            let file = authorized.Target.Value
+            let isScript = String.Equals(Path.GetExtension file, ".fsx", StringComparison.OrdinalIgnoreCase)
+            if options.Args.Length > 32 || options.Args |> List.exists (fun arg -> isNull arg || arg.Length > 1024 || arg.IndexOf('\u0000') >= 0) then
+                return! Error(InvalidInput "args must contain at most 32 strings of at most 1024 characters without NUL")
+            elif isNull options.Stdin || options.Stdin.Length > 65536 then
+                return! Error(InvalidInput "stdin must be at most 65536 characters")
+            elif isScript && options.NoCache then
+                return! Error(InvalidInput "noCache is only supported for .cs files")
+            else
+                let arguments =
+                    if isScript then [ "fsi"; "--exec"; file; "--" ] @ options.Args
+                    else [ "run"; "--file"; file ] @ (if options.NoCache then [ "--no-cache" ] else []) @ [ "--" ] @ options.Args
+                return
+                    AuthorizedInvocation
+                        { Operation = VerificationOperation.Run
+                          Executable = executable
+                          WorkspaceRoot = authorized.WorkspaceRoot
+                          Arguments = arguments
+                          Stdin = options.Stdin
+                          Timeout = timeout
+                          AuthorizedPath = authorized }
         }

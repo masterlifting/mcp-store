@@ -22,6 +22,13 @@ type TestArguments =
       NoBuild: bool option
       TimeoutMs: int option }
 
+type RunArguments =
+    { File: string
+      Args: string list option
+      Stdin: string option
+      NoCache: bool option
+      TimeoutMs: int option }
+
 type DetailsArguments =
     { RunId: string
       Kind: string
@@ -37,6 +44,9 @@ module private McpHost =
 
     let private detailsSchema =
         """{"type":"object","additionalProperties":false,"required":["runId","kind"],"properties":{"runId":{"type":"string","minLength":1},"kind":{"type":"string","enum":["errors","warnings","failed-tests","output"]},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":128,"default":32}}}"""
+
+    let private runSchema =
+        """{"type":"object","additionalProperties":false,"required":["file"],"properties":{"file":{"type":"string","description":"Workspace-relative .cs or .fsx file."},"args":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":1024},"description":"Program arguments."},"stdin":{"type":"string","maxLength":65536,"description":"UTF-8 text written to standard input, then closed; empty when omitted."},"noCache":{"type":"boolean","default":false,"description":"C# only: force a rebuild."},"timeoutMs":{"type":"integer","minimum":100,"maximum":1800000,"default":180000}}}"""
 
     let boundedMessage (message: string) =
         let value = if isNull message then "operation failed" else message
@@ -100,7 +110,32 @@ module private McpHost =
 
                 fit isError content
             | None ->
-                McpAdapter.result true (errorPayload "RESULT_BUDGET_EXCEEDED" "verification result exceeded the serialized tool-result budget")
+                let output =
+                    [ "stdout"; "stderr" ]
+                    |> List.tryFind (fun name -> not (isNull content[name]) && content[name].GetValue<string>().Length > 0)
+                match output with
+                | Some name ->
+                    let text = content[name].GetValue<string>()
+                    let setPrefix length =
+                        let length =
+                            if length > 0 && Char.IsHighSurrogate text[length - 1] then length - 1 else length
+                        content[name] <- node (text.Substring(0, length))
+
+                    setPrefix 0
+                    if wireSize (McpAdapter.result isError content) <= Budgets.Defaults.TotalToolResultSize then
+                        let mutable low = 0
+                        let mutable high = text.Length
+                        while low < high do
+                            let middle = low + (high - low + 1) / 2
+                            setPrefix middle
+                            if wireSize (McpAdapter.result isError content) <= Budgets.Defaults.TotalToolResultSize then
+                                low <- middle
+                            else
+                                high <- middle - 1
+                        setPrefix low
+                    fit isError content
+                | None ->
+                    McpAdapter.result true (errorPayload "RESULT_BUDGET_EXCEEDED" "verification result exceeded the serialized tool-result budget")
 
     let private failure error =
         fit true (errorPayload (errorCode error) (VerificationError.message error))
@@ -144,6 +179,25 @@ module private McpHost =
               "detailsAvailable", node result.DetailsAvailable
               "trxAvailable", node result.TrxAvailable
               "trxUnavailableReason", optional (result.TrxUnavailableReason |> Option.map boundedMessage) ]
+
+    let private runResult (result: CompactRunResult) =
+        let summary = result.Summary
+        payload
+            [ "ok", node true
+              "runId", node summary.RunId
+              "operation", node "run"
+              "status", node (statusText summary.Status)
+              "exitCode", optional summary.ExitCode
+              "durationMs", node summary.DurationMs
+              "stdout", node result.Stdout
+              "stderr", node result.Stderr
+              "stdoutBytes", node result.StdoutBytes
+              "stderrBytes", node result.StderrBytes
+              "errorCount", node summary.ErrorCount
+              "warningCount", node summary.WarningCount
+              "errors", strings summary.Errors
+              "warnings", strings summary.Warnings
+              "detailsAvailable", node summary.DetailsAvailable ]
 
     let private detailsResult (page: DetailPage) =
         payload
@@ -208,6 +262,26 @@ module private McpHost =
 
                               let! verification = service.VerifyTest(options, cancellationToken = cancellationToken)
                               return respond testResult verification
+                      }))
+          McpAdapter.tool<RunArguments>
+              "run"
+              "Run a workspace .cs file or .fsx script in a child process."
+              runSchema
+              (fun arguments cancellationToken ->
+                  guarded (fun () ->
+                      task {
+                          match arguments with
+                          | Error message -> return failure (InvalidInput message)
+                          | Ok arguments when isNull arguments.File -> return failure (InvalidInput "file is required")
+                          | Ok arguments ->
+                              let options: RunOptions =
+                                  { File = arguments.File
+                                    Args = arguments.Args |> Option.defaultValue []
+                                    Stdin = arguments.Stdin |> Option.defaultValue ""
+                                    NoCache = arguments.NoCache |> Option.defaultValue false
+                                    Timeout = timeout arguments.TimeoutMs }
+                              let! verification = service.VerifyRun(options, cancellationToken = cancellationToken)
+                              return respond runResult verification
                       }))
           McpAdapter.tool<DetailsArguments>
               "details"

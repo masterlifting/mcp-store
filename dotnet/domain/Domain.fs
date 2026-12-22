@@ -7,6 +7,7 @@ open System.Threading.Tasks
 type VerificationOperation =
     | Build
     | Test
+    | Run
 
 [<RequireQualifiedAccess>]
 type VerificationStatus =
@@ -84,6 +85,13 @@ type TestOptions =
       NoBuild: bool option
       Timeout: TimeSpan option }
 
+type RunOptions =
+    { File: string
+      Args: string list
+      Stdin: string
+      NoCache: bool
+      Timeout: TimeSpan option }
+
 type DotnetBudgets =
     { InitialErrors: int
       InitialWarnings: int
@@ -114,6 +122,13 @@ type CompactBuildResult =
       Errors: string list
       Warnings: string list
       DetailsAvailable: bool }
+
+type CompactRunResult =
+    { Summary: CompactBuildResult
+      Stdout: string
+      Stderr: string
+      StdoutBytes: int64
+      StderrBytes: int64 }
 
 type CompactTestResult =
     { RunId: string
