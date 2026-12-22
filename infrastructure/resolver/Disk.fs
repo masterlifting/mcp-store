@@ -147,11 +147,19 @@ let read (root: string) (path: string) (bound: int64) : Async<Result<byte[], Rel
             | Error error -> return Error error
             | Ok ResolverKind.Regular ->
                 try
-                    let info = FileInfo path
-                    if info.Length > bound then
-                        return Error(FileFailure("read", path, $"the file is {info.Length} bytes which exceeds the {bound}-byte bound"))
+                    use stream = File.OpenRead path
+                    let length = stream.Length
+
+                    if length > bound || length > int64 Array.MaxLength then
+                        return Error(FileFailure("read", path, $"the file is {length} bytes which exceeds the read bound"))
                     else
-                        return Ok(File.ReadAllBytes path)
+                        let bytes = Array.zeroCreate<byte> (int length)
+                        stream.ReadExactly(bytes, 0, bytes.Length)
+
+                        if stream.ReadByte() <> -1 then
+                            return Error(FileFailure("read", path, "the file grew during the bounded read"))
+                        else
+                            return Ok bytes
                 with
                 | :? IOException as error -> return Error(FileFailure("read", path, error.Message))
                 | :? UnauthorizedAccessException as error -> return Error(FileFailure("read", path, error.Message))

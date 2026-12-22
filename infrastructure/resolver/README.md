@@ -176,7 +176,9 @@ Every resolution verifies the retained ZIP against the pin before trusting its
 embedded manifest. It checks the manifest identity, exact archive membership,
 and SHA-256 of every packaged file, then compares the installed tree against
 that verified inventory. A cache that does not match the trusted pin is never
-launched. Entry kind is decided before any open, read, hash, or delete, so a
+launched. A later read in the same resolution re-checks the retained ZIP digest
+and reuses that verified payload; no verification result persists across
+invocations. Entry kind is decided before any open, read, hash, or delete, so a
 link, FIFO, socket, or device fails the operation closed; the same rule covers the
 pin file and every launch input.
 
