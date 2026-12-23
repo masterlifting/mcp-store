@@ -164,14 +164,18 @@ module PathAuthorization =
                     let extension = Path.GetExtension fullTarget
 
                     let allowedExtension =
-                        (if operation = VerificationOperation.Run then
-                             [ ".cs"; ".fsx" ]
-                         else
+                         (if operation = VerificationOperation.Run then
+                              [ ".cs"; ".fsx" ]
+                          elif operation = VerificationOperation.Analyze then
+                              [ ".sln"; ".slnx"; ".csproj"; ".fsproj"; ".vbproj"; ".cs" ]
+                          else
                              [ ".sln"; ".slnx"; ".csproj"; ".fsproj"; ".vbproj" ])
                         |> List.exists (fun item -> item.Equals(extension, StringComparison.OrdinalIgnoreCase))
 
-                    if not allowedExtension then
-                        return! Error(InvalidInput (if operation = VerificationOperation.Run then "file must be a .cs or .fsx file" else "target must be a .NET project or solution file"))
+                    if operation = VerificationOperation.Analyze && extension.Equals(".fsx", StringComparison.OrdinalIgnoreCase) then
+                        return! Error(InvalidInput "analyze does not support .fsx scripts: no non-executing compiler check is available")
+                    elif not allowedExtension then
+                        return! Error(InvalidInput (if operation = VerificationOperation.Run then "file must be a .cs or .fsx file" elif operation = VerificationOperation.Analyze then "target must be a .NET project, solution or .cs file" else "target must be a .NET project or solution file"))
                     elif not (within root fullTarget) then
                         return! Error(UnauthorizedPath "target is outside the trusted workspace")
                     elif not (File.Exists fullTarget) || Directory.Exists fullTarget then

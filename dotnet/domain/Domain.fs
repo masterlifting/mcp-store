@@ -8,6 +8,7 @@ type VerificationOperation =
     | Build
     | Test
     | Run
+    | Analyze
 
 [<RequireQualifiedAccess>]
 type VerificationStatus =
@@ -64,6 +65,50 @@ type Diagnostic =
       Column: int option
       Message: string }
 
+[<RequireQualifiedAccess>]
+type FindingChecker = Compiler | Analyzer | Build
+
+type AnalysisFinding =
+    { Checker: FindingChecker
+      Severity: DiagnosticSeverity
+      Code: string option
+      Project: string option
+      TargetFramework: string option
+      File: string option
+      StartLine: int option
+      StartColumn: int option
+      EndLine: int option
+      EndColumn: int option
+      Message: string
+      MessageTruncated: bool }
+
+[<RequireQualifiedAccess>]
+type CoverageState = Observed | Skipped | Unknown
+
+type ProjectCoverage =
+    { Project: string
+      TargetFramework: string option
+      State: CoverageState }
+
+type AnalysisCoverage =
+    { Observed: int
+      Skipped: int
+      Unknown: int
+      Entries: ProjectCoverage list }
+
+type AnalysisVerdict = Clean | Findings | Inconclusive of reason: string
+
+type AnalysisEvidence =
+    { Verdict: AnalysisVerdict
+      ErrorCount: int
+      WarningCount: int
+      ObservedFindings: int
+      Findings: AnalysisFinding list
+      Coverage: AnalysisCoverage }
+
+[<RequireQualifiedAccess>]
+type AnalysisEntry = Coverage of ProjectCoverage | Finding of AnalysisFinding
+
 type TestOutcome =
     | Passed
     | Failed
@@ -85,6 +130,13 @@ type BuildOptions =
     { Target: string option
       Configuration: string option
       NoRestore: bool option
+      Timeout: TimeSpan option }
+
+type AnalyzeOptions =
+    { Target: string option
+      Configuration: string option
+      NoRestore: bool option
+      Checks: string list option
       Timeout: TimeSpan option }
 
 type TestOptions =
@@ -151,6 +203,20 @@ type CompactTestResult =
       TrxAvailable: bool
       TrxUnavailableReason: string option }
 
+type CompactAnalyzeResult =
+    { RunId: string option
+      Status: VerificationStatus
+      ExitCode: int option
+      DurationMs: int64
+      Verdict: AnalysisVerdict
+      ErrorCount: int
+      WarningCount: int
+      ObservedFindings: int
+      RetainedFindings: int
+      Coverage: AnalysisCoverage
+      Findings: AnalysisFinding list
+      DetailsAvailable: bool }
+
 [<RequireQualifiedAccess>]
 type DetailKind =
     | Errors
@@ -159,6 +225,7 @@ type DetailKind =
     | Output
     | Stdout
     | Stderr
+    | Analysis
 
 [<RequireQualifiedAccess>]
 module DetailKind =
@@ -168,7 +235,8 @@ module DetailKind =
           DetailKind.FailedTests
           DetailKind.Output
           DetailKind.Stdout
-          DetailKind.Stderr ]
+          DetailKind.Stderr
+          DetailKind.Analysis ]
 
     let name kind =
         match kind with
@@ -178,6 +246,7 @@ module DetailKind =
         | DetailKind.Output -> "output"
         | DetailKind.Stdout -> "stdout"
         | DetailKind.Stderr -> "stderr"
+        | DetailKind.Analysis -> "analysis"
 
     let tryParse value = all |> List.tryFind (fun kind -> name kind = value)
 
@@ -201,7 +270,8 @@ type DetailPage =
       Total: int
       Items: string list
       HasMore: bool
-      Stream: StreamDetail option }
+      Stream: StreamDetail option
+      Analysis: AnalysisEntry list option }
 
 type CapturedProcess =
     { Status: ProcessStatus
@@ -227,6 +297,7 @@ type RetainedEvidence =
       Process: CapturedProcess
       Diagnostics: Diagnostic list
       Tests: TestEvidence option
+      Analysis: AnalysisEvidence option
       MetadataPath: string
       ParsedEvidencePath: string }
 

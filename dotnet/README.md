@@ -47,7 +47,7 @@ The MCP host/runtime startup prerequisite is consumer-provisioned and is
 independent of project SDK selection. Project build/test runs use the normal
 workspace or project SDK selection; the producer neither pins nor overrides it.
 
-The server exposes the fixed tools `build`, `test`, `run`, and `details` over stdio
+The server exposes the fixed tools `build`, `analyze`, `test`, `run`, and `details` over stdio
 through the official MCP SDK (`ModelContextProtocol.Core`) and the shared
 [`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter. `protocol/Host.fs`
 owns tool schemas and result shaping;
@@ -73,6 +73,51 @@ The SDK owns the protocol. Current host behavior:
 
 The implementation has no dependency on OpenCode APIs; OpenCode owns only its
 consumer descriptor, launcher, and tool-facing contracts.
+
+## Analyze
+
+`analyze` runs a fresh non-incremental build for a workspace-relative `target`
+project, solution, or `.cs` file-based app; `.fsx` targets are rejected. Inputs
+include `configuration`, `noRestore`, `checks` (only `diagnostics`), and
+`timeoutMs`.
+
+The result contains `ok`, `runId`, `operation`, `status`, `exitCode`,
+`durationMs`, `verdict`, `reason`, `errorCount`, `warningCount`,
+`observedFindings`, `retainedFindings`, `coverage`, a `findings` preview, and
+`detailsAvailable`. Each finding has `checker`, `severity`, `code`, `project`,
+`targetFramework`, `file`, `startLine`, `startColumn`, `endLine`, `endColumn`,
+`message`, and `messageTruncated`. Compiler messages are verbatim up to the cap:
+preview messages use `MessageMaxLength` (512 characters), while retained messages
+use `MaxFindingMessageLength` (4096 characters). A page may shorten a single
+oversized message on the wire and set `messageTruncated`; retained evidence is unchanged.
+
+Coverage counts project and target framework entries: `observed` means a
+project context finished `CoreCompile`, `skipped` means a project context started
+without a finished `CoreCompile`, and `unknown` means an expected pair had no
+matching project context. The expected project set comes from binlog evaluation
+and project-start events, not from parsing `.sln` or `.slnx` files.
+`clean` requires complete coverage and no findings; incomplete coverage or
+execution that cannot establish a verdict is `inconclusive` with a reason.
+Otherwise findings yield `findings`.
+An unmatched evaluation for a started real-project context yields the reason
+`project started without evaluation`.
+
+Exceeding an accumulation cap yields `inconclusive` and counts are lower bounds:
+`MaxAnalysisIdentities` is 100000, `MaxAnalysisEvaluations` is 50000,
+`MaxAnalysisContexts` is 50000, and `MaxAnalysisPairs` is 100000.
+`MaxRetainedDiagnostics` is 4096 retained findings; retention alone does not bound
+the observed counts. `MaxBinlogBytes` is 16 MiB. Artifact quota exhaustion at
+allocation returns an error envelope; exhaustion during or at completion of the
+run returns a success envelope with `runId` null and an inconclusive verdict.
+
+For an analyze run, `details` kind `analysis` pages coverage entries first, then
+findings. If `RESULT_BUDGET_EXCEEDED` is returned at offset N, the entry at N
+cannot be represented because its metadata alone exceeds the wire budget; continue
+at offset N+1. Counts stay exact unless an accumulation cap was exceeded.
+`errors` and `warnings` expose build-parser text diagnostics. `output` exposes
+decoded text lines prefixed with `stdout: ` or `stderr: `, with stdout lines
+before stderr lines; unlike the byte-exact `stdout` and `stderr` pages, it does
+not preserve the original bytes or line endings.
 
 ## Run
 
@@ -120,7 +165,7 @@ further to fit the 16 KiB serialized result budget. The `details` kinds `output`
 and paging quotas.
 
 The `stdout` and `stderr` details kinds expose byte-exact retained output for
-run, build, and test. Each item is base64 for up to 360 bytes. Reassemble output
+run, build, test, and analyze. Each item is base64 for up to 360 bytes. Reassemble output
 by decoding and concatenating items in offset order. The `stream` object carries
 `observedBytes`, `retainedBytes`, `quotaTruncated` (observed exceeds retained),
 and `drainIncomplete` (EOF was not reached).

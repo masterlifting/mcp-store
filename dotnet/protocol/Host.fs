@@ -15,6 +15,13 @@ type BuildArguments =
       NoRestore: bool option
       TimeoutMs: int option }
 
+type AnalyzeArguments =
+    { Target: string option
+      Configuration: string option
+      NoRestore: bool option
+      Checks: string list option
+      TimeoutMs: int option }
+
 type TestArguments =
     { Target: string option
       Configuration: string option
@@ -42,8 +49,11 @@ module private McpHost =
     let private testSchema =
         """{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string","description":"Workspace-relative .NET project or solution file."},"configuration":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$","default":"Release","description":"Safe configuration name; defaults to Release."},"filter":{"type":"string","minLength":1,"maxLength":512,"description":"One controlled dotnet test filter value."},"noBuild":{"type":"boolean","default":false,"description":"Skip build; defaults to false."},"timeoutMs":{"type":"integer","minimum":100,"maximum":1800000,"default":300000,"description":"Timeout in milliseconds; defaults to five minutes."}}}"""
 
+    let private analyzeSchema =
+        """{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string","description":"Workspace-relative .NET project, solution or .cs file."},"configuration":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$","default":"Release","description":"Safe configuration name; defaults to Release."},"noRestore":{"type":"boolean","default":false,"description":"Skip restore; defaults to false."},"checks":{"type":"array","items":{"type":"string","enum":["diagnostics"]},"minItems":1,"maxItems":1,"default":["diagnostics"],"description":"Checks to run; only diagnostics is supported."},"timeoutMs":{"type":"integer","minimum":100,"maximum":1800000,"default":300000,"description":"Timeout in milliseconds; defaults to five minutes."}}}"""
+
     let private detailsSchema =
-        """{"type":"object","additionalProperties":false,"required":["runId","kind"],"properties":{"runId":{"type":"string","minLength":1},"kind":{"type":"string","enum":["errors","warnings","failed-tests","output","stdout","stderr"]},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":128,"default":32}}}"""
+        """{"type":"object","additionalProperties":false,"required":["runId","kind"],"properties":{"runId":{"type":"string","minLength":1},"kind":{"type":"string","enum":["errors","warnings","failed-tests","output","stdout","stderr","analysis"]},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":128,"default":32}}}"""
 
     let private runSchema =
         """{"type":"object","additionalProperties":false,"required":["file"],"properties":{"file":{"type":"string","description":"Workspace-relative .cs or .fsx file."},"args":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":1024},"description":"Program arguments."},"stdin":{"type":"string","maxLength":65536,"description":"UTF-8 text written to standard input, then closed; empty when omitted."},"noCache":{"type":"boolean","default":false,"description":"C# only: force a rebuild."},"timeoutMs":{"type":"integer","minimum":100,"maximum":1800000,"default":180000}}}"""
@@ -94,13 +104,50 @@ module private McpHost =
             result
         else
             let trimmable =
-                [ "errors"; "warnings"; "failedTests"; "items" ]
+                [ "errors"; "warnings"; "failedTests"; "items"; "findings" ]
                 |> List.tryFind (fun name ->
                     match content[name] with
                     | :? JsonArray as values -> values.Count > 0
                     | _ -> false)
 
             match trimmable with
+            | Some "items" when content["kind"].GetValue<string>() = "analysis" && content["items"].AsArray().Count = 1 ->
+                let values = content["items"].AsArray()
+                let item = values[0].AsObject()
+                if isNull item["message"] then
+                    McpAdapter.result true (errorPayload "RESULT_BUDGET_EXCEEDED" "verification result exceeded the serialized tool-result budget")
+                else
+                    let text = item["message"].GetValue<string>()
+                    let wasTruncated = item["messageTruncated"].GetValue<bool>()
+                    let setPrefix length =
+                        let length =
+                            if length > 0 && Char.IsHighSurrogate text[length - 1] then length - 1 else length
+                        item["message"] <- node (text.Substring(0, length))
+                    item["messageTruncated"] <- node true
+                    setPrefix 0
+                    if wireSize (McpAdapter.result isError content) > Budgets.Defaults.TotalToolResultSize then
+                        McpAdapter.result true (errorPayload "RESULT_BUDGET_EXCEEDED" "verification result exceeded the serialized tool-result budget")
+                    else
+                        let mutable low = 0
+                        let mutable high = text.Length
+                        while low < high do
+                            let middle = low + (high - low + 1) / 2
+                            setPrefix middle
+                            if wireSize (McpAdapter.result isError content) <= Budgets.Defaults.TotalToolResultSize then
+                                low <- middle
+                            else
+                                high <- middle - 1
+                        setPrefix low
+                        item["messageTruncated"] <- node (wasTruncated || item["message"].GetValue<string>().Length < text.Length)
+                        if wireSize (McpAdapter.result isError content) > Budgets.Defaults.TotalToolResultSize then
+                            if text.Length = 0 then
+                                McpAdapter.result true (errorPayload "RESULT_BUDGET_EXCEEDED" "verification result exceeded the serialized tool-result budget")
+                            else
+                                setPrefix (text.Length - 1)
+                                item["messageTruncated"] <- node true
+                                McpAdapter.result isError content
+                        else
+                            McpAdapter.result isError content
             | Some name ->
                 let values = content[name].AsArray()
                 values.RemoveAt(values.Count - 1)
@@ -206,7 +253,57 @@ module private McpHost =
               "warnings", strings summary.Warnings
               "detailsAvailable", node summary.DetailsAvailable ]
 
+    let private findingFields (finding: AnalysisFinding) =
+        [ "checker", node (finding.Checker.ToString().ToLowerInvariant())
+          "severity", node (if finding.Severity = ErrorDiagnostic then "error" else "warning")
+          "code", optional finding.Code
+          "project", optional finding.Project
+          "targetFramework", optional finding.TargetFramework
+          "file", optional finding.File
+          "startLine", optional finding.StartLine
+          "startColumn", optional finding.StartColumn
+          "endLine", optional finding.EndLine
+          "endColumn", optional finding.EndColumn
+          "message", node finding.Message
+          "messageTruncated", node finding.MessageTruncated ]
+
+    let private analyzeResult (result: CompactAnalyzeResult) =
+        let verdict, reason =
+            match result.Verdict with
+            | Clean -> "clean", None
+            | Findings -> "findings", None
+            | AnalysisVerdict.Inconclusive value -> "inconclusive", Some value
+        payload
+            [ "ok", node true
+              "runId", optional result.RunId
+              "operation", node "analyze"
+              "status", node (statusText result.Status)
+              "exitCode", optional result.ExitCode
+              "durationMs", node result.DurationMs
+              "verdict", node verdict
+              "reason", optional reason
+              "errorCount", node result.ErrorCount
+              "warningCount", node result.WarningCount
+              "observedFindings", node result.ObservedFindings
+              "retainedFindings", node result.RetainedFindings
+              "coverage", payload [ "observed", node result.Coverage.Observed; "skipped", node result.Coverage.Skipped; "unknown", node result.Coverage.Unknown ]
+              "findings", JsonArray(result.Findings |> List.map (findingFields >> payload >> (fun value -> value :> JsonNode)) |> Array.ofList)
+              "detailsAvailable", node result.DetailsAvailable ]
+
     let private detailsResult (page: DetailPage) =
+        let items =
+            match page.Analysis with
+            | None -> strings (page.Items |> List.map boundedMessage)
+            | Some entries ->
+                entries
+                |> List.map (function
+                    | AnalysisEntry.Coverage coverage ->
+                        payload [ "type", node "coverage"; "project", node coverage.Project; "targetFramework", optional coverage.TargetFramework; "state", node (coverage.State.ToString().ToLowerInvariant()) ]
+                    | AnalysisEntry.Finding finding -> payload (("type", node "finding") :: findingFields finding))
+                |> List.map (fun value -> value :> JsonNode)
+                |> Array.ofList
+                |> JsonArray
+                :> JsonNode
         let content =
             payload
                 [ "ok", node true
@@ -215,7 +312,7 @@ module private McpHost =
                   "offset", node page.Offset
                   "limit", node page.Limit
                   "total", node page.Total
-                  "items", strings (page.Items |> List.map boundedMessage)
+                  "items", items
                   "hasMore", node page.HasMore ]
         match page.Stream with
         | Some stream ->
@@ -258,6 +355,26 @@ module private McpHost =
 
                               let! verification = service.VerifyBuild(options, cancellationToken = cancellationToken)
                               return respond buildResult verification
+                      }))
+          McpAdapter.tool<AnalyzeArguments>
+              "analyze"
+              "Run a fresh non-incremental dotnet build of a project, solution or .cs file-based app and return structured compiler and analyzer diagnostics with coverage and a verdict."
+              analyzeSchema
+              (fun arguments cancellationToken ->
+                  guarded (fun () ->
+                      task {
+                          match arguments with
+                          | Error message -> return failure (InvalidInput message)
+                          | Ok arguments ->
+                              let options: AnalyzeOptions =
+                                  { Target = arguments.Target
+                                    Configuration = arguments.Configuration
+                                    NoRestore = arguments.NoRestore
+                                    Checks = arguments.Checks
+                                    Timeout = timeout arguments.TimeoutMs }
+
+                              let! verification = service.VerifyAnalyze(options, cancellationToken = cancellationToken)
+                              return respond analyzeResult verification
                       }))
           McpAdapter.tool<TestArguments>
               "test"
@@ -311,7 +428,7 @@ module private McpHost =
                           | Ok arguments when isNull arguments.RunId -> return failure (InvalidInput "runId is required")
                           | Ok arguments ->
                               match DetailKind.tryParse arguments.Kind with
-                              | None -> return failure (InvalidInput "kind must be one of: errors, warnings, failed-tests, output, stdout, stderr")
+                              | None -> return failure (InvalidInput "kind must be one of: errors, warnings, failed-tests, output, stdout, stderr, analysis")
                               | Some kind ->
                                   let! page =
                                       service.Details

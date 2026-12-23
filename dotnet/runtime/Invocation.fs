@@ -141,6 +141,34 @@ module Invocation =
                       AuthorizedPath = authorized }
         }
 
+    let analyze workspaceRoot (dotnetHost: string) budgets (options: AnalyzeOptions) (paths: ArtifactPaths) =
+        result {
+            let! authorized = PathAuthorization.authorize VerificationOperation.Analyze workspaceRoot options.Target
+            let! executable = AuthorizedInvocation.validateInjectedHost authorized.WorkspaceRoot dotnetHost
+            let! configuration = ConfigurationName.validate options.Configuration
+            let! timeout = Budgets.validateTimeout budgets options.Timeout
+            let checks = options.Checks |> Option.defaultValue [ "diagnostics" ]
+            if List.isEmpty checks || checks |> List.exists ((<>) "diagnostics") then
+                return! Error(InvalidInput "checks supports only: diagnostics")
+            else
+                let target = targetArgument authorized.WorkspaceRoot authorized.Target
+                let arguments =
+                    [ "build" ]
+                    @ target
+                    @ [ "--configuration"; configuration; "--nologo"; "--verbosity"; "minimal"; "--no-incremental" ]
+                    @ (if options.NoRestore |> Option.defaultValue false then [ "--no-restore" ] else [])
+                    @ [ $"/bl:{paths.Binlog}" ]
+                return
+                    AuthorizedInvocation
+                        { Operation = VerificationOperation.Analyze
+                          Executable = executable
+                          WorkspaceRoot = authorized.WorkspaceRoot
+                          Arguments = arguments
+                          Stdin = ""
+                          Timeout = timeout
+                          AuthorizedPath = authorized }
+        }
+
     let test workspaceRoot (dotnetHost: string) budgets (options: TestOptions) (paths: ArtifactPaths) =
         result {
             let! authorized = PathAuthorization.authorize VerificationOperation.Test workspaceRoot options.Target

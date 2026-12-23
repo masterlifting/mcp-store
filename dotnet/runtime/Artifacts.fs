@@ -366,7 +366,46 @@ module ArtifactFiles =
                                    outcome = item.Outcome.ToString().ToLowerInvariant()
                                    message = item.Message |}) |})
 
-                let parsed = {| diagnostics = diagnostics; tests = tests |}
+                let analysis =
+                    evidence.Analysis
+                    |> Option.map (fun item ->
+                        let verdict, reason =
+                            match item.Verdict with
+                            | Clean -> "clean", None
+                            | Findings -> "findings", None
+                            | AnalysisVerdict.Inconclusive value -> "inconclusive", Some value
+                        {| verdict = verdict
+                           reason = reason
+                           errorCount = item.ErrorCount
+                           warningCount = item.WarningCount
+                           observedFindings = item.ObservedFindings
+                           retainedFindings = item.Findings.Length
+                           coverage =
+                            {| observed = item.Coverage.Observed
+                               skipped = item.Coverage.Skipped
+                               unknown = item.Coverage.Unknown
+                               entries =
+                                item.Coverage.Entries
+                                |> List.map (fun coverage ->
+                                    {| project = coverage.Project
+                                       targetFramework = coverage.TargetFramework
+                                       state = coverage.State.ToString().ToLowerInvariant() |}) |}
+                           findings =
+                            item.Findings
+                            |> List.map (fun finding ->
+                                {| checker = finding.Checker.ToString().ToLowerInvariant()
+                                   severity = if finding.Severity = ErrorDiagnostic then "error" else "warning"
+                                   code = finding.Code
+                                   project = finding.Project
+                                   targetFramework = finding.TargetFramework
+                                   file = finding.File
+                                   startLine = finding.StartLine
+                                   startColumn = finding.StartColumn
+                                   endLine = finding.EndLine
+                                   endColumn = finding.EndColumn
+                                   message = finding.Message
+                                   messageTruncated = finding.MessageTruncated |}) |})
+                let parsed = {| diagnostics = diagnostics; tests = tests; analysis = analysis |}
 
                 do!
                     TaskAwait.complete (

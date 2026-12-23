@@ -7,6 +7,21 @@ module Budgets =
     let MaxRetainedDiagnostics = 4096
 
     [<Literal>]
+    let MaxFindingMessageLength = 4096
+
+    [<Literal>]
+    let MaxAnalysisIdentities = 100000
+
+    [<Literal>]
+    let MaxAnalysisEvaluations = 50000
+
+    [<Literal>]
+    let MaxAnalysisContexts = 50000
+
+    [<Literal>]
+    let MaxAnalysisPairs = 100000
+
+    [<Literal>]
     let MaxRetainedTestCases = 4096
 
     let Defaults =
@@ -119,7 +134,7 @@ module Budgets =
         | Some message -> $"{testCase.Name}: {message}"
         | None -> testCase.Name
 
-    let compactBuild budgets runId operation execution diagnostics =
+    let compactBuild budgets runId operation execution (diagnostics: Diagnostic list) =
         let errors =
             diagnostics
             |> List.filter (fun item -> item.Severity = DiagnosticSeverity.ErrorDiagnostic)
@@ -185,6 +200,29 @@ module Budgets =
           TrxAvailable = available
           TrxUnavailableReason = reason }
 
+    let compactAnalyze budgets (runId: RunId option) (execution: CapturedProcess) (evidence: AnalysisEvidence) : CompactAnalyzeResult =
+        let maxTextItems = max 1 (budgets.TotalToolResultSize / max 1 budgets.MessageMaxLength)
+        let findings =
+            evidence.Findings
+            |> List.sortBy (fun finding -> if finding.Severity = ErrorDiagnostic then 0 else 1)
+            |> List.truncate (min (budgets.InitialErrors + budgets.InitialWarnings) maxTextItems)
+            |> List.map (fun finding ->
+                { finding with
+                    Message = shorten budgets.MessageMaxLength finding.Message
+                    MessageTruncated = finding.MessageTruncated || finding.Message.Length > budgets.MessageMaxLength })
+        { RunId = Option.map RunId.value runId
+          Status = VerificationStatus.ofExecution VerificationOperation.Analyze execution
+          ExitCode = match execution.Status with | ProcessStatus.Completed code -> Some code | _ -> None
+          DurationMs = int64 execution.Duration.TotalMilliseconds
+          Verdict = evidence.Verdict
+          ErrorCount = evidence.ErrorCount
+          WarningCount = evidence.WarningCount
+          ObservedFindings = evidence.ObservedFindings
+          RetainedFindings = List.length evidence.Findings
+          Coverage = { evidence.Coverage with Entries = [] }
+          Findings = findings
+          DetailsAvailable = Option.isSome runId }
+
     let validatePage budgets (request: DetailRequest) =
         let limit = request.Limit |> Option.defaultValue budgets.DetailsPageSize
 
@@ -214,4 +252,23 @@ module Budgets =
                   Total = total
                   Items = items
                   HasMore = request.Offset + items.Length < total
-                  Stream = None }
+                  Stream = None
+                  Analysis = None }
+
+    let analysisPage budgets (request: DetailRequest) (values: AnalysisEntry list) =
+        match validatePage budgets request with
+        | Error error -> Error error
+        | Ok limit ->
+            let ordered = values |> List.sortBy (function AnalysisEntry.Coverage _ -> 0 | AnalysisEntry.Finding _ -> 1)
+            let total = List.length ordered
+            let items = ordered |> List.skip (min request.Offset total) |> List.truncate limit
+            Ok
+                { RunId = request.RunId
+                  Kind = request.Kind
+                  Offset = request.Offset
+                  Limit = limit
+                  Total = total
+                  Items = []
+                  HasMore = int64 request.Offset + int64 items.Length < int64 total
+                  Stream = None
+                  Analysis = Some items }

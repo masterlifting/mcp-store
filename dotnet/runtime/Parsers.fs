@@ -68,7 +68,7 @@ module Parsers =
                   File = file
                   Line = optionalInt "line"
                   Column = optionalInt "column"
-                  Message = matchResult.Groups.["message"].Value.Trim() |> shorten }
+                  Message = matchResult.Groups.["message"].Value.Trim() }
 
     let buildDiagnostics (stdout: string) (stderr: string) =
         let lines (text: string) =
@@ -83,10 +83,7 @@ module Parsers =
 
         Seq.append (lines stdout) (lines stderr)
         |> Seq.choose parseLine
-        // MSBuild prints diagnostics again in its summary, so printed lines are not distinct
-        // diagnostics. Severity is part of the identity because the two severities are counted
-        // and partitioned separately; messages are shortened before this stage, so diagnostics
-        // that differ only beyond the retained length still share an identity.
+        // MSBuild repeats diagnostics in its summary; identity requires the full message.
         |> Seq.distinctBy (fun diagnostic ->
             diagnostic.Severity,
             diagnostic.Code,
@@ -95,6 +92,7 @@ module Parsers =
             diagnostic.Column,
             diagnostic.Message)
         |> Seq.truncate Budgets.MaxRetainedDiagnostics
+        |> Seq.map (fun diagnostic -> { diagnostic with Message = shorten diagnostic.Message })
         |> Seq.toList
 
     let private localName name (element: XElement) = element.Name.LocalName = name
