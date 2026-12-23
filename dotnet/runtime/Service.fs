@@ -1,7 +1,8 @@
 namespace Mcp.Dotnet
 
 open System
-open System.Collections.Concurrent
+open System.Collections.Generic
+open System.Diagnostics
 open System.IO
 open System.Text
 open System.Threading
@@ -41,6 +42,10 @@ module private DetailSource =
                     return Error(MissingArtifact $"captured output artifact could not be read: {error.Message}")
         }
 
+type private Lease =
+    { Gate: SemaphoreSlim
+      mutable Refs: int }
+
 type DotnetService(
     workspaceRoot: string,
     artifactRoot: string,
@@ -57,10 +62,31 @@ type DotnetService(
 
     let effectiveBudgets = budgets |> Option.defaultValue Budgets.Defaults
     let injectedHost = dotnetHost |> Option.defaultValue ""
+    let leaseLock = obj()
     let runLocks =
-        ConcurrentDictionary<string, SemaphoreSlim>(
+        Dictionary<string, Lease>(
             if OperatingSystem.IsWindows() then StringComparer.OrdinalIgnoreCase else StringComparer.Ordinal
         )
+
+    let acquireReference path =
+        lock leaseLock (fun () ->
+            let lease =
+                match runLocks.TryGetValue path with
+                | true, existing -> existing
+                | _ ->
+                    let created = { Gate = new SemaphoreSlim(1, 1); Refs = 0 }
+                    runLocks.Add(path, created)
+                    created
+            lease.Refs <- lease.Refs + 1
+            lease)
+
+    let releaseReference path lease acquired =
+        lock leaseLock (fun () ->
+            if acquired then lease.Gate.Release() |> ignore
+            lease.Refs <- lease.Refs - 1
+            if lease.Refs = 0 then
+                runLocks.Remove path |> ignore
+                lease.Gate.Dispose())
 
     do
         match Budgets.validate effectiveBudgets with
@@ -119,10 +145,10 @@ type DotnetService(
         registry.Abort handle
         Error error
 
-    let execute handle invocation cancellationToken =
+    let execute handle invocation cancellationToken timeout =
         task {
             let! processResult =
-                ProcessRunner.runWithQuotas invocation handle.Paths cancellationToken Budgets.DefaultArtifactQuotas (fun () -> registry.CheckQuota handle)
+                ProcessRunner.runWithQuotas invocation handle.Paths cancellationToken timeout Budgets.DefaultArtifactQuotas (fun () -> registry.CheckQuota handle)
             match processResult with
             | Error error -> return Error error
             | Ok execution ->
@@ -136,41 +162,91 @@ type DotnetService(
         let count = Encoding.UTF8.GetDecoder().GetChars(bytes, 0, min maxBytes bytes.Length, chars, 0, false)
         String(chars, 0, count)
 
+    let streamPage request path observed ended =
+        match Budgets.validatePage effectiveBudgets request with
+        | Error error -> Error error
+        | Ok limit ->
+            try
+                use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+                let retained = stream.Length
+                let total = int ((retained + 359L) / 360L)
+                let start = int64 request.Offset * 360L
+                let count = int (min (int64 limit * 360L) (max 0L (retained - start)))
+                let buffer = Array.zeroCreate<byte> count
+                if count > 0 then
+                    stream.Position <- start
+                    stream.ReadExactly(buffer, 0, count)
+                let items =
+                    [ for position in 0 .. 360 .. count - 1 do
+                        yield Convert.ToBase64String(buffer, position, min 360 (count - position)) ]
+                Ok
+                    { RunId = request.RunId
+                      Kind = request.Kind
+                      Offset = request.Offset
+                      Limit = limit
+                      Total = total
+                      Items = items
+                      HasMore = int64 request.Offset + int64 items.Length < int64 total
+                      Stream = Some { ObservedBytes = observed; RetainedBytes = retained
+                                      QuotaTruncated = observed > retained; DrainIncomplete = not ended } }
+            with
+            | :? IOException as error -> Error(MissingArtifact $"captured output artifact could not be read: {error.Message}")
+            | :? UnauthorizedAccessException as error -> Error(MissingArtifact $"captured output artifact could not be read: {error.Message}")
+
     member _.VerifyRun
         (options: RunOptions, ?cancellationToken: CancellationToken)
         : Task<Result<CompactRunResult, VerificationError>> =
         task {
+            let stopwatch = Stopwatch.StartNew()
             let cancellationToken = cancellationToken |> Option.defaultValue CancellationToken.None
             match Invocation.run root injectedHost effectiveBudgets options emptyPaths with
             | Error error -> return Error error
             | Ok initial ->
                 let path = (AuthorizedInvocation.target initial).Value
-                let gate = runLocks.GetOrAdd(path, fun _ -> new SemaphoreSlim(1, 1))
-                do! gate.WaitAsync(cancellationToken)
+                let timeout = AuthorizedInvocation.timeout initial
+                let isCs = String.Equals(Path.GetExtension path, ".cs", StringComparison.OrdinalIgnoreCase)
+                let lease = if isCs then Some(acquireReference path) else None
+                let mutable acquired = false
                 try
-                    match registry.Start VerificationOperation.Run with
-                    | Error error -> return Error error
-                    | Ok handle ->
-                        match Invocation.run root injectedHost effectiveBudgets options handle.Paths with
-                        | Error error -> return abort handle error
-                        | Ok invocation ->
-                            let! processResult = execute handle invocation cancellationToken
-                            match processResult with
+                    let remaining () = timeout - stopwatch.Elapsed
+                    let! entered =
+                        task {
+                            match lease with
+                            | None -> return true
+                            | Some value ->
+                                let wait = remaining ()
+                                if wait <= TimeSpan.Zero then return false
+                                else return! value.Gate.WaitAsync(wait, cancellationToken)
+                        }
+                    acquired <- entered && lease.IsSome
+                    cancellationToken.ThrowIfCancellationRequested()
+                    if isCs && (not entered || remaining () <= TimeSpan.Zero) then
+                        return Error(QueueTimeout $"run queue wait exceeded timeoutMs {int64 timeout.TotalMilliseconds}")
+                    else
+                        match registry.Start VerificationOperation.Run with
+                        | Error error -> return Error error
+                        | Ok handle ->
+                            match Invocation.run root injectedHost effectiveBudgets options handle.Paths with
                             | Error error -> return abort handle error
-                            | Ok(execution, stdout, stderr) ->
-                                let diagnostics = Parsers.buildDiagnostics stdout stderr
-                                let! completion = complete handle execution VerificationOperation.Run diagnostics None
-                                match completion with
+                            | Ok invocation ->
+                                let! processResult = execute handle invocation cancellationToken remaining
+                                match processResult with
                                 | Error error -> return abort handle error
-                                | Ok() ->
-                                    return Ok
-                                        { Summary = Budgets.compactBuild effectiveBudgets handle.RunId execution diagnostics
-                                          Stdout = prefixBytes 8192 stdout
-                                          Stderr = prefixBytes 4096 stderr
-                                          StdoutBytes = execution.StdoutBytes
-                                          StderrBytes = execution.StderrBytes }
+                                | Ok(execution, stdout, stderr) ->
+                                    let diagnostics = Parsers.buildDiagnostics stdout stderr
+                                    let! completion = complete handle execution VerificationOperation.Run diagnostics None
+                                    match completion with
+                                    | Error error -> return abort handle error
+                                    | Ok() ->
+                                        return Ok
+                                            { Summary = Budgets.compactBuild effectiveBudgets handle.RunId execution diagnostics
+                                              Stdout = prefixBytes 8192 stdout
+                                              Stderr = prefixBytes 4096 stderr
+                                              StdoutBytes = execution.StdoutBytes
+                                              StderrBytes = execution.StderrBytes
+                                              Stdin = execution.Stdin }
                 finally
-                    gate.Release() |> ignore
+                    lease |> Option.iter (fun value -> releaseReference path value acquired)
         }
 
     member _.VerifyBuild
@@ -188,7 +264,7 @@ type DotnetService(
                     match Invocation.build root injectedHost effectiveBudgets options handle.Paths with
                     | Error error -> return abort handle error
                     | Ok invocation ->
-                        let! processResult = execute handle invocation cancellationToken
+                        let! processResult = execute handle invocation cancellationToken (fun () -> AuthorizedInvocation.timeout invocation)
 
                         match processResult with
                         | Error error -> return abort handle error
@@ -226,7 +302,7 @@ type DotnetService(
                     match Invocation.test root injectedHost effectiveBudgets options handle.Paths with
                     | Error error -> return abort handle error
                     | Ok invocation ->
-                        let! processResult = execute handle invocation cancellationToken
+                        let! processResult = execute handle invocation cancellationToken (fun () -> AuthorizedInvocation.timeout invocation)
 
                         match processResult with
                         | Error error -> return abort handle error
@@ -264,6 +340,10 @@ type DotnetService(
                 | Ok evidence ->
                     if not (File.Exists evidence.MetadataPath) || not (File.Exists evidence.ParsedEvidencePath) then
                         return Error(MissingArtifact "verification evidence artifact is missing")
+                    elif request.Kind = DetailKind.Stdout then
+                        return streamPage request evidence.Process.StdoutPath evidence.Process.StdoutBytes evidence.Process.StdoutEnded
+                    elif request.Kind = DetailKind.Stderr then
+                        return streamPage request evidence.Process.StderrPath evidence.Process.StderrBytes evidence.Process.StderrEnded
                     else
                         let! valuesResult =
                             match request.Kind with
@@ -281,6 +361,8 @@ type DotnetService(
                             | DetailKind.Output ->
                                 DetailSource.output evidence.Process.StdoutPath evidence.Process.StderrPath
                                 |> Async.StartImmediateAsTask
+                            | DetailKind.Stdout
+                            | DetailKind.Stderr -> invalidOp "stream pages are handled separately"
 
                         match valuesResult with
                         | Error error -> return Error error

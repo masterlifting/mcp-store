@@ -58,13 +58,21 @@ module ProcessRunner =
         task {
             try
                 try
-                    let bytes = Encoding.UTF8.GetBytes text
-                    do! child.StandardInput.BaseStream.WriteAsync(bytes, 0, bytes.Length, cancellationToken)
-                    do! child.StandardInput.BaseStream.FlushAsync(cancellationToken)
+                    if text = "" then
+                        return StdinOutcome.None
+                    else
+                        let bytes = Encoding.UTF8.GetBytes text
+                        do! child.StandardInput.BaseStream.WriteAsync(bytes, 0, bytes.Length, cancellationToken)
+                        do! child.StandardInput.BaseStream.FlushAsync(cancellationToken)
+                        return StdinOutcome.Written
                 with
-                | :? IOException -> ()
-                | :? ObjectDisposedException -> ()
-                | :? OperationCanceledException when cancellationToken.IsCancellationRequested -> ()
+                | :? IOException as error when
+                    (error.HResult &&& 0xffff) = 109 || (error.HResult &&& 0xffff) = 232
+                    || (not (OperatingSystem.IsWindows()) && (error.HResult &&& 0xffff) = 32) ->
+                    return StdinOutcome.ClosedEarly
+                | :? IOException -> return StdinOutcome.Failed
+                | :? ObjectDisposedException -> return StdinOutcome.Failed
+                | :? OperationCanceledException when cancellationToken.IsCancellationRequested -> return StdinOutcome.Timeout
             finally
                 try
                     child.StandardInput.Close()
@@ -82,7 +90,7 @@ module ProcessRunner =
         | :? System.ComponentModel.Win32Exception -> ()
         | :? NotSupportedException -> ()
 
-    let runWithQuotas invocation paths cancellationToken quotas (quotaCheck: unit -> Result<unit, VerificationError>) : Task<Result<CapturedProcess, VerificationError>> =
+    let runWithQuotas invocation paths cancellationToken (remaining: unit -> TimeSpan) quotas (quotaCheck: unit -> Result<unit, VerificationError>) : Task<Result<CapturedProcess, VerificationError>> =
         task {
             match AuthorizedInvocation.revalidate invocation with
             | Error error -> return Error error
@@ -103,7 +111,9 @@ module ProcessRunner =
                 let stopwatch = Stopwatch.StartNew()
                 let mutable started = false
                 let mutable streams: Task list = []
-                use timeoutSource = new CancellationTokenSource(AuthorizedInvocation.timeout invocation)
+                let timeout = max TimeSpan.Zero (remaining ())
+                use timeoutSource = new CancellationTokenSource(timeout)
+                if timeout <= TimeSpan.Zero then timeoutSource.Cancel()
                 use linkedSource =
                     CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token)
 
@@ -133,7 +143,8 @@ module ProcessRunner =
                             let inputTask = writeInput child (AuthorizedInvocation.stdin invocation) linkedSource.Token
                             streams <- (inputTask :> Task) :: streams
 
-                            let mutable status = None
+                            let mutable status =
+                                if timeoutSource.IsCancellationRequested then Some ProcessStatus.TimedOut else None
                             let mutable quotaFailure = None
                             use monitorStop = new CancellationTokenSource()
 
@@ -181,7 +192,7 @@ module ProcessRunner =
                             monitorStop.Cancel()
                             if not child.HasExited then
                                 do! child.WaitForExitAsync()
-                            do! inputTask
+                            let! stdin = inputTask
 
                             try
                                 do! quotaTask
@@ -198,7 +209,7 @@ module ProcessRunner =
                                 let stderrBytes, stderrEnded = drainResults.[1]
 
                                 if status.IsNone then
-                                    if not (stdoutEnded && stderrEnded) then
+                                    if stdin = StdinOutcome.Timeout || not (stdoutEnded && stderrEnded) then
                                         status <-
                                             Some(
                                                 if cancellationToken.IsCancellationRequested then
@@ -218,7 +229,10 @@ module ProcessRunner =
                                           StdoutPath = paths.Stdout
                                           StderrPath = paths.Stderr
                                           StdoutBytes = stdoutBytes
-                                          StderrBytes = stderrBytes }
+                                          StderrBytes = stderrBytes
+                                          StdoutEnded = stdoutEnded
+                                          StderrEnded = stderrEnded
+                                          Stdin = stdin }
                 with
                 | :? OperationCanceledException when cancellationToken.IsCancellationRequested ->
                     // Cancellation is not an operational failure, and incomplete output is discarded.
@@ -231,7 +245,10 @@ module ProcessRunner =
                               StdoutPath = paths.Stdout
                               StderrPath = paths.Stderr
                               StdoutBytes = 0L
-                              StderrBytes = 0L }
+                              StderrBytes = 0L
+                              StdoutEnded = false
+                              StderrEnded = false
+                              Stdin = StdinOutcome.Timeout }
                 | error ->
                     do! cleanup ()
                     return Error(ProcessStartFailure $"dotnet process execution failed: {error.Message}")
