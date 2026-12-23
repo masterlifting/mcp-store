@@ -97,9 +97,12 @@ the deadline produces status `failed` and keeps its exit code; a deadline or
 cancellation still produces `timeout` or `cancelled`. No partial byte count is
 reported. Runs of the same normalized `.cs` path share a lease; `.fsx` runs can
 overlap. One deadline covers the lease wait and execution. An expired lease wait
-returns `RUN_QUEUE_TIMEOUT` without starting a process or creating artifacts. Any
-run whose deadline expires after artifact allocation but before launch also
-returns `RUN_QUEUE_TIMEOUT`; it starts no process, and its artifacts are discarded.
+returns `RUN_QUEUE_TIMEOUT` without starting a process or creating artifacts. The
+deadline is checked again immediately before launch: a run whose deadline has
+expired at that check also returns `RUN_QUEUE_TIMEOUT`, starts no process, and
+its artifacts are discarded. The check and the process start are separate steps;
+a deadline that expires between them starts the process, which is terminated at
+once and reported as `timeout` with its run ID and artifacts.
 Caller cancellation during the wait propagates. A cancelled `run` request receives no response, per MCP cancellation.
 
 For run, build, and test, termination attempts a tree kill while the root is
