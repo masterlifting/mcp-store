@@ -119,7 +119,7 @@ module Budgets =
         | Some message -> $"{testCase.Name}: {message}"
         | None -> testCase.Name
 
-    let compactBuild budgets runId execution diagnostics =
+    let compactBuild budgets runId operation execution diagnostics =
         let errors =
             diagnostics
             |> List.filter (fun item -> item.Severity = DiagnosticSeverity.ErrorDiagnostic)
@@ -140,7 +140,7 @@ module Budgets =
             fit (min budgets.InitialWarnings maxTextItems) budgets.MessageMaxLength warnings
 
         { RunId = RunId.value runId
-          Status = VerificationStatus.ofProcessStatus execution.Status
+          Status = VerificationStatus.ofExecution operation execution
           ExitCode =
             match execution.Status with
             | ProcessStatus.Completed code -> Some code
@@ -185,14 +185,19 @@ module Budgets =
           TrxAvailable = available
           TrxUnavailableReason = reason }
 
-    let page budgets (request: DetailRequest) (values: string list) =
+    let validatePage budgets (request: DetailRequest) =
         let limit = request.Limit |> Option.defaultValue budgets.DetailsPageSize
 
         if request.Offset < 0 then
             Error(InvalidPagination "offset must be non-negative")
         elif limit < 1 || limit > budgets.DetailsMaxPageSize then
             Error(InvalidPagination $"limit must be between 1 and {budgets.DetailsMaxPageSize}")
-        else
+        else Ok limit
+
+    let page budgets (request: DetailRequest) (values: string list) =
+        match validatePage budgets request with
+        | Error error -> Error error
+        | Ok limit ->
             let total = List.length values
 
             let items =
@@ -208,4 +213,5 @@ module Budgets =
                   Limit = limit
                   Total = total
                   Items = items
-                  HasMore = request.Offset + items.Length < total }
+                  HasMore = request.Offset + items.Length < total
+                  Stream = None }

@@ -43,7 +43,7 @@ module private McpHost =
         """{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string","description":"Workspace-relative .NET project or solution file."},"configuration":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$","default":"Release","description":"Safe configuration name; defaults to Release."},"filter":{"type":"string","minLength":1,"maxLength":512,"description":"One controlled dotnet test filter value."},"noBuild":{"type":"boolean","default":false,"description":"Skip build; defaults to false."},"timeoutMs":{"type":"integer","minimum":100,"maximum":1800000,"default":300000,"description":"Timeout in milliseconds; defaults to five minutes."}}}"""
 
     let private detailsSchema =
-        """{"type":"object","additionalProperties":false,"required":["runId","kind"],"properties":{"runId":{"type":"string","minLength":1},"kind":{"type":"string","enum":["errors","warnings","failed-tests","output"]},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":128,"default":32}}}"""
+        """{"type":"object","additionalProperties":false,"required":["runId","kind"],"properties":{"runId":{"type":"string","minLength":1},"kind":{"type":"string","enum":["errors","warnings","failed-tests","output","stdout","stderr"]},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":128,"default":32}}}"""
 
     let private runSchema =
         """{"type":"object","additionalProperties":false,"required":["file"],"properties":{"file":{"type":"string","description":"Workspace-relative .cs or .fsx file."},"args":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":1024},"description":"Program arguments."},"stdin":{"type":"string","maxLength":65536,"description":"UTF-8 text written to standard input, then closed; empty when omitted."},"noCache":{"type":"boolean","default":false,"description":"C# only: force a rebuild."},"timeoutMs":{"type":"integer","minimum":100,"maximum":1800000,"default":180000}}}"""
@@ -78,6 +78,7 @@ module private McpHost =
         | ArtifactQuotaExceeded _ -> "ARTIFACT_QUOTA_EXCEEDED"
         | ArtifactFailure _ -> "ARTIFACT_FAILURE"
         | InternalFailure _ -> "INTERNAL_FAILURE"
+        | QueueTimeout _ -> "RUN_QUEUE_TIMEOUT"
 
     let private errorPayload code message =
         payload [ "ok", node false; "error", payload [ "code", node code; "message", node (boundedMessage message) ] ]
@@ -193,6 +194,12 @@ module private McpHost =
               "stderr", node result.Stderr
               "stdoutBytes", node result.StdoutBytes
               "stderrBytes", node result.StderrBytes
+              "stdin", node (match result.Stdin with
+                             | StdinOutcome.None -> "none"
+                             | StdinOutcome.Written -> "written"
+                             | StdinOutcome.ClosedEarly -> "closedEarly"
+                             | StdinOutcome.Failed -> "failed"
+                             | StdinOutcome.Timeout -> "timeout")
               "errorCount", node summary.ErrorCount
               "warningCount", node summary.WarningCount
               "errors", strings summary.Errors
@@ -200,15 +207,24 @@ module private McpHost =
               "detailsAvailable", node summary.DetailsAvailable ]
 
     let private detailsResult (page: DetailPage) =
-        payload
-            [ "ok", node true
-              "runId", node page.RunId
-              "kind", node (DetailKind.name page.Kind)
-              "offset", node page.Offset
-              "limit", node page.Limit
-              "total", node page.Total
-              "items", strings (page.Items |> List.map boundedMessage)
-              "hasMore", node page.HasMore ]
+        let content =
+            payload
+                [ "ok", node true
+                  "runId", node page.RunId
+                  "kind", node (DetailKind.name page.Kind)
+                  "offset", node page.Offset
+                  "limit", node page.Limit
+                  "total", node page.Total
+                  "items", strings (page.Items |> List.map boundedMessage)
+                  "hasMore", node page.HasMore ]
+        match page.Stream with
+        | Some stream ->
+            content["stream"] <- payload [ "observedBytes", node stream.ObservedBytes
+                                           "retainedBytes", node stream.RetainedBytes
+                                           "quotaTruncated", node stream.QuotaTruncated
+                                           "drainIncomplete", node stream.DrainIncomplete ]
+        | None -> ()
+        content
 
     // The SDK would report a thrown exception without the structured error contract; cancellation propagates.
     let private guarded (work: unit -> Task<CallToolResult>) : Task<CallToolResult> =
@@ -265,7 +281,7 @@ module private McpHost =
                       }))
           McpAdapter.tool<RunArguments>
               "run"
-              "Run a workspace .cs file or .fsx script in a child process."
+              "Run a workspace .cs file or .fsx script with a deadline and stdin outcome."
               runSchema
               (fun arguments cancellationToken ->
                   guarded (fun () ->
@@ -285,7 +301,7 @@ module private McpHost =
                       }))
           McpAdapter.tool<DetailsArguments>
               "details"
-              "Read one bounded page of retained evidence by opaque run ID."
+              "Read one bounded page of retained evidence or base64 stdout/stderr bytes by opaque run ID."
               detailsSchema
               (fun arguments _ ->
                   guarded (fun () ->
@@ -295,7 +311,7 @@ module private McpHost =
                           | Ok arguments when isNull arguments.RunId -> return failure (InvalidInput "runId is required")
                           | Ok arguments ->
                               match DetailKind.tryParse arguments.Kind with
-                              | None -> return failure (InvalidInput "kind must be one of: errors, warnings, failed-tests, output")
+                              | None -> return failure (InvalidInput "kind must be one of: errors, warnings, failed-tests, output, stdout, stderr")
                               | Some kind ->
                                   let! page =
                                       service.Details

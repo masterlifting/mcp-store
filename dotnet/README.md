@@ -87,13 +87,29 @@ as individual tokens, without a shell. From the workspace root the commands are
 
 Each build, test, and run child has redirected stdin. Run writes the supplied
 text as UTF-8 without a byte order mark, then closes stdin; an omitted value is
-empty. Build and test close stdin without writing. Runs of the same normalized
-absolute path are serialized within the service; other paths can run in parallel.
-Lock waiting honors cancellation and does not consume the process timeout.
-A cancelled `run` request receives no response, per MCP cancellation; a live
-child's process tree is killed. If an exited child leaves a descendant holding
-output open, the run ends at the deadline with timed-out status or on cancellation
-with cancelled status; that descendant is not killed.
+empty. Build and test close stdin without writing. The run result `stdin` is
+`none` (empty input), `written` (all bytes written and flushed), `closedEarly`
+(the pipe closed before the write completed), `failed` (any other stdin write
+failure, including a pipe closure the platform does not distinguish from other
+errors), or `timeout` (the deadline or cancellation interrupted the write).
+For `closedEarly` and `failed`, a root that exits and whose output drains within
+the deadline produces status `failed` and keeps its exit code; a deadline or
+cancellation still produces `timeout` or `cancelled`. No partial byte count is
+reported. Runs of the same normalized `.cs` path share a lease; `.fsx` runs can
+overlap. One deadline covers the lease wait and execution. An expired lease wait
+returns `RUN_QUEUE_TIMEOUT` without starting a process or creating artifacts. The
+deadline is checked again immediately before launch: a run whose deadline has
+expired at that check also returns `RUN_QUEUE_TIMEOUT`, starts no process, and
+its artifacts are discarded. The check and the process start are separate steps;
+a deadline that expires between them starts the process, which is terminated at
+once and reported as `timeout` with its run ID and artifacts.
+Caller cancellation during the wait or at the launch check starts no process and
+discards the artifacts. A cancelled `run` request receives no response, per MCP cancellation.
+
+For run, build, and test, termination attempts a tree kill while the root is
+alive. Descendants that outlive the root are best effort and may survive root
+exit. Open pipes are drained until EOF, cancellation, or the deadline; deadline
+expiration yields timeout and `drainIncomplete`.
 
 The bounded run result includes the status, exit code, duration, initial stdout
 and stderr, byte counts for output read, diagnostic counts and initial diagnostics,
@@ -102,6 +118,12 @@ Output starts with at most 8 KiB of stdout and 4 KiB of stderr and can be shorte
 further to fit the 16 KiB serialized result budget. The `details` kinds `output`,
 `errors`, and `warnings` expose retained evidence, subject to the existing artifact
 and paging quotas.
+
+The `stdout` and `stderr` details kinds expose byte-exact retained output for
+run, build, and test. Each item is base64 for up to 360 bytes. Reassemble output
+by decoding and concatenating items in offset order. The `stream` object carries
+`observedBytes`, `retainedBytes`, `quotaTruncated` (observed exceeds retained),
+and `drainIncomplete` (EOF was not reached).
 
 C# build diagnostics and program output can share stdout; program text matching
 the diagnostic format can be counted as a diagnostic. C# programs that do not

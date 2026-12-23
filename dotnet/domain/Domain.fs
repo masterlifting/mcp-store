@@ -23,6 +23,14 @@ type ProcessStatus =
     | TimedOut
     | Cancelled
 
+[<RequireQualifiedAccess>]
+type StdinOutcome =
+    | None
+    | Written
+    | ClosedEarly
+    | Failed
+    | Timeout
+
 type VerificationError =
     | InvalidInput of string
     | UnauthorizedPath of string
@@ -35,6 +43,7 @@ type VerificationError =
     | ArtifactQuotaExceeded of string
     | ArtifactFailure of string
     | InternalFailure of string
+    | QueueTimeout of string
 
 type RunId = private RunId of string
 
@@ -128,7 +137,8 @@ type CompactRunResult =
       Stdout: string
       Stderr: string
       StdoutBytes: int64
-      StderrBytes: int64 }
+      StderrBytes: int64
+      Stdin: StdinOutcome }
 
 type CompactTestResult =
     { RunId: string
@@ -147,6 +157,8 @@ type DetailKind =
     | Warnings
     | FailedTests
     | Output
+    | Stdout
+    | Stderr
 
 [<RequireQualifiedAccess>]
 module DetailKind =
@@ -154,7 +166,9 @@ module DetailKind =
         [ DetailKind.Errors
           DetailKind.Warnings
           DetailKind.FailedTests
-          DetailKind.Output ]
+          DetailKind.Output
+          DetailKind.Stdout
+          DetailKind.Stderr ]
 
     let name kind =
         match kind with
@@ -162,6 +176,8 @@ module DetailKind =
         | DetailKind.Warnings -> "warnings"
         | DetailKind.FailedTests -> "failed-tests"
         | DetailKind.Output -> "output"
+        | DetailKind.Stdout -> "stdout"
+        | DetailKind.Stderr -> "stderr"
 
     let tryParse value = all |> List.tryFind (fun kind -> name kind = value)
 
@@ -171,6 +187,12 @@ type DetailRequest =
       Offset: int
       Limit: int option }
 
+type StreamDetail =
+    { ObservedBytes: int64
+      RetainedBytes: int64
+      QuotaTruncated: bool
+      DrainIncomplete: bool }
+
 type DetailPage =
     { RunId: string
       Kind: DetailKind
@@ -178,7 +200,8 @@ type DetailPage =
       Limit: int
       Total: int
       Items: string list
-      HasMore: bool }
+      HasMore: bool
+      Stream: StreamDetail option }
 
 type CapturedProcess =
     { Status: ProcessStatus
@@ -186,7 +209,10 @@ type CapturedProcess =
       StdoutPath: string
       StderrPath: string
       StdoutBytes: int64
-      StderrBytes: int64 }
+      StderrBytes: int64
+      StdoutEnded: bool
+      StderrEnded: bool
+      Stdin: StdinOutcome }
 
 type TrxEvidence =
     | Parsed of TestCase list
@@ -218,6 +244,7 @@ module VerificationError =
         | ArtifactQuotaExceeded text -> text
         | ArtifactFailure text -> text
         | InternalFailure text -> text
+        | QueueTimeout text -> text
 
 module VerificationStatus =
     let ofProcessStatus status =
@@ -226,6 +253,12 @@ module VerificationStatus =
         | ProcessStatus.Completed _ -> VerificationStatus.Failed
         | ProcessStatus.TimedOut -> VerificationStatus.TimedOut
         | ProcessStatus.Cancelled -> VerificationStatus.Cancelled
+
+    let ofExecution operation (execution: CapturedProcess) =
+        match operation, execution.Status, execution.Stdin with
+        | VerificationOperation.Run, ProcessStatus.Completed _, (StdinOutcome.ClosedEarly | StdinOutcome.Failed) ->
+            VerificationStatus.Failed
+        | _ -> ofProcessStatus execution.Status
 
 module TestCounts =
     let empty =
