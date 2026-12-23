@@ -103,7 +103,8 @@ expired at that check also returns `RUN_QUEUE_TIMEOUT`, starts no process, and
 its artifacts are discarded. The check and the process start are separate steps;
 a deadline that expires between them starts the process, which is terminated at
 once and reported as `timeout` with its run ID and artifacts.
-Caller cancellation during the wait propagates. A cancelled `run` request receives no response, per MCP cancellation.
+Caller cancellation during the wait or at the launch check starts no process and
+discards the artifacts. A cancelled `run` request receives no response, per MCP cancellation.
 
 For run, build, and test, termination attempts a tree kill while the root is
 alive. Descendants that outlive the root are best effort and may survive root

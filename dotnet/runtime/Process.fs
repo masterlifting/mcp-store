@@ -131,6 +131,8 @@ module ProcessRunner =
                 try
                     match AuthorizedInvocation.revalidate invocation with
                     | Error error -> return Error error
+                    | Ok() when Option.isSome queueTimeout && cancellationToken.IsCancellationRequested ->
+                        return Error(ProcessStartFailure "run cancelled before process launch")
                     | Ok() when Option.isSome queueTimeout && remaining () <= TimeSpan.Zero ->
                         return Error queueTimeout.Value
                     | Ok() ->
@@ -144,6 +146,9 @@ module ProcessRunner =
                             streams <- (stderrTask :> Task) :: streams
                             let inputTask = writeInput child (AuthorizedInvocation.stdin invocation) linkedSource.Token
                             streams <- (inputTask :> Task) :: streams
+
+                            if Option.isSome queueTimeout && remaining () <= TimeSpan.Zero then
+                                timeoutSource.Cancel()
 
                             let mutable status =
                                 if timeoutSource.IsCancellationRequested then Some ProcessStatus.TimedOut else None
