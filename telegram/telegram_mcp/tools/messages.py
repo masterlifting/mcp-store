@@ -365,9 +365,16 @@ def _validate_numeric_chat_id(chat_id: int) -> Optional[str]:
 
 
 def _validate_canonical_chat_id(chat_id: int) -> Optional[str]:
-    """Require an unambiguous marked group/channel ID for bounded operations."""
+    """Require a marked group/channel ID."""
     if isinstance(chat_id, bool) or not isinstance(chat_id, int) or not -(2**63) <= chat_id < 0:
         return "chat_id must be a canonical marked negative integer."
+    return None
+
+
+def _validate_canonical_chat_level_id(chat_id: int) -> Optional[str]:
+    """Accept a non-zero marked user, group or channel ID."""
+    if _validate_numeric_chat_id(chat_id):
+        return "chat_id must be a non-zero canonical marked integer."
     return None
 
 
@@ -444,8 +451,8 @@ async def _get_chat_read_watermark(cl, entity):
 @mcp.tool(annotations=ToolAnnotations(title="Get Chat Review State", readOnlyHint=True))
 @with_account(readonly=True)
 async def get_chat_review_state(chat_id: int, account: Optional[str] = None) -> str:
-    """Read exact ordinary-chat bounds and authenticated account identity."""
-    error = _validate_canonical_chat_id(chat_id)
+    """Read exact chat bounds for a marked user, group or channel ID."""
+    error = _validate_canonical_chat_level_id(chat_id)
     if error:
         return error
     try:
@@ -533,8 +540,12 @@ async def get_message_text_chunk(
     topic_id: Optional[int] = None,
     account: Optional[str] = None,
 ) -> str:
-    """Return a bounded sanitized text fragment from an exact message."""
-    error = _validate_canonical_chat_id(chat_id)
+    """Return a bounded text fragment; topic IDs require a marked group/channel ID."""
+    error = (
+        _validate_canonical_chat_id(chat_id)
+        if topic_id is not None
+        else _validate_canonical_chat_level_id(chat_id)
+    )
     if error:
         return error
     if (
@@ -630,8 +641,8 @@ async def get_messages_in_range(
     through_message_id: int,
     account: Optional[str] = None,
 ) -> str:
-    """Retrieve every message in the frozen interval ``(after_message_id, through_message_id]``."""
-    chat_validation_error = _validate_canonical_chat_id(chat_id)
+    """Retrieve ``(after_message_id, through_message_id]`` for a marked user, group or channel ID."""
+    chat_validation_error = _validate_canonical_chat_level_id(chat_id)
     if chat_validation_error:
         return chat_validation_error
     validation_error = _validate_frozen_message_range(after_message_id, through_message_id)
@@ -1912,8 +1923,8 @@ async def mark_as_read(chat_id: int, account: Optional[str] = None) -> str:
 async def mark_read_through(
     chat_id: int, through_message_id: int, account: Optional[str] = None
 ) -> str:
-    """Mark messages in a chat as read through the supplied message ID."""
-    chat_validation_error = _validate_canonical_chat_id(chat_id)
+    """Mark a user, group or channel chat as read through the supplied message ID."""
+    chat_validation_error = _validate_canonical_chat_level_id(chat_id)
     if chat_validation_error:
         return chat_validation_error
     if (
