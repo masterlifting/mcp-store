@@ -119,7 +119,7 @@ module Budgets =
         | Some message -> $"{testCase.Name}: {message}"
         | None -> testCase.Name
 
-    let compactBuild budgets runId execution diagnostics =
+    let compactBuild budgets runId operation execution diagnostics =
         let errors =
             diagnostics
             |> List.filter (fun item -> item.Severity = DiagnosticSeverity.ErrorDiagnostic)
@@ -140,7 +140,7 @@ module Budgets =
             fit (min budgets.InitialWarnings maxTextItems) budgets.MessageMaxLength warnings
 
         { RunId = RunId.value runId
-          Status = VerificationStatus.ofProcessStatus execution.Status
+          Status = VerificationStatus.ofExecution operation execution
           ExitCode =
             match execution.Status with
             | ProcessStatus.Completed code -> Some code

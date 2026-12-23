@@ -311,7 +311,7 @@ module ArtifactFiles =
             try
                 let metadata =
                     {| operation = evidence.Operation.ToString().ToLowerInvariant()
-                       status = VerificationStatus.ofProcessStatus evidence.Process.Status |> string
+                       status = VerificationStatus.ofExecution evidence.Operation evidence.Process |> string
                        exitCode =
                         match evidence.Process.Status with
                         | ProcessStatus.Completed code -> Some code

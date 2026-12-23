@@ -254,6 +254,12 @@ module VerificationStatus =
         | ProcessStatus.TimedOut -> VerificationStatus.TimedOut
         | ProcessStatus.Cancelled -> VerificationStatus.Cancelled
 
+    let ofExecution operation (execution: CapturedProcess) =
+        match operation, execution.Status, execution.Stdin with
+        | VerificationOperation.Run, ProcessStatus.Completed _, (StdinOutcome.ClosedEarly | StdinOutcome.Failed) ->
+            VerificationStatus.Failed
+        | _ -> ofProcessStatus execution.Status
+
 module TestCounts =
     let empty =
         { Total = 0

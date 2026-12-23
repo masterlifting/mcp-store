@@ -145,10 +145,10 @@ type DotnetService(
         registry.Abort handle
         Error error
 
-    let execute handle invocation cancellationToken timeout =
+    let execute handle invocation cancellationToken timeout queueTimeout =
         task {
             let! processResult =
-                ProcessRunner.runWithQuotas invocation handle.Paths cancellationToken timeout Budgets.DefaultArtifactQuotas (fun () -> registry.CheckQuota handle)
+                ProcessRunner.runWithQuotas invocation handle.Paths cancellationToken timeout queueTimeout Budgets.DefaultArtifactQuotas (fun () -> registry.CheckQuota handle)
             match processResult with
             | Error error -> return Error error
             | Ok execution ->
@@ -229,7 +229,8 @@ type DotnetService(
                             match Invocation.run root injectedHost effectiveBudgets options handle.Paths with
                             | Error error -> return abort handle error
                             | Ok invocation ->
-                                let! processResult = execute handle invocation cancellationToken remaining
+                                let queueTimeout = QueueTimeout $"run deadline expired before process launch, timeoutMs {int64 timeout.TotalMilliseconds}"
+                                let! processResult = execute handle invocation cancellationToken remaining (Some queueTimeout)
                                 match processResult with
                                 | Error error -> return abort handle error
                                 | Ok(execution, stdout, stderr) ->
@@ -239,7 +240,7 @@ type DotnetService(
                                     | Error error -> return abort handle error
                                     | Ok() ->
                                         return Ok
-                                            { Summary = Budgets.compactBuild effectiveBudgets handle.RunId execution diagnostics
+                                            { Summary = Budgets.compactBuild effectiveBudgets handle.RunId VerificationOperation.Run execution diagnostics
                                               Stdout = prefixBytes 8192 stdout
                                               Stderr = prefixBytes 4096 stderr
                                               StdoutBytes = execution.StdoutBytes
@@ -264,7 +265,7 @@ type DotnetService(
                     match Invocation.build root injectedHost effectiveBudgets options handle.Paths with
                     | Error error -> return abort handle error
                     | Ok invocation ->
-                        let! processResult = execute handle invocation cancellationToken (fun () -> AuthorizedInvocation.timeout invocation)
+                        let! processResult = execute handle invocation cancellationToken (fun () -> AuthorizedInvocation.timeout invocation) None
 
                         match processResult with
                         | Error error -> return abort handle error
@@ -282,6 +283,7 @@ type DotnetService(
                                         Budgets.compactBuild
                                             effectiveBudgets
                                             handle.RunId
+                                            VerificationOperation.Build
                                             processExecution
                                             diagnostics
                                     )
@@ -302,7 +304,7 @@ type DotnetService(
                     match Invocation.test root injectedHost effectiveBudgets options handle.Paths with
                     | Error error -> return abort handle error
                     | Ok invocation ->
-                        let! processResult = execute handle invocation cancellationToken (fun () -> AuthorizedInvocation.timeout invocation)
+                        let! processResult = execute handle invocation cancellationToken (fun () -> AuthorizedInvocation.timeout invocation) None
 
                         match processResult with
                         | Error error -> return abort handle error

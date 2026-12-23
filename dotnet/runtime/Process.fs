@@ -90,7 +90,7 @@ module ProcessRunner =
         | :? System.ComponentModel.Win32Exception -> ()
         | :? NotSupportedException -> ()
 
-    let runWithQuotas invocation paths cancellationToken (remaining: unit -> TimeSpan) quotas (quotaCheck: unit -> Result<unit, VerificationError>) : Task<Result<CapturedProcess, VerificationError>> =
+    let runWithQuotas invocation paths cancellationToken (remaining: unit -> TimeSpan) queueTimeout quotas (quotaCheck: unit -> Result<unit, VerificationError>) : Task<Result<CapturedProcess, VerificationError>> =
         task {
             match AuthorizedInvocation.revalidate invocation with
             | Error error -> return Error error
@@ -131,6 +131,8 @@ module ProcessRunner =
                 try
                     match AuthorizedInvocation.revalidate invocation with
                     | Error error -> return Error error
+                    | Ok() when Option.isSome queueTimeout && remaining () <= TimeSpan.Zero ->
+                        return Error queueTimeout.Value
                     | Ok() ->
                         if not (child.Start()) then
                             return Error(ProcessStartFailure "dotnet process could not be started")

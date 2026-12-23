@@ -91,17 +91,21 @@ empty. Build and test close stdin without writing. The run result `stdin` is
 `none` (empty input), `written` (all bytes written and flushed), `closedEarly`
 (the pipe closed before the write completed), `failed` (any other stdin write
 failure, including a pipe closure the platform does not distinguish from other
-errors), or `timeout` (the deadline or cancellation interrupted the write); no
-partial byte count is reported. Runs of the same
-normalized `.cs` path share a lease; `.fsx` runs can overlap. One deadline covers
-the lease wait and execution. An expired lease wait returns `RUN_QUEUE_TIMEOUT`
-without starting a process or creating artifacts. Caller cancellation during the
-wait propagates. A cancelled `run` request receives no response, per MCP cancellation.
+errors), or `timeout` (the deadline or cancellation interrupted the write).
+For `closedEarly` and `failed`, a root that exits and whose output drains within
+the deadline produces status `failed` and keeps its exit code; a deadline or
+cancellation still produces `timeout` or `cancelled`. No partial byte count is
+reported. Runs of the same normalized `.cs` path share a lease; `.fsx` runs can
+overlap. One deadline covers the lease wait and execution. An expired lease wait
+returns `RUN_QUEUE_TIMEOUT` without starting a process or creating artifacts. Any
+run whose deadline expires after artifact allocation but before launch also
+returns `RUN_QUEUE_TIMEOUT`; it starts no process, and its artifacts are discarded.
+Caller cancellation during the wait propagates. A cancelled `run` request receives no response, per MCP cancellation.
 
-For run, build, and test, termination kills the process tree while the root is
+For run, build, and test, termination attempts a tree kill while the root is
 alive. Descendants that outlive the root are best effort and may survive root
-exit. A descendant holding stdout or stderr open keeps the call open until it
-exits or the deadline; deadline expiration yields timeout and `drainIncomplete`.
+exit. Open pipes are drained until EOF, cancellation, or the deadline; deadline
+expiration yields timeout and `drainIncomplete`.
 
 The bounded run result includes the status, exit code, duration, initial stdout
 and stderr, byte counts for output read, diagnostic counts and initial diagnostics,
