@@ -337,22 +337,23 @@ module private Host =
                                     staged <- values
                                     let budgetLeft () = max TimeSpan.Zero (TimeSpan.FromMilliseconds(float timeout) - clock.Elapsed)
                                     let nativeRunAs = if runAs = "system" then "System" else "ExistingLogin"
+                                    let interrupted () = if token.IsCancellationRequested then Cancelled else TimedOut
+                                    let ended () = linked.IsCancellationRequested || budgetLeft () = TimeSpan.Zero
                                     let! shared =
                                         task {
                                             if values.IsEmpty then
                                                 return Exited(0, "", "")
+                                            elif ended () then
+                                                return Cancelled
                                             else
                                                 return!
                                                     Sandbox.share guest.Id (Path.Combine(Sandbox.inputPath guest.Id, name)) (Vm.guestInPath + @"\" + name) (budgetLeft ()) linked.Token
                                         }
                                     match shared with
+                                    | _ when ended () -> result <- interrupted ()
                                     | Exited(0, _, _) ->
-                                        let remaining = budgetLeft ()
-                                        if remaining > TimeSpan.Zero && not linked.IsCancellationRequested then
-                                            let! execution = Sandbox.exec guest.Id (Some Vm.guestOutPath) (Vm.command name args.Command) nativeRunAs remaining linked.Token
-                                            result <- if execution = Cancelled && not token.IsCancellationRequested then TimedOut else execution
-                                        elif token.IsCancellationRequested then
-                                            result <- Cancelled
+                                        let! execution = Sandbox.exec guest.Id (Some Vm.guestOutPath) (Vm.command name args.Command) nativeRunAs (budgetLeft ()) linked.Token
+                                        result <- if execution = Cancelled && not token.IsCancellationRequested then TimedOut else execution
                                     | Exited(code, _, error) -> stagingError <- Some(NativeFailed $"wsb share failed with exit code {code}: {error}")
                                     | StartFailed message -> stagingError <- Some(PrerequisiteMissing message)
                                     | TimedOut -> result <- TimedOut
