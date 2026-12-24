@@ -9,7 +9,7 @@ open System.Threading
 open System.Threading.Tasks
 
 module private DetailSource =
-    let diagnosticValues severity diagnostics =
+    let diagnosticValues severity (diagnostics: Diagnostic list) =
         diagnostics
         |> List.filter (fun item -> item.Severity = severity)
         |> List.map Budgets.diagnosticText
@@ -126,13 +126,14 @@ type DotnetService(
             | _, Error error -> return Error error
         }
 
-    let complete handle execution operation diagnostics tests =
+    let complete handle execution operation diagnostics tests analysis =
         task {
             let evidence =
                 { Operation = operation
                   Process = execution
                   Diagnostics = diagnostics
                   Tests = tests
+                  Analysis = analysis
                   MetadataPath = handle.Paths.Metadata
                   ParsedEvidencePath = handle.Paths.ParsedEvidence }
 
@@ -144,6 +145,13 @@ type DotnetService(
     let abort handle error =
         registry.Abort handle
         Error error
+
+    let analysisArtifactError error =
+        match error with
+        | ArtifactFailure _ -> ArtifactFailure "analysis artifact operation failed"
+        | MissingArtifact _ -> MissingArtifact "analysis artifact could not be read"
+        | ProcessStartFailure _ -> ProcessStartFailure "analysis process or capture failed"
+        | _ -> error
 
     let execute handle invocation cancellationToken timeout queueTimeout =
         task {
@@ -188,7 +196,8 @@ type DotnetService(
                       Items = items
                       HasMore = int64 request.Offset + int64 items.Length < int64 total
                       Stream = Some { ObservedBytes = observed; RetainedBytes = retained
-                                      QuotaTruncated = observed > retained; DrainIncomplete = not ended } }
+                                      QuotaTruncated = observed > retained; DrainIncomplete = not ended }
+                      Analysis = None }
             with
             | :? IOException as error -> Error(MissingArtifact $"captured output artifact could not be read: {error.Message}")
             | :? UnauthorizedAccessException as error -> Error(MissingArtifact $"captured output artifact could not be read: {error.Message}")
@@ -235,7 +244,7 @@ type DotnetService(
                                 | Error error -> return abort handle error
                                 | Ok(execution, stdout, stderr) ->
                                     let diagnostics = Parsers.buildDiagnostics stdout stderr
-                                    let! completion = complete handle execution VerificationOperation.Run diagnostics None
+                                    let! completion = complete handle execution VerificationOperation.Run diagnostics None None
                                     match completion with
                                     | Error error -> return abort handle error
                                     | Ok() ->
@@ -273,7 +282,7 @@ type DotnetService(
                             let diagnostics = Parsers.buildDiagnostics stdout stderr
 
                             let! completion =
-                                complete handle processExecution VerificationOperation.Build diagnostics None
+                                complete handle processExecution VerificationOperation.Build diagnostics None None
 
                             match completion with
                             | Error error -> return abort handle error
@@ -287,6 +296,118 @@ type DotnetService(
                                             processExecution
                                             diagnostics
                                     )
+        }
+
+    member _.VerifyAnalyze
+        (options: AnalyzeOptions, ?cancellationToken: CancellationToken)
+        : Task<Result<CompactAnalyzeResult, VerificationError>> =
+        task {
+            let stopwatch = Stopwatch.StartNew()
+            let cancellationToken = cancellationToken |> Option.defaultValue CancellationToken.None
+            let emptyEvidence reason : AnalysisEvidence =
+                { Verdict = AnalysisVerdict.Inconclusive reason
+                  ErrorCount = 0
+                  WarningCount = 0
+                  ObservedFindings = 0
+                  Findings = []
+                  Coverage = { Observed = 0; Skipped = 0; Unknown = 0; Entries = [] } }
+            let quotaResult reason : CompactAnalyzeResult =
+                { RunId = None
+                  Status = VerificationStatus.InfrastructureFailure
+                  ExitCode = None
+                  DurationMs = stopwatch.ElapsedMilliseconds
+                  Verdict = AnalysisVerdict.Inconclusive reason
+                  ErrorCount = 0
+                  WarningCount = 0
+                  ObservedFindings = 0
+                  RetainedFindings = 0
+                  Coverage = { Observed = 0; Skipped = 0; Unknown = 0; Entries = [] }
+                  Findings = []
+                  DetailsAvailable = false }
+            match Invocation.analyze root injectedHost effectiveBudgets options emptyPaths with
+            | Error error -> return Error error
+            | Ok initial ->
+                let path = AuthorizedInvocation.target initial
+                let timeout = AuthorizedInvocation.timeout initial
+                let remaining () = timeout - stopwatch.Elapsed
+                let lease =
+                    path
+                    |> Option.filter (fun value -> String.Equals(Path.GetExtension value, ".cs", StringComparison.OrdinalIgnoreCase))
+                    |> Option.map (fun value -> value, acquireReference value)
+                let mutable acquired = false
+                try
+                    let! entered =
+                        task {
+                            match lease with
+                            | None -> return true
+                            | Some(_, value) ->
+                                let wait = remaining ()
+                                if wait <= TimeSpan.Zero then return false
+                                else return! value.Gate.WaitAsync(wait, cancellationToken)
+                        }
+                    acquired <- entered && lease.IsSome
+                    cancellationToken.ThrowIfCancellationRequested()
+                    if lease.IsSome && (not entered || remaining () <= TimeSpan.Zero) then
+                        return Error(QueueTimeout $"analyze queue wait exceeded timeoutMs {int64 timeout.TotalMilliseconds}")
+                    else
+                        match registry.Start VerificationOperation.Analyze with
+                        | Error error -> return Error(analysisArtifactError error)
+                        | Ok handle ->
+                            let mutable completed = false
+                            try
+                                match Invocation.analyze root injectedHost effectiveBudgets options handle.Paths with
+                                | Error error -> return Error error
+                                | Ok invocation ->
+                                    let queueTimeout = QueueTimeout $"analyze deadline expired before process launch, timeoutMs {int64 timeout.TotalMilliseconds}"
+                                    let! processResult = execute handle invocation cancellationToken remaining (Some queueTimeout)
+                                    match processResult with
+                                    | Error(ArtifactQuotaExceeded message) -> return Ok(quotaResult message)
+                                    | Error error -> return Error(analysisArtifactError error)
+                                    | Ok(execution, stdout, stderr) ->
+                                        let! analysis, overrideStatus =
+                                            task {
+                                                match execution.Status with
+                                                | ProcessStatus.TimedOut -> return emptyEvidence "build timed out", None
+                                                | ProcessStatus.Cancelled -> return emptyEvidence "build was cancelled", None
+                                                | ProcessStatus.Completed exitCode ->
+                                                    let time = remaining ()
+                                                    if time <= TimeSpan.Zero then
+                                                        return emptyEvidence "binlog replay exceeded the deadline", Some VerificationStatus.TimedOut
+                                                    else
+                                                        use linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+                                                        linked.CancelAfter(time)
+                                                        try
+                                                            let isSolution =
+                                                                path |> Option.exists (fun value ->
+                                                                    let extension = Path.GetExtension value
+                                                                    String.Equals(extension, ".sln", StringComparison.OrdinalIgnoreCase)
+                                                                    || String.Equals(extension, ".slnx", StringComparison.OrdinalIgnoreCase))
+                                                            let! value = Task.Run(fun () -> Binlog.analyze root handle.Paths.Binlog Budgets.DefaultArtifactQuotas.MaxBinlogBytes isSolution linked.Token)
+                                                            linked.Token.ThrowIfCancellationRequested()
+                                                            let value =
+                                                                if exitCode <> 0 && value.Verdict = AnalysisVerdict.Clean then
+                                                                    { value with Verdict = AnalysisVerdict.Inconclusive "build exited unsuccessfully without a logged diagnostic" }
+                                                                else value
+                                                            return value, None
+                                                        with :? OperationCanceledException ->
+                                                            if cancellationToken.IsCancellationRequested then
+                                                                return emptyEvidence "binlog replay was cancelled", Some VerificationStatus.Cancelled
+                                                            else
+                                                                return emptyEvidence "binlog replay exceeded the deadline", Some VerificationStatus.TimedOut
+                                            }
+                                        let diagnostics = Parsers.buildDiagnostics stdout stderr
+                                        let! completion = complete handle execution VerificationOperation.Analyze diagnostics None (Some analysis)
+                                        match completion with
+                                        | Error(ArtifactQuotaExceeded message) -> return Ok(quotaResult message)
+                                        | Error error -> return Error(analysisArtifactError error)
+                                        | Ok() ->
+                                            completed <- true
+                                            let compact = Budgets.compactAnalyze effectiveBudgets (Some handle.RunId) execution analysis
+                                            return Ok { compact with Status = overrideStatus |> Option.defaultValue compact.Status }
+                            finally
+                                if not completed then registry.Abort handle
+                finally
+                    lease |> Option.iter (fun (value, reference) -> releaseReference value reference acquired)
         }
 
     member _.VerifyTest
@@ -317,8 +438,9 @@ type DotnetService(
                                     handle
                                     processExecution
                                     VerificationOperation.Test
-                                    diagnostics
-                                    (Some evidence)
+                                     diagnostics
+                                     (Some evidence)
+                                     None
 
                             match completion with
                             | Error error -> return abort handle error
@@ -343,9 +465,19 @@ type DotnetService(
                     if not (File.Exists evidence.MetadataPath) || not (File.Exists evidence.ParsedEvidencePath) then
                         return Error(MissingArtifact "verification evidence artifact is missing")
                     elif request.Kind = DetailKind.Stdout then
-                        return streamPage request evidence.Process.StdoutPath evidence.Process.StdoutBytes evidence.Process.StdoutEnded
+                        let result = streamPage request evidence.Process.StdoutPath evidence.Process.StdoutBytes evidence.Process.StdoutEnded
+                        return if evidence.Operation = VerificationOperation.Analyze then Result.mapError analysisArtifactError result else result
                     elif request.Kind = DetailKind.Stderr then
-                        return streamPage request evidence.Process.StderrPath evidence.Process.StderrBytes evidence.Process.StderrEnded
+                        let result = streamPage request evidence.Process.StderrPath evidence.Process.StderrBytes evidence.Process.StderrEnded
+                        return if evidence.Operation = VerificationOperation.Analyze then Result.mapError analysisArtifactError result else result
+                    elif request.Kind = DetailKind.Analysis then
+                        match evidence.Analysis with
+                        | None -> return Error(UnsupportedDetailKind "analysis details are available only for analyze runs")
+                        | Some analysis ->
+                            let values =
+                                (analysis.Coverage.Entries |> List.map AnalysisEntry.Coverage)
+                                @ (analysis.Findings |> List.map AnalysisEntry.Finding)
+                            return Budgets.analysisPage effectiveBudgets request values
                     else
                         let! valuesResult =
                             match request.Kind with
@@ -363,11 +495,13 @@ type DotnetService(
                             | DetailKind.Output ->
                                 DetailSource.output evidence.Process.StdoutPath evidence.Process.StderrPath
                                 |> Async.StartImmediateAsTask
+                            | DetailKind.Analysis -> invalidOp "analysis pages are handled separately"
                             | DetailKind.Stdout
                             | DetailKind.Stderr -> invalidOp "stream pages are handled separately"
 
                         match valuesResult with
-                        | Error error -> return Error error
+                        | Error error ->
+                            return Error(if evidence.Operation = VerificationOperation.Analyze then analysisArtifactError error else error)
                         | Ok values -> return Budgets.page effectiveBudgets request values
         }
 

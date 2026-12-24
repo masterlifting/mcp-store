@@ -1,14 +1,18 @@
 {
   "componentId": "dotnet",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "entryDll": "Mcp.Dotnet.dll",
   "publishedFiles": [
     "FSharp.Core.dll",
     "Mcp.Dotnet.deps.json",
     "Mcp.Dotnet.dll",
     "Mcp.Dotnet.runtimeconfig.json",
+    "Microsoft.Build.Framework.dll",
+    "Microsoft.Build.Utilities.Core.dll",
     "Microsoft.Extensions.AI.Abstractions.dll",
-    "ModelContextProtocol.Core.dll"
+    "Microsoft.NET.StringTools.dll",
+    "ModelContextProtocol.Core.dll",
+    "StructuredLogger.dll"
   ],
   "launchKind": "dotnet-exec",
   "launchArguments": [
