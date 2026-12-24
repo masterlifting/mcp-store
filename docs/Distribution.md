@@ -37,6 +37,7 @@ each component's release configuration owns its launch descriptor.
 | --- | --- | --- |
 | [Dotnet](../dotnet/README.md) | `dotnet-exec` | `dotnetHost`, `artifactRoot` |
 | [Workflow](../workflow/README.md) | `dotnet-exec` | `profilesDirectory` |
+| [Vm](../vm/README.md) | `dotnet-exec` | None |
 | [Resolver](../infrastructure/resolver/README.md) | `dotnet-cli` | None |
 
 Direct Workflow execution may omit its profiles-directory flag; Resolver

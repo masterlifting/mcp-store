@@ -221,7 +221,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "dotnet producer build failed (exit $LASTEXITCODE)" }
           dotnet build workflow/Workflow.fsproj -c Release
           if ($LASTEXITCODE -ne 0) { throw "workflow producer build failed (exit $LASTEXITCODE)" }
-          # The resolver is the shared install and launch boundary for both producers, so a build break must fail before publication.
+          dotnet build vm/Vm.fsproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw "vm producer build failed (exit $LASTEXITCODE)" }
+          # The resolver is the shared install and launch boundary for the producers, so a build break must fail before publication.
           dotnet build infrastructure/resolver/Resolver.fsproj -c Release
           if ($LASTEXITCODE -ne 0) { throw "resolver build failed (exit $LASTEXITCODE)" }
 
@@ -244,6 +246,9 @@ jobs:
       candidateArtifactId_workflow: ${{ steps.upload_workflow.outputs.artifact-id }}
       candidateArtifactDigest_workflow: ${{ steps.upload_workflow.outputs.artifact-digest }}
       candidateArchiveName_workflow: ${{ steps.prepare.outputs.archiveName_workflow }}
+      candidateArtifactId_vm: ${{ steps.upload_vm.outputs.artifact-id }}
+      candidateArtifactDigest_vm: ${{ steps.upload_vm.outputs.artifact-digest }}
+      candidateArchiveName_vm: ${{ steps.prepare.outputs.archiveName_vm }}
       candidateArtifactId_resolver: ${{ steps.upload_resolver.outputs.artifact-id }}
       candidateArtifactDigest_resolver: ${{ steps.upload_resolver.outputs.artifact-digest }}
       candidateArchiveName_resolver: ${{ steps.prepare.outputs.archiveName_resolver }}
@@ -285,6 +290,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "dotnet producer build failed (exit $LASTEXITCODE)" }
           dotnet build workflow/Workflow.fsproj -c Release
           if ($LASTEXITCODE -ne 0) { throw "workflow producer build failed (exit $LASTEXITCODE)" }
+          dotnet build vm/Vm.fsproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw "vm producer build failed (exit $LASTEXITCODE)" }
 
       - name: prepare each enrolled candidate from its canonical policy
         id: prepare
@@ -378,6 +385,16 @@ jobs:
             ${{ env.CANDIDATE_ROOT }}/workflow/distribution.json
           if-no-files-found: error
 
+      - name: upload the vm candidate transport
+        id: upload_vm
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-candidate-vm
+          path: |
+            ${{ env.CANDIDATE_ROOT }}/vm/${{ env.CANDIDATE_ARCHIVE_NAME_VM }}
+            ${{ env.CANDIDATE_ROOT }}/vm/distribution.json
+          if-no-files-found: error
+
       - name: upload the resolver candidate transport
         id: upload_resolver
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -403,7 +420,7 @@ jobs:
     permissions:
       contents: write
       actions: read
-    # Both components publish sequentially inside this one job, and a pending run is never replaced.
+    # Components publish sequentially inside this one job, and a pending run is never replaced.
     concurrency:
       group: release-publication
       cancel-in-progress: false
@@ -438,6 +455,7 @@ jobs:
           RUNTIME_ARTIFACT_ID: ${{ needs.publisher.outputs.runtimeArtifactId }}
           CANDIDATE_ARTIFACT_ID_DOTNET: ${{ needs.preparation.outputs.candidateArtifactId_dotnet }}
           CANDIDATE_ARTIFACT_ID_WORKFLOW: ${{ needs.preparation.outputs.candidateArtifactId_workflow }}
+          CANDIDATE_ARTIFACT_ID_VM: ${{ needs.preparation.outputs.candidateArtifactId_vm }}
           CANDIDATE_ARTIFACT_ID_RESOLVER: ${{ needs.preparation.outputs.candidateArtifactId_resolver }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -451,8 +469,9 @@ jobs:
           Assert-ArtifactId "publisher runtime" $env:RUNTIME_ARTIFACT_ID
           Assert-ArtifactId "dotnet candidate" $env:CANDIDATE_ARTIFACT_ID_DOTNET
           Assert-ArtifactId "workflow candidate" $env:CANDIDATE_ARTIFACT_ID_WORKFLOW
+          Assert-ArtifactId "vm candidate" $env:CANDIDATE_ARTIFACT_ID_VM
           Assert-ArtifactId "resolver candidate" $env:CANDIDATE_ARTIFACT_ID_RESOLVER
-          Write-Host "validated the four declared artifact ids before any transfer"
+          Write-Host "validated the five declared artifact ids before any transfer"
 
       - name: download the declared publisher runtime transport
         id: downloadPublisher
@@ -481,6 +500,13 @@ jobs:
           # The exact numeric artifact id from this run; a single id extracts directly into the path below.
           artifact-ids: ${{ needs.preparation.outputs.candidateArtifactId_workflow }}
           path: ${{ runner.temp }}/candidate-workflow
+
+      - name: download the declared vm candidate transport
+        id: downloadCandidateVm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.preparation.outputs.candidateArtifactId_vm }}
+          path: ${{ runner.temp }}/candidate-vm
 
       - name: download the declared resolver candidate transport
         id: downloadCandidateResolver

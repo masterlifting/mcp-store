@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Mcp.Vm</AssemblyName>
+    <RootNamespace>Mcp.Vm</RootNamespace>
+    <OutputType>Exe</OutputType>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <DebugType>None</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+  <Import Project="../infrastructure/mcp/Adapter.props" />
+  <ItemGroup>
+    <Compile Include="domain/Vm.fs" />
+    <Compile Include="runtime/Sandbox.fs" />
+    <Compile Include="../infrastructure/mcp/Adapter.fs" />
+    <Compile Include="protocol/Host.fs" />
+  </ItemGroup>
+</Project>

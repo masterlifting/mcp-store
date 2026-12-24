@@ -87,7 +87,7 @@ Related current contracts:
 ## 3. Participants, policy, and candidate input
 
 - `infrastructure/release/Participants.json` is a closed enrollment roster of
-  `dotnet`, `workflow`, and `resolver`, in that order. It carries component IDs
+  `dotnet`, `workflow`, `vm`, and `resolver`, in that order. It carries component IDs
   and canonical config paths only; policy values such as `launchKind` come from
   each component's config.
 - The transaction is harness-independent: it consumes only producer source,
@@ -196,7 +196,7 @@ Additional requirements:
   non-draft, non-immutable release before its first publication. An immutable
   container setting is an incompatible, fail-closed condition.
 - The release workflow does not mutate any consumer repository.
-- Component releases use the fixed `dotnet`, `workflow`, and `resolver` tags,
+- Component releases use the fixed `dotnet`, `workflow`, `vm`, and `resolver` tags,
   and assets keep the `vX.Y.Z.zip` name form. An existing tag is never moved,
   rewritten, or used as a mutable asset pointer; the tag model is not
   redesigned.
@@ -234,11 +234,11 @@ Additional requirements:
 
 Current automated verification (package and static checks, plus the bounded Resolver smoke):
 
-- Builds: `dotnet/Dotnet.fsproj`, `workflow/Workflow.fsproj`,
+- Builds: `dotnet/Dotnet.fsproj`, `workflow/Workflow.fsproj`, `vm/Vm.fsproj`,
   `infrastructure/resolver/Resolver.fsproj`, and
   `infrastructure/release/Release.fsproj`, all in Release.
 - Package gates: `dotnet/tests/distribution/Run.fsx`,
-  `workflow/tests/distribution/Run.fsx`, and
+  `workflow/tests/distribution/Run.fsx`, `vm/tests/distribution/Run.fsx`, and
   `infrastructure/resolver/tests/distribution/Run.fsx`. They read the freshly
   built and pinned `dist` and verify the archive, manifest, pin, and byte
   contracts; they neither build nor regenerate anything and are not behavioral

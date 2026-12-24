@@ -20,7 +20,7 @@ Flags:
 
 - `-r | --repo-root <path>`: explicit repository root. When omitted, the
   analyzer anchors the default root at `AppContext.BaseDirectory` and walks
-  upward until a sibling `infrastructure/`, `dotnet/`, or `workflow/` is
+  upward until a sibling `infrastructure/`, `dotnet/`, `workflow/`, or `vm/` is
   found, so resolution is independent of the caller's current working
   directory.
 
@@ -85,12 +85,13 @@ unrecognized value.
 
 ## Discovery
 
-Discovery walks four roots by default:
+Discovery walks five roots by default:
 
 - the repository root itself,
 - `infrastructure/`,
 - `dotnet/`,
-- `workflow/`.
+- `workflow/`,
+- `vm/`.
 
 Within each root, `*.fsx` files are enumerated recursively. The repository-root
 walk also reaches other subdirectories unless excluded. The directories `bin`,

@@ -6,16 +6,17 @@ The repository owns these MCP producers:
 | --- | --- | --- |
 | `Mcp.Dotnet` | `dotnet/` | `dotnet` distribution, `Mcp.Dotnet.dll` |
 | `Mcp.Workflow` | `workflow/` | `workflow` distribution, `Mcp.Workflow.dll` |
+| `Mcp.Vm` | `vm/` | `vm` distribution, `Mcp.Vm.dll` |
 | `Telegram` | `telegram/` | `telegram-mcp` Python package, `telegram` MCP server |
 
-Dotnet and Workflow publish deterministic framework-dependent distributions.
+Dotnet, Workflow and Vm publish deterministic framework-dependent distributions.
 Telegram is the Python producer and is linted from its `telegram/` boundary with
 `uv`. The repository carries no automated behavioral test suite; the producer package
 gates, native builds and release guards remain, and an extracted MCP is smoke-checked
 manually. Adding automated tests requires explicit, specific approval. Telegram-only changes do not run the .NET release or Unix qualification
 workflows; that exclusion is not a Telegram CI.
 
-The Resolver is a third release participant but not an MCP producer: it is published
+The Resolver is a release participant but not an MCP producer: it is published
 through the same release transaction as a CLI-only artifact with the `dotnet-cli`
 launch kind, a closed kind in the manifest contract, which carries no format version. A consumer must verify its pin
 and archive before first executing it, and the Resolver does not install itself.

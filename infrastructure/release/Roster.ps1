@@ -3,7 +3,7 @@
 # Only structural and participation policy is mirrored here; the per-component policy (versions, allowlists, URIs) stays in each producer's canonical `Config.json`, and the shared SDK, runtime and platform stay in their toolchain owners.
 
 # The release transaction supports exactly these participants; this set is an independent topology constraint, not a copy of the roster, so a roster edit alone can neither add nor drop one. `Enrollment.fs` `supportedComponentIds` must stay equal.
-$script:ReleaseSupportedComponentIds = @("dotnet", "workflow", "resolver")
+$script:ReleaseSupportedComponentIds = @("dotnet", "workflow", "vm", "resolver")
 $script:ReleaseForbiddenRosterFields = @(
     "version"; "sdkVersion"; "runtimeVersion"; "platform"; "archiveName"; "assetUri"; "entryAllowlist"; "publishedFiles"; "entryDll"; "launchKind"; "launchArguments")
 

@@ -7,7 +7,7 @@ open System.IO
 open Validation.Analysis
 
 // At least one of these siblings must exist for the default root walk to accept a directory; otherwise the candidate is not-a-repo and the walk continues upward.
-let private repoRootDirectories = [| "infrastructure"; "dotnet"; "workflow" |]
+let private repoRootDirectories = [| "infrastructure"; "dotnet"; "workflow"; "vm" |]
 
 let private isRepoRootCandidate (candidate: string) =
     let canonical = canonicalPath candidate
@@ -62,6 +62,8 @@ let defaultRoots (repoRoot: string) : DiscoveryRoot list =
           AbsolutePath = Path.Combine(canonicalRoot, "dotnet") }
         { Name = "workflow"
           AbsolutePath = Path.Combine(canonicalRoot, "workflow") }
+        { Name = "vm"
+          AbsolutePath = Path.Combine(canonicalRoot, "vm") }
     ]
 
 let printUsage () =

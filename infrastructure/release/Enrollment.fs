@@ -36,7 +36,7 @@ let private forbiddenFields =
 
 // Mandatory AC-06: the current release transaction supports exactly Dotnet, Workflow and the Resolver CLI component. The supported set is an explicit validation constraint, not a roster mirror, and is not versioned, mirrored, or duplicated into the roster file. A roster that contains a different componentId (or omits one) is rejected as drift.
 let supportedComponentIds : Set<string> =
-    Set.ofList [ "dotnet"; "workflow"; "resolver" ]
+    Set.ofList [ "dotnet"; "workflow"; "vm"; "resolver" ]
 
 // Human-readable form for diagnostics.
 let private supportedComponentIdsList : string =
