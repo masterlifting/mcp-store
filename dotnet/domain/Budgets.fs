@@ -24,6 +24,9 @@ module Budgets =
     [<Literal>]
     let MaxRetainedTestCases = 4096
 
+    [<Literal>]
+    let AnalysisBudgetReason = "analysis budget exceeded; counts are lower bounds"
+
     let Defaults =
         { InitialErrors = 8
           InitialWarnings = 8

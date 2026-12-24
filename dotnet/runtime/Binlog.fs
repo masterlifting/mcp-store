@@ -16,7 +16,7 @@ module Binlog =
 
     let private positive value = if value > 0 then Some value else None
 
-    let private realProject (path: string) =
+    let internal realProject (path: string) =
         not (String.IsNullOrWhiteSpace path)
         && not ([ ".sln"; ".slnx"; ".metaproj" ] |> List.exists (fun ext -> path.EndsWith(ext, StringComparison.OrdinalIgnoreCase)))
 
@@ -286,7 +286,7 @@ module Binlog =
               Entries = entries }
         let verdict =
             match failure with
-            | _ when budgetExceeded -> AnalysisVerdict.Inconclusive "analysis budget exceeded; counts are lower bounds"
+            | _ when budgetExceeded -> AnalysisVerdict.Inconclusive Budgets.AnalysisBudgetReason
             | Some reason -> AnalysisVerdict.Inconclusive reason
             | None when recoverable -> AnalysisVerdict.Inconclusive "binlog has recoverable read errors"
             | None when not finished -> AnalysisVerdict.Inconclusive "binlog is incomplete"

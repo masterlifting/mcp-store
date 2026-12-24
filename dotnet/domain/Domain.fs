@@ -66,7 +66,7 @@ type Diagnostic =
       Message: string }
 
 [<RequireQualifiedAccess>]
-type FindingChecker = Compiler | Build
+type FindingChecker = Compiler | Build | Format
 
 type AnalysisFinding =
     { Checker: FindingChecker

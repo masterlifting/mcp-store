@@ -154,6 +154,16 @@ type DotnetService(
         | ProcessStartFailure _ -> ProcessStartFailure "analysis process or capture failed"
         | _ -> error
 
+    let findingDiagnostics (analysis: AnalysisEvidence) =
+        analysis.Findings
+        |> List.map (fun finding ->
+            { Severity = finding.Severity
+              Code = finding.Code
+              File = finding.File
+              Line = finding.StartLine
+              Column = finding.StartColumn
+              Message = finding.Message })
+
     let execute handle invocation cancellationToken timeout queueTimeout =
         task {
             let! processResult =
@@ -163,6 +173,376 @@ type DotnetService(
             | Ok execution ->
                 let! outputResult = readOutput execution
                 return outputResult |> Result.map (fun (stdout, stderr) -> execution, stdout, stderr)
+        }
+
+    // Runs the check-only format steps sequentially under one deadline and one run directory; steps stop at the first inconclusive condition.
+    let formatRun
+        (handle: RunHandle)
+        invocation
+        (options: AnalyzeOptions)
+        (cancellationToken: CancellationToken)
+        (remaining: unit -> TimeSpan)
+        (queueTimeout: VerificationError)
+        : Task<Result<CapturedProcess * AnalysisEvidence, VerificationError>> =
+        task {
+            let started = Stopwatch.StartNew()
+            let quotas = Budgets.DefaultArtifactQuotas
+            let comparer = PathAuthorization.comparer
+            let target = AuthorizedInvocation.target invocation
+            let extension = target |> Option.map (fun value -> Path.GetExtension(value).ToLowerInvariant()) |> Option.defaultValue ""
+            let key = target |> Option.map (fun value -> Path.GetRelativePath(root, value)) |> Option.defaultValue "."
+            let noRestore = options.NoRestore |> Option.defaultValue false
+            let processes = ResizeArray<CapturedProcess>()
+            let findings = ResizeArray<AnalysisFinding>()
+            let conditions = ResizeArray<int * string>()
+            let states = Dictionary<string, CoverageState>(StringComparer.Ordinal)
+            let mutable hit: ProcessStatus option = None
+            let mutable failure: VerificationError option = None
+            let exitOf (value: CapturedProcess) =
+                match value.Status with
+                | ProcessStatus.Completed code -> Some code
+                | _ -> None
+            // Rank 5 (budget) and 13 (one project's F# sources) do not prevent later independent steps.
+            let blocked () =
+                hit.IsSome || failure.IsSome || conditions |> Seq.exists (fun (rank, _) -> rank <> 5 && rank <> 13)
+            let isTruncated (value: CapturedProcess) =
+                not value.StdoutEnded || not value.StderrEnded
+                || value.StdoutBytes > quotas.MaxStdoutBytes || value.StderrBytes > quotas.MaxStderrBytes
+            let checkDeadline () =
+                if hit.IsNone && cancellationToken.IsCancellationRequested then hit <- Some ProcessStatus.Cancelled
+                elif hit.IsNone && remaining () <= TimeSpan.Zero then hit <- Some ProcessStatus.TimedOut
+
+            let runStep (arguments: string list) =
+                task {
+                    let index = processes.Count
+                    checkDeadline ()
+                    if index > 0 && hit.IsSome then
+                        return None
+                    else
+                        let paths = Format.stepPaths handle.Paths index
+                        // Later steps use the launch-boundary check too; its outcome is a timeout or cancellation, not an envelope error.
+                        let! result =
+                            ProcessRunner.runWithQuotas
+                                (AuthorizedInvocation.withArguments arguments invocation)
+                                paths
+                                cancellationToken
+                                remaining
+                                (Some queueTimeout)
+                                quotas
+                                (fun () -> registry.CheckQuota handle)
+                        match result with
+                        | Error(QueueTimeout _) when index > 0 ->
+                            hit <- Some ProcessStatus.TimedOut
+                            return None
+                        | Error(ProcessStartFailure _) when index > 0 && cancellationToken.IsCancellationRequested ->
+                            hit <- Some ProcessStatus.Cancelled
+                            return None
+                        | Error error ->
+                            failure <- Some error
+                            return None
+                        | Ok value ->
+                            processes.Add value
+                            match value.Status with
+                            | ProcessStatus.Completed _ -> ()
+                            | status -> hit <- Some status
+                            return Some value
+                }
+
+            let formatStep subcommand (workspace: string) includeFile withBinlog =
+                task {
+                    let reportPath = Format.stepReport handle.Paths processes.Count
+                    let binlog = if withBinlog then Some handle.Paths.Binlog else None
+                    let! step = runStep (Invocation.formatArguments subcommand workspace includeFile noRestore reportPath binlog)
+                    match step |> Option.bind exitOf with
+                    | Some code when code <> 0 && code <> 2 ->
+                        conditions.Add(7, $"dotnet format {subcommand} exited with code {code}")
+                        return None
+                    | Some code -> return Some(code, reportPath)
+                    | None -> return None
+                }
+
+            let changesOf (code, reportPath) =
+                let parsed = Format.report root reportPath
+                checkDeadline ()
+                match parsed with
+                | None ->
+                    conditions.Add(9, "dotnet format report is missing or invalid")
+                    None
+                | Some changes when (code = 2) = List.isEmpty changes ->
+                    conditions.Add(10, "dotnet format exit code and report disagree")
+                    None
+                | Some changes -> Some changes
+
+            let scanBinlog () =
+                task {
+                    checkDeadline ()
+                    let budget = remaining ()
+                    if hit.IsNone && budget <= TimeSpan.Zero then hit <- Some ProcessStatus.TimedOut
+                    if hit.IsSome then return None
+                    else
+                        use linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+                        linked.CancelAfter budget
+                        try
+                            let! scan = Task.Run(fun () -> Format.scan root handle.Paths.Binlog quotas.MaxBinlogBytes linked.Token)
+                            return Some scan
+                        with :? OperationCanceledException ->
+                            hit <- Some(if cancellationToken.IsCancellationRequested then ProcessStatus.Cancelled else ProcessStatus.TimedOut)
+                            return None
+                }
+
+            let addFindings (ownerOf: FormatChange -> string option) (changes: FormatChange list) =
+                for change in changes do
+                    findings.Add(Format.changeFinding (ownerOf change) change)
+
+            // files are (project, workspace-relative path); a source compiled by several projects is checked once and reported without a project.
+            // Returns the arguments of every source whose batch gave a definitive result.
+            let fantomas (files: (string option * string) list) =
+                task {
+                    let groups = Dictionary<string, ResizeArray<string option * string>>(comparer)
+                    for file in files do
+                        let argument = Format.argumentOf (snd file)
+                        match groups.TryGetValue argument with
+                        | true, members -> members.Add file
+                        | _ -> groups[argument] <- ResizeArray [ file ]
+                    let owners =
+                        [ for KeyValue(argument, members) in groups ->
+                              let project =
+                                  if HashSet<string>(members |> Seq.map (fst >> Option.toObj), comparer).Count = 1 then fst members[0] else None
+                              argument, (project, snd members[0]) ]
+                    let ownerOf = Map.ofList owners
+                    let definitive = HashSet<string>(comparer)
+                    for batch in Format.batches (owners |> List.map fst) do
+                        if not (blocked ()) then
+                            match! runStep (Invocation.fantomasArguments batch) with
+                            | None -> ()
+                            | Some value ->
+                                let! output = readOutput value
+                                match output, exitOf value with
+                                | Ok(stdout, stderr), Some code ->
+                                    match Format.fantomasFindings batch code (isTruncated value) (stdout + "\n" + stderr) with
+                                    | Ok matched ->
+                                        for argument in matched do
+                                            let project, relative = ownerOf[argument]
+                                            findings.Add(Format.fantomasFinding project relative)
+                                        definitive.UnionWith batch
+                                    | Error condition -> conditions.Add condition
+                                | Error error, _ -> failure <- Some error
+                                | _ -> ()
+                            checkDeadline ()
+                    return definitive
+                }
+
+            // The whitespace binlog lists no project that failed to load, so a solution's own member list is the reference.
+            let listSolutionMembers (solution: string) =
+                task {
+                    match! runStep [ "sln"; solution; "list" ] with
+                    | None -> return []
+                    | Some value ->
+                        match exitOf value, isTruncated value with
+                        | Some 0, false ->
+                            match! readOutput value with
+                            | Ok(stdout, _) -> return Format.solutionMembers root (Path.GetDirectoryName(Path.GetFullPath(solution, root))) stdout
+                            | Error error ->
+                                failure <- Some error
+                                return []
+                        | Some 0, true ->
+                            conditions.Add(18, "dotnet sln list output was truncated")
+                            return []
+                        | Some code, _ ->
+                            conditions.Add(18, $"dotnet sln list exited with code {code}")
+                            return []
+                        | None, _ -> return []
+                }
+
+            // Without a target, dotnet format selects the solution in the workspace root when there is exactly one.
+            let selectedSolution () =
+                match target with
+                | Some _ -> Ok(if extension = ".sln" || extension = ".slnx" then Some key else None)
+                | None ->
+                    try
+                        let solutions =
+                            Directory.EnumerateFiles root
+                            |> Seq.filter (fun file -> List.contains (Path.GetExtension(file).ToLowerInvariant()) [ ".sln"; ".slnx" ])
+                            |> List.ofSeq
+                        match solutions with
+                        | [] -> Ok None
+                        | [ single ] -> Ok(Some(Path.GetFileName single))
+                        | _ -> Error "the workspace root contains several solution files"
+                    with
+                    | :? IOException
+                    | :? UnauthorizedAccessException -> Error "the workspace root could not be listed"
+
+            let projectRoute = target.IsNone || List.contains extension [ ".sln"; ".slnx"; ".csproj"; ".vbproj"; ".fsproj" ]
+            if projectRoute then
+                let workspace = key
+                let! whitespace = formatStep "whitespace" workspace None true
+                match whitespace with
+                | None -> ()
+                | Some first ->
+                    let whitespaceChanges = changesOf first
+                    let! scanned = scanBinlog ()
+                    let loaded =
+                        match scanned with
+                        | Some scan when scan.Failure.IsSome ->
+                            conditions.Add(8, scan.Failure.Value)
+                            None
+                        | Some scan when List.isEmpty scan.Projects || List.isEmpty scan.Compilers ->
+                            conditions.Add(12, "no project was loaded by dotnet format")
+                            None
+                        | scanned -> scanned
+                    let sourceOwners = Dictionary<string, string option>(comparer)
+                    for scan in Option.toList loaded do
+                        for compiler in scan.Compilers |> List.filter (fun item -> item.Compiler <> "Fsc") do
+                            for source in compiler.Sources do
+                                match sourceOwners.TryGetValue source with
+                                | true, Some owner when not (comparer.Equals(owner, compiler.ProjectFile)) -> sourceOwners[source] <- None
+                                | true, _ -> ()
+                                | _ -> sourceOwners[source] <- Some compiler.ProjectFile
+                    let ownerOf (change: FormatChange) =
+                        match sourceOwners.TryGetValue(Path.GetFullPath(change.ChangedFile, root)) with
+                        | true, value -> value
+                        | _ -> None
+                    whitespaceChanges |> Option.iter (addFindings ownerOf)
+                    match loaded with
+                    | None -> ()
+                    | Some scan ->
+                        if scan.Budget then conditions.Add(5, Budgets.AnalysisBudgetReason)
+                        let hasCSharp = scan.Compilers |> List.exists (fun item -> item.Compiler <> "Fsc")
+                        let mutable styleOk = not hasCSharp
+                        if whitespaceChanges.IsSome && hasCSharp && not (blocked ()) then
+                            match! formatStep "style" workspace None false with
+                            | Some step ->
+                                match changesOf step with
+                                | Some changes ->
+                                    addFindings ownerOf changes
+                                    styleOk <- true
+                                | None -> ()
+                            | None -> ()
+                        let files, unknown = Format.fsharpSources root scan.Compilers
+                        for KeyValue(_, reason) in unknown do
+                            conditions.Add(13, reason)
+                        let! definitive =
+                            task {
+                                if List.isEmpty files || blocked () then return HashSet<string>(comparer)
+                                elif Format.fantomasDeclared root then
+                                    return! fantomas (files |> List.map (fun (project, relative) -> Some project, relative))
+                                else
+                                    conditions.Add(14, "Fantomas is not declared in the workspace tool manifest")
+                                    return HashSet<string>(comparer)
+                            }
+                        let fantomasChecked project =
+                            files
+                            |> List.filter (fun (owner, _) -> comparer.Equals(owner, project))
+                            |> List.forall (fun (_, relative) -> definitive.Contains(Format.argumentOf relative))
+                        for project in scan.Projects do
+                            let kinds = scan.Compilers |> List.filter (fun item -> comparer.Equals(item.ProjectFile, project)) |> List.map (fun item -> item.Compiler)
+                            states[project] <-
+                                if List.isEmpty kinds then CoverageState.Skipped
+                                elif List.contains "Fsc" kinds then
+                                    if fantomasChecked project && not (unknown.ContainsKey project) then CoverageState.Observed else CoverageState.Unknown
+                                elif whitespaceChanges.IsSome && styleOk then CoverageState.Observed
+                                else CoverageState.Unknown
+                        if not (blocked ()) then
+                            match selectedSolution () with
+                            | Error reason -> conditions.Add(18, reason)
+                            | Ok None -> ()
+                            | Ok(Some solution) ->
+                                let! members = listSolutionMembers solution
+                                let loadedProjects = HashSet<string>(scan.Projects, comparer)
+                                let missing = members |> List.filter (loadedProjects.Contains >> not)
+                                for project in missing do
+                                    states[project] <- CoverageState.Unknown
+                                if not missing.IsEmpty then
+                                    conditions.Add(18, $"{missing.Length} solution member(s) were not loaded by dotnet format")
+            elif extension = ".cs" then
+                let file = target.Value
+                states[key] <- CoverageState.Unknown
+                let owner = Format.owningProject root file
+                match owner with
+                | CsOwner.Ambiguous -> conditions.Add(6, "owning project of the .cs file is ambiguous")
+                | _ ->
+                    let ownerProject =
+                        match owner with
+                        | CsOwner.Owned project -> Some(Path.GetRelativePath(root, project))
+                        | _ -> None
+                    let workspace = ownerProject |> Option.defaultValue key
+                    let includeFile = ownerProject |> Option.map (fun _ -> key)
+                    match! formatStep "whitespace" workspace includeFile true with
+                    | None -> ()
+                    | Some first ->
+                        let whitespaceChanges = changesOf first
+                        let! scanned = scanBinlog ()
+                        // Scanned project files use the normalized separator form of PathAuthorization.relativePath.
+                        let ownerKey = ownerProject |> Option.map (PathAuthorization.relativePath root)
+                        let compiled =
+                            match scanned with
+                            | Some scan when scan.Failure.IsNone ->
+                                scan.Compilers
+                                |> List.filter (fun item ->
+                                    item.Compiler = "Csc"
+                                    && (ownerKey |> Option.forall (fun project -> comparer.Equals(item.ProjectFile, project)))
+                                    && item.Sources |> List.exists (fun source -> comparer.Equals(source, file)))
+                            | _ -> []
+                        // A capped scan keeps only a prefix of the sources, so absence from it proves nothing.
+                        match scanned with
+                        | Some scan when scan.Failure.IsSome -> conditions.Add(8, scan.Failure.Value)
+                        | Some scan when scan.Budget -> conditions.Add(5, Budgets.AnalysisBudgetReason)
+                        | Some _ when List.isEmpty compiled ->
+                            conditions.Add(
+                                11,
+                                if ownerProject.IsSome then "the .cs file is not compiled by its owning project"
+                                else "the .cs file was not loaded by dotnet format"
+                            )
+                        | _ -> ()
+                        let project = compiled |> List.tryHead |> Option.map (fun item -> item.ProjectFile)
+                        whitespaceChanges |> Option.iter (addFindings (fun _ -> project))
+                        if not (List.isEmpty compiled) && whitespaceChanges.IsSome && not (blocked ()) then
+                            match! formatStep "style" workspace includeFile false with
+                            | Some step ->
+                                match changesOf step with
+                                | Some changes ->
+                                    addFindings (fun _ -> project) changes
+                                    states[key] <- CoverageState.Observed
+                                | None -> ()
+                            | None -> ()
+            else
+                states[key] <- CoverageState.Unknown
+                if Format.fantomasDeclared root then
+                    let! definitive = fantomas [ None, key ]
+                    if definitive.Contains(Format.argumentOf key) then states[key] <- CoverageState.Observed
+                else conditions.Add(14, "Fantomas is not declared in the workspace tool manifest")
+
+            checkDeadline ()
+            match failure with
+            | Some error -> return Error error
+            | None ->
+                match hit with
+                | Some ProcessStatus.TimedOut -> conditions.Add(3, "format check timed out")
+                | Some ProcessStatus.Cancelled -> conditions.Add(4, "format check was cancelled")
+                | _ -> ()
+                if states.Count = 0 && not (conditions |> Seq.exists (fun (rank, _) -> rank = 8 || rank = 12)) then
+                    states[key] <- CoverageState.Unknown
+                // A failed launch stops later steps, so at most one step file follows the captured processes; concatenate skips a missing one.
+                match Format.concatenate handle.Paths (List.init (processes.Count + 1) (Format.stepPaths handle.Paths)) with
+                | Error error -> return Error error
+                | Ok() ->
+                    let combined =
+                        { Status =
+                            match hit with
+                            | Some status -> status
+                            | None -> ProcessStatus.Completed(processes |> Seq.choose exitOf |> Seq.tryFind ((<>) 0) |> Option.defaultValue 0)
+                          Duration = started.Elapsed
+                          StdoutPath = handle.Paths.Stdout
+                          StderrPath = handle.Paths.Stderr
+                          StdoutBytes = processes |> Seq.sumBy (fun value -> value.StdoutBytes)
+                          StderrBytes = processes |> Seq.sumBy (fun value -> value.StderrBytes)
+                          StdoutEnded = processes |> Seq.forall (fun value -> value.StdoutEnded)
+                          StderrEnded = processes |> Seq.forall (fun value -> value.StderrEnded)
+                          Stdin = StdinOutcome.None }
+                    let entries =
+                        [ for KeyValue(project, state) in states ->
+                            ({ Project = project; TargetFramework = None; State = state }: ProjectCoverage) ]
+                    return Ok(combined, Format.evidence (List.ofSeq findings) entries (List.ofSeq conditions))
         }
 
     let prefixBytes maxBytes (value: string) =
@@ -325,6 +705,17 @@ type DotnetService(
                   Coverage = { Observed = 0; Skipped = 0; Unknown = 0; Entries = [] }
                   Findings = []
                   DetailsAvailable = false }
+            // Completes the evidence; the flag is true when the run stays registered.
+            let finish (handle: RunHandle) execution diagnostics (analysis: AnalysisEvidence) overrideStatus =
+                task {
+                    let! completion = complete handle execution VerificationOperation.Analyze diagnostics None (Some analysis)
+                    match completion with
+                    | Error(ArtifactQuotaExceeded message) -> return false, Ok(quotaResult message)
+                    | Error error -> return false, Error(analysisArtifactError error)
+                    | Ok() ->
+                        let compact = Budgets.compactAnalyze effectiveBudgets (Some handle.RunId) execution analysis
+                        return true, Ok { compact with Status = overrideStatus |> Option.defaultValue compact.Status }
+                }
             match Invocation.analyze root injectedHost effectiveBudgets options emptyPaths with
             | Error error -> return Error error
             | Ok initial ->
@@ -359,6 +750,16 @@ type DotnetService(
                             try
                                 match Invocation.analyze root injectedHost effectiveBudgets options handle.Paths with
                                 | Error error -> return Error error
+                                | Ok invocation when options.Checks = Some [ "format" ] ->
+                                    let queueTimeout = QueueTimeout $"analyze deadline expired before process launch, timeoutMs {int64 timeout.TotalMilliseconds}"
+                                    let! formatted = formatRun handle invocation options cancellationToken remaining queueTimeout
+                                    match formatted with
+                                    | Error(ArtifactQuotaExceeded message) -> return Ok(quotaResult message)
+                                    | Error error -> return Error(analysisArtifactError error)
+                                    | Ok(execution, analysis) ->
+                                        let! finished, result = finish handle execution (findingDiagnostics analysis) analysis None
+                                        completed <- finished
+                                        return result
                                 | Ok invocation ->
                                     let queueTimeout = QueueTimeout $"analyze deadline expired before process launch, timeoutMs {int64 timeout.TotalMilliseconds}"
                                     let! processResult = execute handle invocation cancellationToken remaining (Some queueTimeout)
@@ -397,25 +798,10 @@ type DotnetService(
                                                             else
                                                                 return emptyEvidence (if isScript then "script result validation exceeded the deadline" else "binlog replay exceeded the deadline"), Some VerificationStatus.TimedOut
                                             }
-                                        let diagnostics =
-                                            if isScript then
-                                                analysis.Findings
-                                                |> List.map (fun finding ->
-                                                    { Severity = finding.Severity
-                                                      Code = finding.Code
-                                                      File = finding.File
-                                                      Line = finding.StartLine
-                                                      Column = finding.StartColumn
-                                                      Message = finding.Message })
-                                            else Parsers.buildDiagnostics stdout stderr
-                                        let! completion = complete handle execution VerificationOperation.Analyze diagnostics None (Some analysis)
-                                        match completion with
-                                        | Error(ArtifactQuotaExceeded message) -> return Ok(quotaResult message)
-                                        | Error error -> return Error(analysisArtifactError error)
-                                        | Ok() ->
-                                            completed <- true
-                                            let compact = Budgets.compactAnalyze effectiveBudgets (Some handle.RunId) execution analysis
-                                            return Ok { compact with Status = overrideStatus |> Option.defaultValue compact.Status }
+                                        let diagnostics = if isScript then findingDiagnostics analysis else Parsers.buildDiagnostics stdout stderr
+                                        let! finished, result = finish handle execution diagnostics analysis overrideStatus
+                                        completed <- finished
+                                        return result
                             finally
                                 if not completed then registry.Abort handle
                 finally
