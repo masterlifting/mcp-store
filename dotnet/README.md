@@ -105,6 +105,7 @@ solution member configuration makes the verdict inconclusive.
 `clean` requires complete coverage and no findings; incomplete coverage or
 execution that cannot establish a verdict is `inconclusive` with a reason.
 Otherwise findings yield `findings`.
+`clean` also requires a successful build and a zero exit code; without findings, failure of either yields `inconclusive`.
 An unmatched evaluation for a started real-project context yields the reason
 `project started without evaluation`.
 

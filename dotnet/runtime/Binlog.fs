@@ -48,6 +48,7 @@ module Binlog =
         let mutable warningCount = 0
         let mutable budgetExceeded = false
         let mutable finished = false
+        let mutable succeeded = false
         let mutable recoverable = false
         let mutable missingEvaluation = false
         let mutable failure: string option = None
@@ -230,7 +231,9 @@ module Binlog =
                 addFinding WarningDiagnostic warning.Code warning.File warning.LineNumber warning.ColumnNumber warning.EndLineNumber warning.EndColumnNumber warning.Message warning.BuildEventContext
             | :? BuildErrorEventArgs as error ->
                 addFinding ErrorDiagnostic error.Code error.File error.LineNumber error.ColumnNumber error.EndLineNumber error.EndColumnNumber error.Message error.BuildEventContext
-            | :? BuildFinishedEventArgs -> finished <- true
+            | :? BuildFinishedEventArgs as build ->
+                finished <- true
+                succeeded <- build.Succeeded
             | _ -> ())
         cancellationToken.ThrowIfCancellationRequested()
         try
@@ -303,6 +306,7 @@ module Binlog =
             | None when coverage.Skipped > 0 || coverage.Unknown > 0 -> AnalysisVerdict.Inconclusive $"coverage incomplete: {coverage.Skipped} skipped, {coverage.Unknown} unknown"
             | None when coverage.Observed = 0 -> AnalysisVerdict.Inconclusive "no project was compiled"
             | None when identities.Count > 0 -> AnalysisVerdict.Findings
+            | None when not succeeded -> AnalysisVerdict.Inconclusive "build failed without a logged diagnostic"
             | None -> AnalysisVerdict.Clean
         let retained =
             Seq.append errors warnings

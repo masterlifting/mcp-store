@@ -369,7 +369,7 @@ type DotnetService(
                                                 match execution.Status with
                                                 | ProcessStatus.TimedOut -> return emptyEvidence "build timed out", None
                                                 | ProcessStatus.Cancelled -> return emptyEvidence "build was cancelled", None
-                                                | ProcessStatus.Completed _ ->
+                                                | ProcessStatus.Completed exitCode ->
                                                     let time = remaining ()
                                                     if time <= TimeSpan.Zero then
                                                         return emptyEvidence "binlog replay exceeded the deadline", Some VerificationStatus.TimedOut
@@ -384,6 +384,10 @@ type DotnetService(
                                                                     || String.Equals(extension, ".slnx", StringComparison.OrdinalIgnoreCase))
                                                             let! value = Task.Run(fun () -> Binlog.analyze root handle.Paths.Binlog Budgets.DefaultArtifactQuotas.MaxBinlogBytes isSolution linked.Token)
                                                             linked.Token.ThrowIfCancellationRequested()
+                                                            let value =
+                                                                if exitCode <> 0 && value.Verdict = AnalysisVerdict.Clean then
+                                                                    { value with Verdict = AnalysisVerdict.Inconclusive "build exited unsuccessfully without a logged diagnostic" }
+                                                                else value
                                                             return value, None
                                                         with :? OperationCanceledException ->
                                                             if cancellationToken.IsCancellationRequested then
