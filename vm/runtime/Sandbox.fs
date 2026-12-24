@@ -197,7 +197,7 @@ module Sandbox =
             return text.ToString()
         }
 
-    let private run (arguments: string list) (timeout: TimeSpan) (cancellationToken: CancellationToken) =
+    let private launch (arguments: string list) (timeout: TimeSpan) (cancellationToken: CancellationToken) =
         task {
             let info = ProcessStartInfo("wsb.exe")
             info.UseShellExecute <- false
@@ -236,6 +236,11 @@ module Sandbox =
             | :? Win32Exception as error -> return StartFailed error.Message
             | :? InvalidOperationException as error -> return StartFailed error.Message
         }
+
+    let private run (arguments: string list) (timeout: TimeSpan) (cancellationToken: CancellationToken) =
+        if cancellationToken.IsCancellationRequested then Task.FromResult Cancelled
+        elif timeout <= TimeSpan.Zero then Task.FromResult TimedOut
+        else launch arguments timeout cancellationToken
 
     let start id configuration timeout cancellationToken =
         run [ "start"; "--id"; string id; "--config"; configuration; "--raw" ] timeout cancellationToken
