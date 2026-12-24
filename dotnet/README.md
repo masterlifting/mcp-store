@@ -77,7 +77,8 @@ consumer descriptor, launcher, and tool-facing contracts.
 ## Analyze
 
 `analyze` runs a fresh non-incremental build for a workspace-relative `target`
-project, solution, or `.cs` file-based app; `.fsx` targets are rejected. Inputs
+project, solution, or `.cs` file-based app. It also checks `.fsx` scripts as
+described below. Inputs
 include `configuration`, `noRestore`, `checks` (only `diagnostics`), and
 `timeoutMs`.
 
@@ -94,7 +95,7 @@ retrievable. `messageTruncated` is true when text is cut. Preview messages are
 shortened further to `MessageMaxLength` (512 UTF-16 code units); a page may also
 shorten a message to fit the wire budget, without changing retained evidence.
 
-Coverage counts project and target framework entries: `observed` means a
+For build targets, coverage counts project and target framework entries: `observed` means a
 project context executed a Csc, Fsc, or Vbc task without skipping compiler
 execution, `skipped` means a project context started without such a task or a
 solution member is disabled, and `unknown` means an expected pair had no
@@ -105,7 +106,7 @@ solution member configuration makes the verdict inconclusive.
 `clean` requires complete coverage and no findings; incomplete coverage or
 execution that cannot establish a verdict is `inconclusive` with a reason.
 Otherwise findings yield `findings`.
-`clean` also requires a successful build and a zero exit code; without findings, failure of either yields `inconclusive`.
+For build targets, `clean` also requires a successful build and a zero exit code; without findings, failure of either yields `inconclusive`.
 An unmatched evaluation for a started real-project context yields the reason
 `project started without evaluation`.
 
@@ -121,7 +122,8 @@ For an analyze run, `details` kind `analysis` pages coverage entries first, then
 findings. If an entry cannot fit the result budget, `RESULT_BUDGET_EXCEEDED` is
 returned at offset N; continue at offset N+1. Counts stay exact unless an
 accumulation cap was exceeded.
-`errors` and `warnings` expose build-parser text diagnostics. `output` exposes
+`errors` and `warnings` expose build-parser text diagnostics for builds and
+structured findings for scripts. `output` exposes
 decoded text lines prefixed with `stdout: ` or `stderr: `, with stdout lines
 before stderr lines; unlike the byte-exact `stdout` and `stderr` pages, it does
 not preserve the original bytes or line endings.
@@ -131,6 +133,69 @@ and coverage and evidence shaping inside replay. Cancellation is checked between
 replayed events and during those loops; it is not a hard bound on an individual
 replay operation. Parsing captured output, persisting artifacts, and shaping the
 compact response after replay are outside that deadline.
+
+### F# scripts
+
+For an `.fsx` target, analyze type-checks the target and its in-workspace
+`#load` closure using the SDK FSharp.Compiler.Service, without a build, restore,
+or script execution. This is verified with SDK 11.0.101. `configuration` and
+`noRestore` are rejected for `.fsx` targets.
+
+The accepted directives are `#load` with a literal path, `#nowarn`, and
+`#warnon`. Every other directive, including `#r`, `#I`, and `#line`, yields
+`inconclusive`. A directive-like line inside a string or comment can also yield
+`inconclusive`. A directive inside an inactive conditional region is not part
+of the checked compilation and is not observed; only conditionals that use
+`EDITING` are rejected.
+
+analyze assumes the workspace is not modified adversarially while the check runs; containment is validated before checking, not enforced during it.
+
+The closure is bounded to 128 files, load depth 32, 256 load edges, 1 MiB per
+file, and 4 MiB total source. The result is bounded to 4096 diagnostics and
+16 MiB.
+
+Coverage has one entry per closure file, with the entry script first and
+`targetFramework` null; checked files are `observed`. A valid worker-reported
+inconclusive result has one `unknown` entry for the target; worker failure,
+timeout, cancellation, and result-validation failure can have no entries.
+Findings have `checker` = `compiler`
+and `project` = the entry script. A diagnostic outside the closure has null
+file and location.
+
+FCS checks the closure as one compilation, so closure files or modules with the
+same name yield `inconclusive`, even in different directories. F# Interactive
+stops at the first failing interaction, whereas analyze reports all of them. A
+script that declares a top-level `module` can check without errors although F#
+Interactive cannot execute it, so a checked verdict does not mean the script
+runs.
+
+Inconclusive script reasons are:
+
+| Reason |
+| --- |
+| `script input is invalid` |
+| `script source is outside the workspace` |
+| `script source is missing` |
+| `script source is not a checkable file` |
+| `script source or ancestor is a reparse point` |
+| `script source limit exceeded` |
+| `script dependency graph limit exceeded` |
+| `script dependency cycle detected` |
+| `script load directive is unsupported` |
+| `script reference directive is unsupported` |
+| `script include directive is unsupported` |
+| `script directive is unsupported` |
+| `script editing conditional is unsupported` |
+| `script SDK reference is unavailable` |
+| `script compiler options are invalid` |
+| `script diagnostic limit exceeded` |
+| `script module names conflict` |
+| `script source could not be read` |
+| `script worker did not produce a valid result` |
+| `script check timed out` |
+| `script check was cancelled` |
+| `script result validation exceeded the deadline` |
+| `script result validation was cancelled` |
 
 ## Run
 

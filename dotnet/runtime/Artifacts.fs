@@ -121,6 +121,7 @@ type ArtifactRegistry(artifactRoot: string, workspaceNamespace: string, retentio
           Stderr = Path.Combine(directory, "stderr.log")
           Binlog = Path.Combine(directory, "build.binlog")
           Trx = Path.Combine(directory, "test-results.trx")
+          ScriptResult = Path.Combine(directory, "script-result.json")
           ParsedEvidence = Path.Combine(directory, "parsed-evidence.json") }
 
     let removeRunDirectory (directory: string) =

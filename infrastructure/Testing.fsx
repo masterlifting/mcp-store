@@ -235,6 +235,8 @@ let assertDistributionContract (producer: Producer) (layout: Layout) : Async<uni
                     || lower.StartsWith("obj/")
                     || lower.EndsWith(".fs")
                     || lower.EndsWith(".fsproj")
+                    // The Dotnet checker is the only source script required at runtime.
+                    || (lower.EndsWith(".fsx") && not (producer.ComponentId = "dotnet" && entry = "ScriptCheck.fsx"))
                     || lower.EndsWith(".pdb")
                     || lower.EndsWith(".exe")
                     || lower.Contains("apphost")

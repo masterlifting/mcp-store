@@ -26,6 +26,19 @@ module PathAuthorization =
         else
             full
 
+    let relativePath root (path: string) =
+        if String.IsNullOrWhiteSpace path then path
+        else
+            try
+                let absolute = if Path.IsPathRooted path then Path.GetFullPath path else Path.GetFullPath(path, root)
+                let relative = Path.GetRelativePath(root, absolute)
+                if Path.IsPathRooted relative || relative = ".." || relative.StartsWith(".." + string Path.DirectorySeparatorChar, StringComparison.Ordinal) then path
+                else relative.Replace('\\', '/')
+            with
+            | :? ArgumentException -> path
+            | :? NotSupportedException -> path
+            | :? PathTooLongException -> path
+
     let private within (root: string) (candidate: string) =
         let prefix =
             if Path.EndsInDirectorySeparator root then
@@ -167,15 +180,13 @@ module PathAuthorization =
                          (if operation = VerificationOperation.Run then
                               [ ".cs"; ".fsx" ]
                           elif operation = VerificationOperation.Analyze then
-                              [ ".sln"; ".slnx"; ".csproj"; ".fsproj"; ".vbproj"; ".cs" ]
+                              [ ".sln"; ".slnx"; ".csproj"; ".fsproj"; ".vbproj"; ".cs"; ".fsx" ]
                           else
                              [ ".sln"; ".slnx"; ".csproj"; ".fsproj"; ".vbproj" ])
                         |> List.exists (fun item -> item.Equals(extension, StringComparison.OrdinalIgnoreCase))
 
-                    if operation = VerificationOperation.Analyze && extension.Equals(".fsx", StringComparison.OrdinalIgnoreCase) then
-                        return! Error(InvalidInput "analyze does not support .fsx scripts: no non-executing compiler check is available")
-                    elif not allowedExtension then
-                        return! Error(InvalidInput (if operation = VerificationOperation.Run then "file must be a .cs or .fsx file" elif operation = VerificationOperation.Analyze then "target must be a .NET project, solution or .cs file" else "target must be a .NET project or solution file"))
+                    if not allowedExtension then
+                        return! Error(InvalidInput (if operation = VerificationOperation.Run then "file must be a .cs or .fsx file" elif operation = VerificationOperation.Analyze then "target must be a .NET project, solution, .cs or .fsx file" else "target must be a .NET project or solution file"))
                     elif not (within root fullTarget) then
                         return! Error(UnauthorizedPath "target is outside the trusted workspace")
                     elif not (File.Exists fullTarget) || Directory.Exists fullTarget then
@@ -195,6 +206,21 @@ module PathAuthorization =
         | :? UnauthorizedAccessException as error -> Error(InvalidInput $"target is invalid: {error.Message}")
         | :? ArgumentException as error -> Error(InvalidInput $"target is invalid: {error.Message}")
         | :? NotSupportedException as error -> Error(InvalidInput $"target is invalid: {error.Message}")
+
+    let internal validateWorkspaceFile root value =
+        try
+            let full = normalize (Path.Combine(root, value))
+            not (Path.IsPathRooted value)
+            && within root full
+            && File.Exists full
+            && not (Directory.Exists full)
+            && not (isReparse full)
+            && Result.isOk (validateAncestors (Some root) full)
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException
+        | :? ArgumentException
+        | :? NotSupportedException -> false
 
     let authorize operation workspaceRoot target : Result<AuthorizedPath, VerificationError> =
         result {
