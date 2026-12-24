@@ -15,6 +15,8 @@ Guest networking is disabled. The server stops guests it created at session end;
 if the server is hard-killed, those guests can remain running until stopped or
 destroyed. `preflight` lists owned IDs. Guest output uses the guest code page.
 Input files are read with the producer's user rights without secret filtering.
+If `wsb start` succeeds but returns no readable Id, a guest started under another
+ID is not owned and can remain running until the operator stops it.
 
 ## Build and distribution
 

@@ -210,7 +210,7 @@ let private runProducerScript (root: string) (phase: string) (scriptPath: string
 
 // The component root is derived from the already roster-authorized canonical config path, never from the component id or an
 // arbitrary path: the config must be exactly `<componentRoot>/release/Config.json`, and the root must stay inside the repository.
-// The result is relative to the repository root, so the existing producer layout (`dotnet`, `workflow`) is unchanged and a
+// The result is relative to the repository root, so the top-level producer layout (`dotnet`, `workflow`, `vm`) is unchanged and a
 // nested producer (`infrastructure/resolver`) resolves its own `release`, `tests` and `dist` directories.
 let componentRootFromConfigPath (root: string) (configPath: string) : Result<string, ReleaseError> =
     let absoluteRoot = Path.GetFullPath root

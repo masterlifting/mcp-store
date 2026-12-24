@@ -67,12 +67,11 @@ module private Host =
         | true, id ->
             match Sandbox.readRecord id with
             | None -> Error(NotOwned "guest is not owned")
-            | Some guest when guest.Provider = "hyperV" -> Error(Unsupported "hyperV is not supported")
             | Some guest -> Ok guest
 
     let recordFields (guest: Guest) =
         [ "id", node (string guest.Id)
-          "provider", node guest.Provider
+          "provider", node (Vm.providerName guest.Provider)
           "created", node (guest.Created.ToString("O"))
           "connected", node guest.Connected ]
 
@@ -92,7 +91,7 @@ module private Host =
         task {
             let clock = Diagnostics.Stopwatch.StartNew()
             let timeout = TimeSpan.FromSeconds 30.0
-            let! result = Sandbox.run [ "stop"; "--id"; string id ] timeout CancellationToken.None
+            let! result = Sandbox.stop id timeout CancellationToken.None
             match result with
             | Exited(0, _, _) -> return Ok ()
             | StartFailed message -> return Error(PrerequisiteMissing message)
@@ -109,7 +108,10 @@ module private Host =
             | Ok (args: IdArguments) ->
                 match owned args.Id with
                 | Error error -> return failure error
-                | Ok guest -> return! action guest token
+                | Ok guest ->
+                    match guest.Provider with
+                    | HyperV -> return failure (Unsupported "hyperV is not supported")
+                    | Sandbox -> return! action guest token
         }
 
     let status (guest: Guest) token =
@@ -146,10 +148,13 @@ module private Host =
             | Ok (args: StartArguments) ->
                 match owned args.Id with
                 | Error error -> return failure error
-                | Ok _ ->
-                    match args.StartupTimeoutMs with
-                    | Some value when value < 10000 || value > 600000 -> return failure (InvalidInput "startupTimeoutMs is out of range")
-                    | _ -> return failure (Unsupported "sandbox cannot restart")
+                | Ok guest ->
+                    match guest.Provider with
+                    | HyperV -> return failure (Unsupported "hyperV is not supported")
+                    | Sandbox ->
+                        match args.StartupTimeoutMs with
+                        | Some value when value < 10000 || value > 600000 -> return failure (InvalidInput "startupTimeoutMs is out of range")
+                        | _ -> return failure (Unsupported "sandbox cannot restart")
         }
 
     let preflight args token =
@@ -161,7 +166,7 @@ module private Host =
                 | Error error -> return failure error
                 | Ok HyperV -> return failure (Unsupported "hyperV is not supported")
                 | Ok Sandbox ->
-                    let! version = Sandbox.run [ "--version" ] (TimeSpan.FromSeconds 30.0) token
+                    let! version = Sandbox.version (TimeSpan.FromSeconds 30.0) token
                     let available, text, reason =
                         match version with
                         | Exited(0, output, _) -> true, output.Trim(), ""
@@ -192,7 +197,7 @@ module private Host =
                 | Ok HyperV, _ -> return failure (Unsupported "hyperV is not supported")
                 | Ok Sandbox, Ok timeout ->
                     try
-                        let guest = { Provider = "sandbox"; Id = Guid.NewGuid(); Created = DateTimeOffset.UtcNow; Connected = false }
+                        let guest = { Provider = Sandbox; Id = Guid.NewGuid(); Created = DateTimeOffset.UtcNow; Connected = false }
                         Sandbox.createDirectory guest
                         created.TryAdd(guest.Id, ()) |> ignore
                         let clock = Diagnostics.Stopwatch.StartNew()
@@ -205,7 +210,7 @@ module private Host =
                             match Vm.startedId output with
                             | Ok id when id <> guest.Id ->
                                 mismatch <- true
-                                let! _ = Sandbox.stop id
+                                let! _ = Sandbox.stop id (TimeSpan.FromSeconds 30.0) CancellationToken.None
                                 state <- Failed
                             | Ok _ ->
                                 let! ready, _ = Sandbox.readiness guest.Id "System" (max TimeSpan.Zero (timeout - clock.Elapsed)) token
@@ -218,8 +223,8 @@ module private Host =
                                 task {
                                     match listed with
                                     | Ok true ->
-                                        let! probe = Sandbox.exec guest.Id None "cmd.exe /c exit 0" "System" (TimeSpan.FromSeconds 30.0) CancellationToken.None
-                                        return Some(match probe with Exited(0, output, _) -> Vm.exitCode output = Ok 0 | _ -> false)
+                                        let! probe = Sandbox.probe guest.Id "System" (TimeSpan.FromSeconds 30.0) CancellationToken.None
+                                        return Some(Sandbox.probeSucceeded probe)
                                     | _ -> return None
                                 }
                             state <- Vm.reconcile listed finalReady
@@ -228,8 +233,8 @@ module private Host =
                               "state", node (match state with Ready -> "ready" | Failed -> "failed" | Unknown -> "unknown")
                               "inPath", node (Sandbox.inputPath guest.Id)
                               "outPath", node (Sandbox.outputPath guest.Id)
-                              "guestInPath", node @"C:\vm\in"
-                              "guestOutPath", node @"C:\vm\out" ]
+                              "guestInPath", node Vm.guestInPath
+                              "guestOutPath", node Vm.guestOutPath ]
                     with
                     | :? IOException as error -> return failure (NativeFailed error.Message)
                     | :? UnauthorizedAccessException as error -> return failure (NativeFailed error.Message)
@@ -240,10 +245,13 @@ module private Host =
             match args with
             | Error message -> return failure (InvalidInput message)
             | Ok (args: StartArguments) ->
-                match owned args.Id, startupTimeout args.StartupTimeoutMs with
-                | Error error, _
-                | _, Error error -> return failure error
-                | Ok guest, Ok timeout ->
+                match owned args.Id with
+                | Error error -> return failure error
+                | Ok guest ->
+                  match guest.Provider, startupTimeout args.StartupTimeoutMs with
+                  | HyperV, _ -> return failure (Unsupported "hyperV is not supported")
+                  | Sandbox, Error error -> return failure error
+                  | Sandbox, Ok timeout ->
                     if guest.Connected then
                         return success (recordFields guest)
                     else
@@ -277,6 +285,9 @@ module private Host =
                 match owned args.Id with
                 | Error error -> return failure error
                 | Ok guest ->
+                  match guest.Provider with
+                  | HyperV -> return failure (Unsupported "hyperV is not supported")
+                  | Sandbox ->
                     let inputs = Option.defaultValue [] args.Inputs
                     let timeout = Option.defaultValue 900000 args.TimeoutMs
                     let runAs = Option.defaultValue "system" args.RunAs
@@ -313,7 +324,7 @@ module private Host =
                                     staged <- values
                                     let remaining = max TimeSpan.Zero (TimeSpan.FromMilliseconds(float timeout) - clock.Elapsed)
                                     let nativeRunAs = if runAs = "system" then "System" else "ExistingLogin"
-                                    let! execution = Sandbox.exec guest.Id (Some (@"C:\vm\out\" + name)) (Vm.command args.Command) nativeRunAs remaining linked.Token
+                                    let! execution = Sandbox.exec guest.Id (Some (Vm.guestOutPath + @"\" + name)) (Vm.command args.Command) nativeRunAs remaining linked.Token
                                     result <- if execution = Cancelled && not token.IsCancellationRequested then TimedOut else execution
                             with
                             | :? OperationCanceledException -> result <- if token.IsCancellationRequested then Cancelled else TimedOut
@@ -411,7 +422,7 @@ module private Host =
                     let! listed = membership entry.Key (remaining ()) deadline.Token
                     match listed with
                     | Ok true ->
-                        let! _ = Sandbox.run [ "stop"; "--id"; string entry.Key ] (remaining ()) deadline.Token
+                        let! _ = Sandbox.stop entry.Key (remaining ()) deadline.Token
                         ()
                     | _ -> ()
         }
@@ -422,7 +433,7 @@ module Program =
         try
             task {
                 let mutable failed = false
-                try do! McpAdapter.runStdio "mcp-store-vm" "1.0.0" None Host.tools
+                try do! McpAdapter.runStdio "mcp-store-vm" "1" None Host.tools
                 with
                 | :? OperationCanceledException -> ()
                 | error ->

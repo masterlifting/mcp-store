@@ -32,7 +32,8 @@ module Sandbox =
     let private jsonOptions = JsonSerializerOptions(PropertyNamingPolicy = JsonNamingPolicy.CamelCase)
 
     let writeRecord (guest: Guest) =
-        File.WriteAllText(recordPath guest.Id, JsonSerializer.Serialize(guest, jsonOptions))
+        let record = {| Provider = Vm.providerName guest.Provider; Id = guest.Id; Created = guest.Created; Connected = guest.Connected |}
+        File.WriteAllText(recordPath guest.Id, JsonSerializer.Serialize(record, jsonOptions))
 
     let readRecord id =
         try
@@ -43,14 +44,17 @@ module Sandbox =
             let created = root.GetProperty("created")
             let mutable date = DateTimeOffset.MinValue
             let connected = root.GetProperty("connected")
-            let guest = JsonSerializer.Deserialize<Guest>(text, jsonOptions)
-            if isNull (box guest) || guest.Id <> id || (guest.Provider <> "sandbox" && guest.Provider <> "hyperV")
-               || storedId.ValueKind <> JsonValueKind.String
+            let provider = root.GetProperty("provider")
+            let mutable parsedId = Guid.Empty
+            if provider.ValueKind <> JsonValueKind.String
+               || storedId.ValueKind <> JsonValueKind.String || not (storedId.TryGetGuid(&parsedId)) || parsedId <> id
                || created.ValueKind <> JsonValueKind.String || not (created.TryGetDateTimeOffset(&date))
                || (connected.ValueKind <> JsonValueKind.True && connected.ValueKind <> JsonValueKind.False) then
                 None
             else
-                Some guest
+                match Vm.provider (Some(provider.GetString())) with
+                | Ok provider -> Some { Provider = provider; Id = parsedId; Created = date; Connected = connected.GetBoolean() }
+                | Error _ -> None
         with
         | :? IOException
         | :? UnauthorizedAccessException
@@ -132,13 +136,13 @@ module Sandbox =
                             try
                                 cancellationToken.ThrowIfCancellationRequested()
                                 let leaf = Path.GetFileName(Path.TrimEndingDirectorySeparator source)
-                                if String.IsNullOrWhiteSpace leaf || not (names.Add leaf) then
+                                if String.IsNullOrWhiteSpace leaf || leaf = "." || leaf = ".." || not (names.Add leaf) then
                                     failure <- Some(InvalidInput $"invalid or duplicate input: {source}")
                                 else
                                     let! result = copy source (Path.Combine(inputPath id, leaf))
                                     match result with
                                     | Error error -> failure <- Some error
-                                    | Ok () -> staged <- (source, @"C:\vm\in\" + leaf) :: staged
+                                    | Ok () -> staged <- (source, Vm.guestInPath + @"\" + leaf) :: staged
                             with
                             | :? IOException as error -> failure <- Some(InvalidInput $"input {source}: {error.Message}")
                             | :? UnauthorizedAccessException as error -> failure <- Some(InvalidInput $"input {source}: {error.Message}")
@@ -192,7 +196,7 @@ module Sandbox =
             return text.ToString()
         }
 
-    let run (arguments: string list) (timeout: TimeSpan) (cancellationToken: CancellationToken) =
+    let private run (arguments: string list) (timeout: TimeSpan) (cancellationToken: CancellationToken) =
         task {
             let info = ProcessStartInfo("wsb.exe")
             info.UseShellExecute <- false
@@ -238,12 +242,23 @@ module Sandbox =
     let list timeout cancellationToken =
         run [ "list"; "--raw" ] timeout cancellationToken
 
-    let stop id =
-        run [ "stop"; "--id"; string id ] (TimeSpan.FromSeconds 30.0) CancellationToken.None
+    let version timeout cancellationToken =
+        run [ "--version" ] timeout cancellationToken
+
+    let stop id timeout cancellationToken =
+        run [ "stop"; "--id"; string id ] timeout cancellationToken
 
     let exec id guestDirectory command runAs timeout cancellationToken =
         let directoryArgs = match guestDirectory with Some path -> [ "-d"; path ] | None -> []
         run ([ "exec"; "--id"; string id ] @ directoryArgs @ [ "-c"; command; "-r"; runAs; "--raw" ]) timeout cancellationToken
+
+    let probe id runAs timeout cancellationToken =
+        exec id None "cmd.exe /c exit 0" runAs timeout cancellationToken
+
+    let probeSucceeded result =
+        match result with
+        | Exited(0, text, _) -> Vm.exitCode text = Ok 0
+        | _ -> false
 
     let readiness id runAs timeout cancellationToken =
         task {
@@ -256,9 +271,9 @@ module Sandbox =
                 if remaining <= TimeSpan.Zero then
                     finished <- true
                 else
-                    let! attempt = exec id None "cmd.exe /c exit 0" runAs remaining cancellationToken
+                    let! attempt = probe id runAs remaining cancellationToken
                     match attempt with
-                    | Exited(0, text, _) when Vm.exitCode text = Ok 0 ->
+                    | attempt when probeSucceeded attempt ->
                         result <- attempt
                         ready <- true
                         finished <- true

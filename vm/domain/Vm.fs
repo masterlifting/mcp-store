@@ -18,7 +18,7 @@ type VmError =
     | ConnectRequired of string
 
 type Guest =
-    { Provider: string
+    { Provider: Provider
       Id: Guid
       Created: DateTimeOffset
       Connected: bool }
@@ -29,6 +29,14 @@ type Reconciliation =
     | Unknown
 
 module Vm =
+    let guestInPath = @"C:\vm\in"
+    let guestOutPath = @"C:\vm\out"
+
+    let providerName provider =
+        match provider with
+        | Sandbox -> "sandbox"
+        | HyperV -> "hyperV"
+
     let provider value =
         match value with
         | None
@@ -89,4 +97,4 @@ module Vm =
     let configuration inputPath outputPath =
         let input = SecurityElement.Escape inputPath
         let output = SecurityElement.Escape outputPath
-        $"""<Configuration><vGPU>Disable</vGPU><Networking>Disable</Networking><AudioInput>Disable</AudioInput><VideoInput>Disable</VideoInput><PrinterRedirection>Disable</PrinterRedirection><ClipboardRedirection>Disable</ClipboardRedirection><MappedFolders><MappedFolder><HostFolder>{input}</HostFolder><SandboxFolder>C:\vm\in</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder><MappedFolder><HostFolder>{output}</HostFolder><SandboxFolder>C:\vm\out</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder></MappedFolders></Configuration>"""
+        $"""<Configuration><vGPU>Disable</vGPU><Networking>Disable</Networking><AudioInput>Disable</AudioInput><VideoInput>Disable</VideoInput><PrinterRedirection>Disable</PrinterRedirection><ClipboardRedirection>Disable</ClipboardRedirection><MappedFolders><MappedFolder><HostFolder>{input}</HostFolder><SandboxFolder>{guestInPath}</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder><MappedFolder><HostFolder>{output}</HostFolder><SandboxFolder>{guestOutPath}</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder></MappedFolders></Configuration>"""
