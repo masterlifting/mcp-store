@@ -1,0 +1,15 @@
+{
+  "componentId": "vm",
+  "version": "1.0.0",
+  "entryDll": "Mcp.Vm.dll",
+  "publishedFiles": [
+    "FSharp.Core.dll",
+    "Mcp.Vm.deps.json",
+    "Mcp.Vm.dll",
+    "Mcp.Vm.runtimeconfig.json",
+    "Microsoft.Extensions.AI.Abstractions.dll",
+    "ModelContextProtocol.Core.dll"
+  ],
+  "launchKind": "dotnet-exec",
+  "launchArguments": []
+}

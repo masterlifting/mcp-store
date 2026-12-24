@@ -298,10 +298,10 @@ Assert-JobCount -Job "preparation" -Name "preparation reads the projected compon
 Assert-JobCount -Job "publication" -Name "publication reads the projected components" -Pattern 'ConvertFrom-Json \$env:RELEASE_COMPONENTS' -Expected 2
 
 # Every action reference must be a reviewed 40-hex commit; a floating tag would let an upstream change reach the publication boundary.
-Assert-Count -Name "all action references are pinned commits" -Pattern 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40} ' -Expected 15
+Assert-Count -Name "all action references are pinned commits" -Pattern 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40} ' -Expected 17
 Assert-Count -Name "no action reference escapes the pinned-use count" -Pattern 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@(?![0-9a-f]{40} )' -Expected 0
 # The workflow owns each commit selection; the guard fixes only the approved action identities, their use counts and one commit per action.
-$approvedActionUses = [ordered]@{ 'actions/checkout' = 3; 'actions/setup-dotnet' = 3; 'actions/upload-artifact' = 5; 'actions/download-artifact' = 4 }
+$approvedActionUses = [ordered]@{ 'actions/checkout' = 3; 'actions/setup-dotnet' = 3; 'actions/upload-artifact' = 6; 'actions/download-artifact' = 5 }
 foreach ($action in $approvedActionUses.Keys) {
     Assert-Count -Name "$action is used the approved number of times as a pinned commit" -Pattern ('uses: ' + [regex]::Escape($action) + '@[0-9a-f]{40} ') -Expected $approvedActionUses[$action]
     $script:checked = $script:checked + 1
@@ -418,17 +418,18 @@ Assert-JobCount -Job "publication" -Name "publication never runs tests" -Pattern
 Assert-JobCount -Job "publication" -Name "publication never runs a project" -Pattern 'dotnet run' -Expected 0
 Assert-JobCount -Job "publication" -Name "publication rechecks the control plane" -Pattern 'git rev-parse HEAD' -Expected 2
 Assert-JobCount -Job "publication" -Name "publication proves the ancestry through the API" -Pattern 'gh api "repos/\$repo' -Expected 2
-# The pinned action treats a blank `artifact-ids` value as "every artifact in this run", so the three declared ids are
+# The pinned action treats a blank `artifact-ids` value as "every artifact in this run", so the declared ids are
 # proven non-empty, positive decimal ids before any transfer action is entered.
 Assert-JobCount -Job "publication" -Name "publication validates the declared artifact ids exactly once" -Pattern '^ {8}id: validateArtifacts\s*$' -Expected 1
-Assert-JobCount -Job "publication" -Name "publication guards all four declared artifact ids" -Pattern '^ {10}Assert-ArtifactId ' -Expected 4
+Assert-JobCount -Job "publication" -Name "publication guards all five declared artifact ids" -Pattern '^ {10}Assert-ArtifactId ' -Expected 5
 Assert-JobCount -Job "publication" -Name "the artifact id guard embeds no workflow expression in its own body" -Pattern 'Assert-ArtifactId [^\r\n]*\$\{\{' -Expected 0
 Assert-JobCount -Job "publication" -Name "the runtime id guard reads the publisher job's own declared output" -Pattern '^ {10}RUNTIME_ARTIFACT_ID: \$\{\{ needs\.publisher\.outputs\.runtimeArtifactId \}\}\s*$' -Expected 1
 Assert-JobCount -Job "publication" -Name "the dotnet id guard reads the preparation job's own declared output" -Pattern '^ {10}CANDIDATE_ARTIFACT_ID_DOTNET: \$\{\{ needs\.preparation\.outputs\.candidateArtifactId_dotnet \}\}\s*$' -Expected 1
 Assert-JobCount -Job "publication" -Name "the workflow id guard reads the preparation job's own declared output" -Pattern '^ {10}CANDIDATE_ARTIFACT_ID_WORKFLOW: \$\{\{ needs\.preparation\.outputs\.candidateArtifactId_workflow \}\}\s*$' -Expected 1
+Assert-JobCount -Job "publication" -Name "the vm id guard reads the preparation job's own declared output" -Pattern '^ {10}CANDIDATE_ARTIFACT_ID_VM: \$\{\{ needs\.preparation\.outputs\.candidateArtifactId_vm \}\}\s*$' -Expected 1
 Assert-JobCount -Job "publication" -Name "the resolver id guard reads the preparation job's own declared output" -Pattern '^ {10}CANDIDATE_ARTIFACT_ID_RESOLVER: \$\{\{ needs\.preparation\.outputs\.candidateArtifactId_resolver \}\}\s*$' -Expected 1
-Assert-JobCount -Job "publication" -Name "publication transfers every transport through the pinned official action" -Pattern '^ {8}uses: actions/download-artifact@[0-9a-f]{40} # v\S+\s*$' -Expected 4
-Assert-JobCount -Job "publication" -Name "publication addresses every transfer by an exact declared artifact id" -Pattern '^ {10}artifact-ids: \$\{\{ needs\.' -Expected 4
+Assert-JobCount -Job "publication" -Name "publication transfers every transport through the pinned official action" -Pattern '^ {8}uses: actions/download-artifact@[0-9a-f]{40} # v\S+\s*$' -Expected 5
+Assert-JobCount -Job "publication" -Name "publication addresses every transfer by an exact declared artifact id" -Pattern '^ {10}artifact-ids: \$\{\{ needs\.' -Expected 5
 Assert-JobCount -Job "publication" -Name "publication restates no artifact identity beyond the pinned action" -Pattern '^ {10}(pattern|run-id|repository|github-token|merge-multiple):' -Expected 0
 Assert-JobCount -Job "publication" -Name "no publication step selects an artifact by name" -Pattern '^ {10}name: ' -Expected 1
 Assert-JobCount -Job "publication" -Name "publication ships no hand-written artifact client" -Pattern '(Invoke-WebRequest|Invoke-RestMethod|Expand-Archive|Save-ArtifactTransport|Get-FileHash|api\.github\.com)' -Expected 0
