@@ -79,8 +79,9 @@ consumer descriptor, launcher, and tool-facing contracts.
 `analyze` runs a fresh non-incremental build for a workspace-relative `target`
 project, solution, or `.cs` file-based app. It also checks `.fsx` scripts as
 described below. Inputs
-include `configuration`, `noRestore`, `checks` (only `diagnostics`), and
-`timeoutMs`.
+include `configuration`, `noRestore`, `checks` (exactly one of `diagnostics` or
+`format`), and `timeoutMs`. The `format` check is described under Format and also
+accepts `.fs` targets.
 
 The result contains `ok`, `runId`, `operation`, `status`, `exitCode`,
 `durationMs`, `verdict`, `reason`, `errorCount`, `warningCount`,
@@ -196,6 +197,67 @@ Inconclusive script reasons are:
 | `script check was cancelled` |
 | `script result validation exceeded the deadline` |
 | `script result validation was cancelled` |
+
+### Format
+
+`checks: ["format"]` is check-only: it never writes sources, passes no
+`--severity`, runs no analyzers, and does not install or restore tools.
+Restore output under `obj/` can appear. `configuration` is rejected; `noRestore`
+is rejected for `.fs` targets and otherwise adds `--no-restore`.
+
+Routing:
+
+- Project, solution, or no target: `dotnet format whitespace <workspace>
+  --verify-no-changes --report <file> --binarylog <file>`, then, when the binlog
+  shows a C# or VB compiler task, `dotnet format style` with the same arguments
+  without the binlog. The binlog supplies projects, compiler tasks, and sources.
+- `.cs` file: the owning `.csproj` is the nearest ancestor directory holding
+  exactly one, otherwise the file is checked as a file-based app. The file runs
+  with `--include <workspace-relative path>`, because `dotnet format` silently
+  matches nothing for an absolute `--include`. The file must appear in a `Csc`
+  task's sources.
+- F# sources of a loaded project, and `.fs` or `.fsx` targets (the file only):
+  `dotnet tool run fantomas check <./relative files>` in batches of at most
+  24000 argument characters. Consumers pin `fantomas` in `.config/dotnet-tools.json` or
+  `dotnet-tools.json` and run `dotnet tool restore` themselves. `.fantomasignore`
+  and `.editorconfig` are honoured.
+
+Findings have `checker` = `format` and severity `error`. `dotnet format`
+findings carry the diagnostic id, line, and column; Fantomas findings have no
+code or location. `project` is the owning project when known. Coverage is
+`observed` for a project whose format steps were definitive, `skipped` for a
+project with no compiler task, and `unknown` otherwise.
+
+Stdout and stderr are the step outputs concatenated in step order without
+boundary markers. When no process runs, `exitCode` is 0 with an `inconclusive`
+verdict. The deadline covers every step and the binlog scan; later steps are
+not started once it expires.
+
+Inconclusive reasons are:
+
+| Reason |
+| --- |
+| `format check timed out` |
+| `format check was cancelled` |
+| `analysis budget exceeded; counts are lower bounds` |
+| `owning project of the .cs file is ambiguous` |
+| `dotnet format <subcommand> exited with code <n>` |
+| `format binlog missing`, `format binlog exceeds size limit`, `format binlog could not be read` |
+| `dotnet format report is missing or invalid` |
+| `dotnet format exit code and report disagree` |
+| `the .cs file is not compiled by its owning project` |
+| `the .cs file was not loaded by dotnet format` |
+| `no project was loaded by dotnet format` |
+| `F# intermediate output directory unavailable`, `F# source outside the workspace or not checkable` |
+| `Fantomas is not declared in the workspace tool manifest` |
+| `Fantomas could not check every file (tool unavailable or not restored, parse error, or missing input)` |
+| `Fantomas exited with code <n>` |
+| `Fantomas output could not be matched to the checked files` |
+| `coverage incomplete: <n> skipped, <n> unknown` |
+| `no project or file was checked` |
+
+Limitation: in a solution run, a member project that fails to load is absent
+from the binlog and reported only on stderr, so it does not appear in coverage.
 
 ## Run
 

@@ -106,6 +106,9 @@ module AuthorizedInvocation =
     let stdin (AuthorizedInvocation invocation) = invocation.Stdin
     let target (AuthorizedInvocation invocation) = invocation.AuthorizedPath.Target
 
+    let withArguments arguments (AuthorizedInvocation invocation) =
+        AuthorizedInvocation { invocation with Arguments = arguments }
+
     let revalidate (AuthorizedInvocation invocation) =
         PathAuthorization.revalidate invocation.AuthorizedPath
 
@@ -154,11 +157,24 @@ module Invocation =
                       AuthorizedPath = authorized }
         }
 
+    // includeFile is workspace-relative: dotnet format silently matches nothing for an absolute --include.
+    let formatArguments subcommand workspace (includeFile: string option) noRestore report (binlog: string option) =
+        [ "format"; subcommand; workspace; "--verify-no-changes"; "--report"; report ]
+        @ (includeFile |> Option.map (fun file -> [ "--include"; file ]) |> Option.defaultValue [])
+        @ (if noRestore then [ "--no-restore" ] else [])
+        @ (binlog |> Option.map (fun path -> [ "--binarylog"; path ]) |> Option.defaultValue [])
+
+    let fantomasArguments (files: string list) = [ "tool"; "run"; "fantomas"; "check" ] @ files
+
     let analyze workspaceRoot (dotnetHost: string) budgets (options: AnalyzeOptions) (paths: ArtifactPaths) =
         result {
             let! authorized = PathAuthorization.authorize VerificationOperation.Analyze workspaceRoot options.Target
             let! executable = AuthorizedInvocation.validateInjectedHost authorized.WorkspaceRoot dotnetHost
-            let isScript = authorized.Target |> Option.exists (fun path -> String.Equals(Path.GetExtension path, ".fsx", StringComparison.OrdinalIgnoreCase))
+            let hasExtension extension =
+                authorized.Target
+                |> Option.exists (fun path -> String.Equals(Path.GetExtension path, extension, StringComparison.OrdinalIgnoreCase))
+            let isScript = hasExtension ".fsx"
+            let isFormat = options.Checks = Some [ "format" ]
             if isScript && options.Configuration.IsSome then
                 return! Error(InvalidInput "configuration is not supported for .fsx targets")
             if isScript && options.NoRestore.IsSome then
@@ -166,9 +182,26 @@ module Invocation =
             let! configuration = ConfigurationName.validate options.Configuration
             let! timeout = Budgets.validateTimeout budgets options.Timeout
             let checks = options.Checks |> Option.defaultValue [ "diagnostics" ]
-            if List.isEmpty checks || checks |> List.exists ((<>) "diagnostics") then
-                return! Error(InvalidInput "checks supports only: diagnostics")
+            if checks <> [ "diagnostics" ] && checks <> [ "format" ] then
+                return! Error(InvalidInput "checks supports exactly one of: diagnostics, format")
+            elif isFormat then
+                if options.Configuration.IsSome then
+                    return! Error(InvalidInput "configuration is not supported for the format check")
+                if hasExtension ".fs" && options.NoRestore.IsSome then
+                    return! Error(InvalidInput "noRestore is not supported for .fs targets")
+                // Format steps are built per run by the service and launched through withArguments.
+                return
+                    AuthorizedInvocation
+                        { Operation = VerificationOperation.Analyze
+                          Executable = executable
+                          WorkspaceRoot = authorized.WorkspaceRoot
+                          Arguments = []
+                          Stdin = ""
+                          Timeout = timeout
+                          AuthorizedPath = authorized }
             else
+                if hasExtension ".fs" then
+                    return! Error(InvalidInput "target must be a .NET project, solution, .cs or .fsx file")
                 let target = targetArgument authorized.WorkspaceRoot authorized.Target
                 let worker = Path.Combine(AppContext.BaseDirectory, "ScriptCheck.fsx")
                 if isScript then

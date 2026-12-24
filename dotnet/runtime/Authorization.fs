@@ -180,7 +180,7 @@ module PathAuthorization =
                          (if operation = VerificationOperation.Run then
                               [ ".cs"; ".fsx" ]
                           elif operation = VerificationOperation.Analyze then
-                              [ ".sln"; ".slnx"; ".csproj"; ".fsproj"; ".vbproj"; ".cs"; ".fsx" ]
+                              [ ".sln"; ".slnx"; ".csproj"; ".fsproj"; ".vbproj"; ".cs"; ".fs"; ".fsx" ]
                           else
                              [ ".sln"; ".slnx"; ".csproj"; ".fsproj"; ".vbproj" ])
                         |> List.exists (fun item -> item.Equals(extension, StringComparison.OrdinalIgnoreCase))
