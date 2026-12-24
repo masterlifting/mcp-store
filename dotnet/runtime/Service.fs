@@ -113,6 +113,7 @@ type DotnetService(
           Stderr = ""
           Binlog = ""
           Trx = ""
+          ScriptResult = ""
           ParsedEvidence = "" }
 
     let readOutput execution =
@@ -328,6 +329,7 @@ type DotnetService(
             | Error error -> return Error error
             | Ok initial ->
                 let path = AuthorizedInvocation.target initial
+                let isScript = path |> Option.exists (fun value -> String.Equals(Path.GetExtension value, ".fsx", StringComparison.OrdinalIgnoreCase))
                 let timeout = AuthorizedInvocation.timeout initial
                 let remaining () = timeout - stopwatch.Elapsed
                 let lease =
@@ -367,12 +369,12 @@ type DotnetService(
                                         let! analysis, overrideStatus =
                                             task {
                                                 match execution.Status with
-                                                | ProcessStatus.TimedOut -> return emptyEvidence "build timed out", None
-                                                | ProcessStatus.Cancelled -> return emptyEvidence "build was cancelled", None
+                                                | ProcessStatus.TimedOut -> return emptyEvidence (if isScript then "script check timed out" else "build timed out"), None
+                                                | ProcessStatus.Cancelled -> return emptyEvidence (if isScript then "script check was cancelled" else "build was cancelled"), None
                                                 | ProcessStatus.Completed exitCode ->
                                                     let time = remaining ()
                                                     if time <= TimeSpan.Zero then
-                                                        return emptyEvidence "binlog replay exceeded the deadline", Some VerificationStatus.TimedOut
+                                                        return emptyEvidence (if isScript then "script result validation exceeded the deadline" else "binlog replay exceeded the deadline"), Some VerificationStatus.TimedOut
                                                     else
                                                         use linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
                                                         linked.CancelAfter(time)
@@ -382,20 +384,30 @@ type DotnetService(
                                                                     let extension = Path.GetExtension value
                                                                     String.Equals(extension, ".sln", StringComparison.OrdinalIgnoreCase)
                                                                     || String.Equals(extension, ".slnx", StringComparison.OrdinalIgnoreCase))
-                                                            let! value = Task.Run(fun () -> Binlog.analyze root handle.Paths.Binlog Budgets.DefaultArtifactQuotas.MaxBinlogBytes isSolution linked.Token)
+                                                            let! value = Task.Run(fun () -> if isScript then ScriptResult.analyze root path.Value handle.Paths.ScriptResult exitCode else Binlog.analyze root handle.Paths.Binlog Budgets.DefaultArtifactQuotas.MaxBinlogBytes isSolution linked.Token)
                                                             linked.Token.ThrowIfCancellationRequested()
                                                             let value =
-                                                                if exitCode <> 0 && value.Verdict = AnalysisVerdict.Clean then
+                                                                if not isScript && exitCode <> 0 && value.Verdict = AnalysisVerdict.Clean then
                                                                     { value with Verdict = AnalysisVerdict.Inconclusive "build exited unsuccessfully without a logged diagnostic" }
                                                                 else value
                                                             return value, None
                                                         with :? OperationCanceledException ->
                                                             if cancellationToken.IsCancellationRequested then
-                                                                return emptyEvidence "binlog replay was cancelled", Some VerificationStatus.Cancelled
+                                                                return emptyEvidence (if isScript then "script result validation was cancelled" else "binlog replay was cancelled"), Some VerificationStatus.Cancelled
                                                             else
-                                                                return emptyEvidence "binlog replay exceeded the deadline", Some VerificationStatus.TimedOut
+                                                                return emptyEvidence (if isScript then "script result validation exceeded the deadline" else "binlog replay exceeded the deadline"), Some VerificationStatus.TimedOut
                                             }
-                                        let diagnostics = Parsers.buildDiagnostics stdout stderr
+                                        let diagnostics =
+                                            if isScript then
+                                                analysis.Findings
+                                                |> List.map (fun finding ->
+                                                    { Severity = finding.Severity
+                                                      Code = finding.Code
+                                                      File = finding.File
+                                                      Line = finding.StartLine
+                                                      Column = finding.StartColumn
+                                                      Message = finding.Message })
+                                            else Parsers.buildDiagnostics stdout stderr
                                         let! completion = complete handle execution VerificationOperation.Analyze diagnostics None (Some analysis)
                                         match completion with
                                         | Error(ArtifactQuotaExceeded message) -> return Ok(quotaResult message)

@@ -20,18 +20,7 @@ module Binlog =
         not (String.IsNullOrWhiteSpace path)
         && not ([ ".sln"; ".slnx"; ".metaproj" ] |> List.exists (fun ext -> path.EndsWith(ext, StringComparison.OrdinalIgnoreCase)))
 
-    let private relativePath root (path: string) =
-        if String.IsNullOrWhiteSpace path then path
-        else
-            try
-                let absolute = if Path.IsPathRooted path then Path.GetFullPath path else Path.GetFullPath(path, root)
-                let relative = Path.GetRelativePath(root, absolute)
-                if Path.IsPathRooted relative || relative = ".." || relative.StartsWith(".." + string Path.DirectorySeparatorChar, StringComparison.Ordinal) then path
-                else relative.Replace('\\', '/')
-            with
-            | :? ArgumentException -> path
-            | :? NotSupportedException -> path
-            | :? PathTooLongException -> path
+    let private relativePath = PathAuthorization.relativePath
 
     let analyze (workspaceRoot: string) (binlogPath: string) (maxBytes: int64) (isSolution: bool) (cancellationToken: CancellationToken) : AnalysisEvidence =
         let evaluations = Dictionary<int, string option * bool>()

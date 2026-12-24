@@ -30,8 +30,12 @@
     <Compile Include="runtime/Parsers.fs" />
     <Compile Include="runtime/Artifacts.fs" />
     <Compile Include="runtime/Binlog.fs" />
+    <Compile Include="runtime/ScriptResult.fs" />
     <Compile Include="runtime/Service.fs" />
     <Compile Include="../infrastructure/mcp/Adapter.fs" />
     <Compile Include="protocol/Host.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="runtime/script/ScriptCheck.fsx" Link="ScriptCheck.fsx" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

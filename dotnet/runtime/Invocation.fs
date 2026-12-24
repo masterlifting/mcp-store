@@ -10,6 +10,7 @@ type ArtifactPaths =
       Stderr: string
       Binlog: string
       Trx: string
+      ScriptResult: string
       ParsedEvidence: string }
 
 type private InvocationData =
@@ -114,6 +115,18 @@ module Invocation =
         | Some path -> [ Path.GetFullPath path ]
         | None -> [ root ]
 
+    let private validateScriptWorker path =
+        try
+            if not (File.Exists path) || Directory.Exists path then
+                Error(ArtifactFailure "script worker is not a regular file")
+            elif (File.GetAttributes path).HasFlag FileAttributes.ReparsePoint then
+                Error(ArtifactFailure "script worker must not be a reparse point")
+            else
+                Ok()
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> Error(ArtifactFailure "script worker could not be inspected")
+
     let build workspaceRoot (dotnetHost: string) budgets (options: BuildOptions) (paths: ArtifactPaths) =
         result {
             let! authorized = PathAuthorization.authorize VerificationOperation.Build workspaceRoot options.Target
@@ -145,6 +158,11 @@ module Invocation =
         result {
             let! authorized = PathAuthorization.authorize VerificationOperation.Analyze workspaceRoot options.Target
             let! executable = AuthorizedInvocation.validateInjectedHost authorized.WorkspaceRoot dotnetHost
+            let isScript = authorized.Target |> Option.exists (fun path -> String.Equals(Path.GetExtension path, ".fsx", StringComparison.OrdinalIgnoreCase))
+            if isScript && options.Configuration.IsSome then
+                return! Error(InvalidInput "configuration is not supported for .fsx targets")
+            if isScript && options.NoRestore.IsSome then
+                return! Error(InvalidInput "noRestore is not supported for .fsx targets")
             let! configuration = ConfigurationName.validate options.Configuration
             let! timeout = Budgets.validateTimeout budgets options.Timeout
             let checks = options.Checks |> Option.defaultValue [ "diagnostics" ]
@@ -152,12 +170,20 @@ module Invocation =
                 return! Error(InvalidInput "checks supports only: diagnostics")
             else
                 let target = targetArgument authorized.WorkspaceRoot authorized.Target
+                let worker = Path.Combine(AppContext.BaseDirectory, "ScriptCheck.fsx")
+                if isScript then
+                    do! validateScriptWorker worker
                 let arguments =
-                    [ "build" ]
-                    @ target
-                    @ [ "--configuration"; configuration; "--nologo"; "--verbosity"; "minimal"; "--no-incremental" ]
-                    @ (if options.NoRestore |> Option.defaultValue false then [ "--no-restore" ] else [])
-                    @ [ $"/bl:{paths.Binlog}" ]
+                    if isScript then
+                        [ "fsi"; "--nologo"; "-r:FSharp.Compiler.Service"; "--exec"; worker; "--"
+                          authorized.WorkspaceRoot; PathAuthorization.relativePath authorized.WorkspaceRoot authorized.Target.Value
+                          paths.ScriptResult ]
+                    else
+                        [ "build" ]
+                        @ target
+                        @ [ "--configuration"; configuration; "--nologo"; "--verbosity"; "minimal"; "--no-incremental" ]
+                        @ (if options.NoRestore |> Option.defaultValue false then [ "--no-restore" ] else [])
+                        @ [ $"/bl:{paths.Binlog}" ]
                 return
                     AuthorizedInvocation
                         { Operation = VerificationOperation.Analyze
