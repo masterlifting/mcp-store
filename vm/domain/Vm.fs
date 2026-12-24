@@ -94,7 +94,6 @@ module Vm =
             | true, code -> Ok code
             | _ -> Error(NativeFailed "invalid wsb ExitCode response"))
 
-    let configuration inputPath outputPath =
-        let input = SecurityElement.Escape inputPath
+    let configuration outputPath =
         let output = SecurityElement.Escape outputPath
-        $"""<Configuration><vGPU>Disable</vGPU><Networking>Disable</Networking><AudioInput>Disable</AudioInput><VideoInput>Disable</VideoInput><PrinterRedirection>Disable</PrinterRedirection><ClipboardRedirection>Disable</ClipboardRedirection><MappedFolders><MappedFolder><HostFolder>{input}</HostFolder><SandboxFolder>{guestInPath}</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder><MappedFolder><HostFolder>{output}</HostFolder><SandboxFolder>{guestOutPath}</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder></MappedFolders></Configuration>"""
+        $"""<Configuration><vGPU>Disable</vGPU><Networking>Disable</Networking><AudioInput>Disable</AudioInput><VideoInput>Disable</VideoInput><PrinterRedirection>Disable</PrinterRedirection><ClipboardRedirection>Disable</ClipboardRedirection><MappedFolders><MappedFolder><HostFolder>{output}</HostFolder><SandboxFolder>{guestOutPath}</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder></MappedFolders></Configuration>"""

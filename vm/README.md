@@ -21,8 +21,9 @@ another ID is not owned and can remain running until the operator runs `wsb stop
 `create` is bounded by `startupTimeoutMs` plus a 15-second reconciliation grace,
 plus up to 30 seconds for stop after cancellation. `execute` is bounded by
 `timeoutMs` plus a 30-second stop or diagnosis grace.
-Each execution stages inputs under `C:\vm\in\<n>`; earlier inputs remain visible
-until the guest stops. The writable output mapping is guest-scoped: commands can
+Each execution with inputs stages them on the host and shares them read-only
+with `wsb share` at `C:\vm\in\<n>`, inside the `timeoutMs` budget; a failed share
+returns `NATIVE_FAILED`. Earlier inputs remain visible until the guest stops. The writable output mapping is guest-scoped: commands can
 read and change earlier executions' outputs. Run-scoped paths refer to the guest
 run directory.
 On MCP cancellation, the server stops the guest (or the stop can be unconfirmed)

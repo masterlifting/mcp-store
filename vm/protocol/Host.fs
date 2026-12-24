@@ -201,7 +201,7 @@ module private Host =
                         Sandbox.createDirectory guest
                         created.TryAdd(guest.Id, ()) |> ignore
                         let clock = Diagnostics.Stopwatch.StartNew()
-                        let config = Vm.configuration (Sandbox.inputPath guest.Id) (Sandbox.outputPath guest.Id)
+                        let config = Vm.configuration (Sandbox.outputPath guest.Id)
                         let! started = Sandbox.start guest.Id config timeout token
                         let mutable state = Unknown
                         match started with
@@ -335,13 +335,28 @@ module private Host =
                                 | Error error -> stagingError <- Some error
                                 | Ok values ->
                                     staged <- values
-                                    let remaining = max TimeSpan.Zero (TimeSpan.FromMilliseconds(float timeout) - clock.Elapsed)
+                                    let budgetLeft () = max TimeSpan.Zero (TimeSpan.FromMilliseconds(float timeout) - clock.Elapsed)
                                     let nativeRunAs = if runAs = "system" then "System" else "ExistingLogin"
-                                    if remaining > TimeSpan.Zero && not linked.IsCancellationRequested then
-                                        let! execution = Sandbox.exec guest.Id (Some Vm.guestOutPath) (Vm.command name args.Command) nativeRunAs remaining linked.Token
-                                        result <- if execution = Cancelled && not token.IsCancellationRequested then TimedOut else execution
-                                    elif token.IsCancellationRequested then
-                                        result <- Cancelled
+                                    let! shared =
+                                        task {
+                                            if values.IsEmpty then
+                                                return Exited(0, "", "")
+                                            else
+                                                return!
+                                                    Sandbox.share guest.Id (Path.Combine(Sandbox.inputPath guest.Id, name)) (Vm.guestInPath + @"\" + name) (budgetLeft ()) linked.Token
+                                        }
+                                    match shared with
+                                    | Exited(0, _, _) ->
+                                        let remaining = budgetLeft ()
+                                        if remaining > TimeSpan.Zero && not linked.IsCancellationRequested then
+                                            let! execution = Sandbox.exec guest.Id (Some Vm.guestOutPath) (Vm.command name args.Command) nativeRunAs remaining linked.Token
+                                            result <- if execution = Cancelled && not token.IsCancellationRequested then TimedOut else execution
+                                        elif token.IsCancellationRequested then
+                                            result <- Cancelled
+                                    | Exited(code, _, error) -> stagingError <- Some(NativeFailed $"wsb share failed with exit code {code}: {error}")
+                                    | StartFailed message -> stagingError <- Some(PrerequisiteMissing message)
+                                    | TimedOut -> result <- TimedOut
+                                    | Cancelled -> result <- if token.IsCancellationRequested then Cancelled else TimedOut
                             with
                             | :? OperationCanceledException -> result <- if token.IsCancellationRequested then Cancelled else TimedOut
                             | :? IOException as error -> stagingError <- Some(NativeFailed error.Message)

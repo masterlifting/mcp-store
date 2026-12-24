@@ -253,6 +253,9 @@ module Sandbox =
         let directoryArgs = match guestDirectory with Some path -> [ "-d"; path ] | None -> []
         run ([ "exec"; "--id"; string id ] @ directoryArgs @ [ "-c"; command; "-r"; runAs; "--raw" ]) timeout cancellationToken
 
+    let share id hostPath guestPath timeout cancellationToken =
+        run [ "share"; "--id"; string id; "-f"; hostPath; "-s"; guestPath ] timeout cancellationToken
+
     let probe id runAs timeout cancellationToken =
         exec id None "cmd.exe /c exit 0" runAs timeout cancellationToken
 
