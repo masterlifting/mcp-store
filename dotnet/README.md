@@ -227,9 +227,11 @@ Routing:
 
 Findings have `checker` = `format` and severity `error`. `dotnet format`
 findings carry the diagnostic id, line, and column; Fantomas findings have no
-code or location. `project` is the owning project when known; a source that
-several projects compile gives findings with `project: null`, and an F# source
-is passed to Fantomas once. Coverage is
+code or location. `project` is the owning project when known. For a project,
+solution, or workspace target, a source that more than one of the checked
+projects compiles gives findings with `project: null`, and an F# source is
+passed to Fantomas once; a `.cs` target names the project selected for it.
+Coverage is
 `observed` for a project whose format steps were definitive, `skipped` for a
 project with no compiler task, and `unknown` otherwise.
 
