@@ -12,11 +12,13 @@ type AuthorizedPath =
       FormatCheck: bool }
 
 module PathAuthorization =
-    let private comparison =
+    let comparison =
         if OperatingSystem.IsWindows() then
             StringComparison.OrdinalIgnoreCase
         else
             StringComparison.Ordinal
+
+    let comparer = StringComparer.FromComparison comparison
 
     let private normalize (path: string) =
         let full = Path.GetFullPath path

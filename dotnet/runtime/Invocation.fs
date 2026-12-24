@@ -186,46 +186,37 @@ module Invocation =
             let checks = options.Checks |> Option.defaultValue [ "diagnostics" ]
             if checks <> [ "diagnostics" ] && checks <> [ "format" ] then
                 return! Error(InvalidInput "checks supports exactly one of: diagnostics, format")
-            elif isFormat then
+            if isFormat then
                 if options.Configuration.IsSome then
                     return! Error(InvalidInput "configuration is not supported for the format check")
                 if hasExtension ".fs" && options.NoRestore.IsSome then
                     return! Error(InvalidInput "noRestore is not supported for .fs targets")
-                // Format steps are built per run by the service and launched through withArguments.
-                return
-                    AuthorizedInvocation
-                        { Operation = VerificationOperation.Analyze
-                          Executable = executable
-                          WorkspaceRoot = authorized.WorkspaceRoot
-                          Arguments = []
-                          Stdin = ""
-                          Timeout = timeout
-                          AuthorizedPath = authorized }
-            else
-                let target = targetArgument authorized.WorkspaceRoot authorized.Target
-                let worker = Path.Combine(AppContext.BaseDirectory, "ScriptCheck.fsx")
-                if isScript then
-                    do! validateScriptWorker worker
-                let arguments =
-                    if isScript then
-                        [ "fsi"; "--nologo"; "-r:FSharp.Compiler.Service"; "--exec"; worker; "--"
-                          authorized.WorkspaceRoot; PathAuthorization.relativePath authorized.WorkspaceRoot authorized.Target.Value
-                          paths.ScriptResult ]
-                    else
-                        [ "build" ]
-                        @ target
-                        @ [ "--configuration"; configuration; "--nologo"; "--verbosity"; "minimal"; "--no-incremental" ]
-                        @ (if options.NoRestore |> Option.defaultValue false then [ "--no-restore" ] else [])
-                        @ [ $"/bl:{paths.Binlog}" ]
-                return
-                    AuthorizedInvocation
-                        { Operation = VerificationOperation.Analyze
-                          Executable = executable
-                          WorkspaceRoot = authorized.WorkspaceRoot
-                          Arguments = arguments
-                          Stdin = ""
-                          Timeout = timeout
-                          AuthorizedPath = authorized }
+            let worker = Path.Combine(AppContext.BaseDirectory, "ScriptCheck.fsx")
+            if isScript && not isFormat then
+                do! validateScriptWorker worker
+            let arguments =
+                if isFormat then
+                    // Format steps are built per run by the service and launched through withArguments.
+                    []
+                elif isScript then
+                    [ "fsi"; "--nologo"; "-r:FSharp.Compiler.Service"; "--exec"; worker; "--"
+                      authorized.WorkspaceRoot; PathAuthorization.relativePath authorized.WorkspaceRoot authorized.Target.Value
+                      paths.ScriptResult ]
+                else
+                    [ "build" ]
+                    @ targetArgument authorized.WorkspaceRoot authorized.Target
+                    @ [ "--configuration"; configuration; "--nologo"; "--verbosity"; "minimal"; "--no-incremental" ]
+                    @ (if options.NoRestore |> Option.defaultValue false then [ "--no-restore" ] else [])
+                    @ [ $"/bl:{paths.Binlog}" ]
+            return
+                AuthorizedInvocation
+                    { Operation = VerificationOperation.Analyze
+                      Executable = executable
+                      WorkspaceRoot = authorized.WorkspaceRoot
+                      Arguments = arguments
+                      Stdin = ""
+                      Timeout = timeout
+                      AuthorizedPath = authorized }
         }
 
     let test workspaceRoot (dotnetHost: string) budgets (options: TestOptions) (paths: ArtifactPaths) =

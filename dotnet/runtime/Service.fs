@@ -187,13 +187,12 @@ type DotnetService(
         task {
             let started = Stopwatch.StartNew()
             let quotas = Budgets.DefaultArtifactQuotas
-            let comparer = Format.comparer
+            let comparer = PathAuthorization.comparer
             let target = AuthorizedInvocation.target invocation
             let extension = target |> Option.map (fun value -> Path.GetExtension(value).ToLowerInvariant()) |> Option.defaultValue ""
             let key = target |> Option.map (fun value -> Path.GetRelativePath(root, value)) |> Option.defaultValue "."
             let noRestore = options.NoRestore |> Option.defaultValue false
             let processes = ResizeArray<CapturedProcess>()
-            let stepFiles = ResizeArray<ArtifactPaths>()
             let findings = ResizeArray<AnalysisFinding>()
             let conditions = ResizeArray<int * string>()
             let states = Dictionary<string, CoverageState>(StringComparer.Ordinal)
@@ -221,7 +220,6 @@ type DotnetService(
                         return None
                     else
                         let paths = Format.stepPaths handle.Paths index
-                        stepFiles.Add paths
                         // Later steps use the launch-boundary check too; its outcome is a timeout or cancellation, not an envelope error.
                         let! result =
                             ProcessRunner.runWithQuotas
@@ -382,12 +380,14 @@ type DotnetService(
                     let whitespaceChanges = changesOf first
                     let! scanned = scanBinlog ()
                     let loaded =
-                        scanned
-                        |> Option.filter (fun scan -> scan.Failure.IsNone && not (List.isEmpty scan.Projects || List.isEmpty scan.Compilers))
-                    match scanned with
-                    | Some scan when scan.Failure.IsSome -> conditions.Add(8, scan.Failure.Value)
-                    | Some _ when loaded.IsNone -> conditions.Add(12, "no project was loaded by dotnet format")
-                    | _ -> ()
+                        match scanned with
+                        | Some scan when scan.Failure.IsSome ->
+                            conditions.Add(8, scan.Failure.Value)
+                            None
+                        | Some scan when List.isEmpty scan.Projects || List.isEmpty scan.Compilers ->
+                            conditions.Add(12, "no project was loaded by dotnet format")
+                            None
+                        | scanned -> scanned
                     let sourceOwners = Dictionary<string, string>(comparer)
                     for scan in Option.toList loaded do
                         for compiler in scan.Compilers |> List.filter (fun item -> item.Compiler <> "Fsc") do
@@ -402,10 +402,9 @@ type DotnetService(
                     | None -> ()
                     | Some scan ->
                         if scan.Budget then conditions.Add(5, Budgets.AnalysisBudgetReason)
-                        let whitespaceOk = whitespaceChanges.IsSome
                         let hasCSharp = scan.Compilers |> List.exists (fun item -> item.Compiler <> "Fsc")
                         let mutable styleOk = not hasCSharp
-                        if whitespaceOk && hasCSharp && not (blocked ()) then
+                        if whitespaceChanges.IsSome && hasCSharp && not (blocked ()) then
                             match! formatStep "style" workspace None false with
                             | Some step ->
                                 match changesOf step with
@@ -436,7 +435,7 @@ type DotnetService(
                                 if List.isEmpty kinds then CoverageState.Skipped
                                 elif List.contains "Fsc" kinds then
                                     if fantomasChecked project && not (unknown.ContainsKey project) then CoverageState.Observed else CoverageState.Unknown
-                                elif whitespaceOk && styleOk then CoverageState.Observed
+                                elif whitespaceChanges.IsSome && styleOk then CoverageState.Observed
                                 else CoverageState.Unknown
                         if not (blocked ()) then
                             match selectedSolution () with
@@ -480,10 +479,9 @@ type DotnetService(
                                     && item.Sources |> List.exists (fun source -> comparer.Equals(source, file)))
                             | _ -> []
                         // A capped scan keeps only a prefix of the sources, so absence from it proves nothing.
-                        let budgetHit = scanned |> Option.exists (fun scan -> scan.Failure.IsNone && scan.Budget)
                         match scanned with
                         | Some scan when scan.Failure.IsSome -> conditions.Add(8, scan.Failure.Value)
-                        | Some _ when budgetHit -> conditions.Add(5, Budgets.AnalysisBudgetReason)
+                        | Some scan when scan.Budget -> conditions.Add(5, Budgets.AnalysisBudgetReason)
                         | Some _ when List.isEmpty compiled ->
                             conditions.Add(
                                 11,
@@ -519,7 +517,8 @@ type DotnetService(
                 | _ -> ()
                 if states.Count = 0 && not (conditions |> Seq.exists (fun (rank, _) -> rank = 8 || rank = 12)) then
                     states[key] <- CoverageState.Unknown
-                match Format.concatenate handle.Paths (List.ofSeq stepFiles) with
+                // A failed launch stops later steps, so at most one step file follows the captured processes; concatenate skips a missing one.
+                match Format.concatenate handle.Paths (List.init (processes.Count + 1) (Format.stepPaths handle.Paths)) with
                 | Error error -> return Error error
                 | Ok() ->
                     let combined =

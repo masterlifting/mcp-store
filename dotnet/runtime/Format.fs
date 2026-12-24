@@ -35,12 +35,6 @@ type CsOwner =
     | Ambiguous
 
 module Format =
-    let comparer =
-        if OperatingSystem.IsWindows() then StringComparer.OrdinalIgnoreCase else StringComparer.Ordinal
-
-    let private comparison =
-        if OperatingSystem.IsWindows() then StringComparison.OrdinalIgnoreCase else StringComparison.Ordinal
-
     let private maxReportBytes = 16L * 1024L * 1024L
     let private maxManifestBytes = 1024L * 1024L
     // Windows caps a command line at 32,767 characters; the margin covers the fixed arguments.
@@ -57,7 +51,7 @@ module Format =
 
     let owningProject (root: string) (file: string) =
         let atRoot (directory: string) =
-            comparer.Equals(Path.TrimEndingDirectorySeparator directory, Path.TrimEndingDirectorySeparator root)
+            PathAuthorization.comparer.Equals(Path.TrimEndingDirectorySeparator directory, Path.TrimEndingDirectorySeparator root)
 
         let rec walk (directory: string) =
             let projects =
@@ -82,7 +76,7 @@ module Format =
     let scan (root: string) (binlogPath: string) (maxBytes: int64) (token: CancellationToken) : ProjectScan =
         let started = Dictionary<int, string>()
         let projects = ResizeArray<string>()
-        let seen = HashSet<string>(comparer)
+        let seen = HashSet<string>(PathAuthorization.comparer)
         let tasks = Dictionary<int * int, string * string>()
         let sources = Dictionary<int * int, ResizeArray<string>>()
         let outputs = Dictionary<int * int, string>()
@@ -248,9 +242,9 @@ module Format =
 
     /// F# sources to check as (project, workspace-relative path), unique per project, and per-project reasons for sources that cannot be checked.
     let fsharpSources (root: string) (compilers: CompilerProject list) =
-        let seen = HashSet<string>(comparer)
+        let seen = HashSet<string>(PathAuthorization.comparer)
         let files = ResizeArray<string * string>()
-        let unknown = Dictionary<string, string>(comparer)
+        let unknown = Dictionary<string, string>(PathAuthorization.comparer)
         for compiler in compilers |> List.filter (fun item -> item.Compiler = "Fsc") do
             match compiler.OutputAssembly with
             | None -> unknown[compiler.ProjectFile] <- "F# intermediate output directory unavailable"
@@ -258,7 +252,7 @@ module Format =
             | Some output ->
                 let generated = Path.TrimEndingDirectorySeparator(Path.GetDirectoryName output) + string Path.DirectorySeparatorChar
                 for source in compiler.Sources do
-                    if not (source.StartsWith(generated, comparison)) then
+                    if not (source.StartsWith(generated, PathAuthorization.comparison)) then
                         let relative = Path.GetRelativePath(root, source)
                         let checkable =
                             [ ".fs"; ".fsi"; ".fsx" ] |> List.exists (fun ext -> String.Equals(Path.GetExtension relative, ext, StringComparison.OrdinalIgnoreCase))
