@@ -187,8 +187,7 @@ type DotnetService(
         task {
             let started = Stopwatch.StartNew()
             let quotas = Budgets.DefaultArtifactQuotas
-            let comparer = if OperatingSystem.IsWindows() then StringComparer.OrdinalIgnoreCase else StringComparer.Ordinal
-            let budgetReason = "analysis budget exceeded; counts are lower bounds"
+            let comparer = Format.comparer
             let target = AuthorizedInvocation.target invocation
             let extension = target |> Option.map (fun value -> Path.GetExtension(value).ToLowerInvariant()) |> Option.defaultValue ""
             let key = target |> Option.map (fun value -> Path.GetRelativePath(root, value)) |> Option.defaultValue "."
@@ -297,14 +296,22 @@ type DotnetService(
                 for change in changes do
                     findings.Add(Format.changeFinding (ownerOf change) change)
 
-            // files are (project, workspace-relative path); returns the arguments of every source whose batch gave a definitive result.
+            // files are (project, workspace-relative path); a source compiled by several projects is checked once and reported without a project.
+            // Returns the arguments of every source whose batch gave a definitive result.
             let fantomas (files: (string option * string) list) =
                 task {
-                    let owners = Dictionary<string, string option * string>(StringComparer.Ordinal)
-                    for (project, relative) in files do
-                        owners.TryAdd(Format.argumentOf relative, (project, relative)) |> ignore
+                    let owners =
+                        files
+                        |> List.groupBy (snd >> Format.argumentOf)
+                        |> List.map (fun (argument, group) ->
+                            let project =
+                                match group |> List.map fst |> List.distinct with
+                                | [ single ] -> single
+                                | _ -> None
+                            argument, (project, snd group.Head))
+                    let ownerOf = Map.ofList owners
                     let definitive = HashSet<string>(StringComparer.Ordinal)
-                    for batch in Format.batches (files |> List.map (snd >> Format.argumentOf) |> List.distinct) do
+                    for batch in Format.batches (owners |> List.map fst) do
                         if not (blocked ()) then
                             match! runStep (Invocation.fantomasArguments batch) with
                             | None -> ()
@@ -315,7 +322,7 @@ type DotnetService(
                                     match Format.fantomasFindings batch code (isTruncated value) (stdout + "\n" + stderr) with
                                     | Ok matched ->
                                         for argument in matched do
-                                            let project, relative = owners[argument]
+                                            let project, relative = ownerOf[argument]
                                             findings.Add(Format.fantomasFinding project relative)
                                         definitive.UnionWith batch
                                     | Error condition -> conditions.Add condition
@@ -394,7 +401,7 @@ type DotnetService(
                     match loaded with
                     | None -> ()
                     | Some scan ->
-                        if scan.Budget then conditions.Add(5, budgetReason)
+                        if scan.Budget then conditions.Add(5, Budgets.AnalysisBudgetReason)
                         let whitespaceOk = whitespaceChanges.IsSome
                         let hasCSharp = scan.Compilers |> List.exists (fun item -> item.Compiler <> "Fsc")
                         let mutable styleOk = not hasCSharp
@@ -476,7 +483,7 @@ type DotnetService(
                         let budgetHit = scanned |> Option.exists (fun scan -> scan.Failure.IsNone && scan.Budget)
                         match scanned with
                         | Some scan when scan.Failure.IsSome -> conditions.Add(8, scan.Failure.Value)
-                        | Some _ when budgetHit -> conditions.Add(5, budgetReason)
+                        | Some _ when budgetHit -> conditions.Add(5, Budgets.AnalysisBudgetReason)
                         | Some _ when List.isEmpty compiled ->
                             conditions.Add(
                                 11,

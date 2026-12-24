@@ -286,7 +286,7 @@ module Binlog =
               Entries = entries }
         let verdict =
             match failure with
-            | _ when budgetExceeded -> AnalysisVerdict.Inconclusive "analysis budget exceeded; counts are lower bounds"
+            | _ when budgetExceeded -> AnalysisVerdict.Inconclusive Budgets.AnalysisBudgetReason
             | Some reason -> AnalysisVerdict.Inconclusive reason
             | None when recoverable -> AnalysisVerdict.Inconclusive "binlog has recoverable read errors"
             | None when not finished -> AnalysisVerdict.Inconclusive "binlog is incomplete"

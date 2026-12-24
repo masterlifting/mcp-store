@@ -35,7 +35,7 @@ type CsOwner =
     | Ambiguous
 
 module Format =
-    let private comparer =
+    let comparer =
         if OperatingSystem.IsWindows() then StringComparer.OrdinalIgnoreCase else StringComparer.Ordinal
 
     let private comparison =
@@ -322,7 +322,7 @@ module Format =
               Skipped = count CoverageState.Skipped
               Unknown = count CoverageState.Unknown
               Entries = ordered }
-        let all = if overBudget then (5, "analysis budget exceeded; counts are lower bounds") :: conditions else conditions
+        let all = if overBudget then (5, Budgets.AnalysisBudgetReason) :: conditions else conditions
         let verdict =
             match all |> List.sortBy fst with
             | (_, reason) :: _ -> AnalysisVerdict.Inconclusive reason
