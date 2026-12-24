@@ -35,14 +35,14 @@ module Vm =
     let providerName provider =
         match provider with
         | Sandbox -> "sandbox"
-        | HyperV -> "hyperV"
+        | HyperV -> "hyper-v"
 
     let provider value =
         match value with
         | None
         | Some "sandbox" -> Ok Sandbox
-        | Some "hyperV" -> Ok HyperV
-        | Some _ -> Error(InvalidInput "provider must be sandbox or hyperV")
+        | Some "hyper-v" -> Ok HyperV
+        | Some _ -> Error(InvalidInput "provider must be sandbox or hyper-v")
 
     let listed (id: Guid) (text: string) =
         try

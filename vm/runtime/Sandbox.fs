@@ -86,7 +86,7 @@ module Sandbox =
         let path = Path.Combine(outputPath id, name)
         name, path
 
-    let stageInputs id (inputs: string list) (cancellationToken: CancellationToken) =
+    let stageInputs id name (inputs: string list) (cancellationToken: CancellationToken) =
             let names = Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
             let mutable total = 0L
             let limit = 256L * 1024L * 1024L
@@ -138,10 +138,12 @@ module Sandbox =
                                 if String.IsNullOrWhiteSpace leaf || leaf = "." || leaf = ".." || not (names.Add leaf) then
                                     failure <- Some(InvalidInput $"invalid or duplicate input: {source}")
                                 else
-                                    let! result = copy source (Path.Combine(inputPath id, leaf))
+                                    let folder = Path.Combine(inputPath id, name)
+                                    Directory.CreateDirectory folder |> ignore
+                                    let! result = copy source (Path.Combine(folder, leaf))
                                     match result with
                                     | Error error -> failure <- Some error
-                                    | Ok () -> staged <- (source, Vm.guestInPath + @"\" + leaf) :: staged
+                                    | Ok () -> staged <- (source, Vm.guestInPath + @"\" + name + @"\" + leaf) :: staged
                             with
                             | :? IOException as error -> failure <- Some(InvalidInput $"input {source}: {error.Message}")
                             | :? UnauthorizedAccessException as error -> failure <- Some(InvalidInput $"input {source}: {error.Message}")

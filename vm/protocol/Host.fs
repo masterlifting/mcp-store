@@ -28,10 +28,10 @@ type IdArguments = { Id: string }
 
 module Schemas =
     let preflight =
-        """{"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["sandbox","hyperV"]}}}"""
+        """{"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["sandbox","hyper-v"]}}}"""
 
     let create =
-        """{"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["sandbox","hyperV"]},"startupTimeoutMs":{"type":"integer","minimum":10000,"maximum":600000,"default":120000}}}"""
+        """{"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["sandbox","hyper-v"]},"startupTimeoutMs":{"type":"integer","minimum":10000,"maximum":600000,"default":120000}}}"""
 
     let start =
         """{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","pattern":"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"},"startupTimeoutMs":{"type":"integer","minimum":10000,"maximum":600000,"default":120000}}}"""
@@ -110,7 +110,7 @@ module private Host =
                 | Error error -> return failure error
                 | Ok guest ->
                     match guest.Provider with
-                    | HyperV -> return failure (Unsupported "hyperV is not supported")
+                    | HyperV -> return failure (Unsupported "hyper-v is not supported")
                     | Sandbox -> return! action guest token
         }
 
@@ -150,7 +150,7 @@ module private Host =
                 | Error error -> return failure error
                 | Ok guest ->
                     match guest.Provider with
-                    | HyperV -> return failure (Unsupported "hyperV is not supported")
+                    | HyperV -> return failure (Unsupported "hyper-v is not supported")
                     | Sandbox ->
                         match args.StartupTimeoutMs with
                         | Some value when value < 10000 || value > 600000 -> return failure (InvalidInput "startupTimeoutMs is out of range")
@@ -164,7 +164,7 @@ module private Host =
             | Ok (args: PreflightArguments) ->
                 match Vm.provider args.Provider with
                 | Error error -> return failure error
-                | Ok HyperV -> return failure (Unsupported "hyperV is not supported")
+                | Ok HyperV -> return failure (Unsupported "hyper-v is not supported")
                 | Ok Sandbox ->
                     let! version = Sandbox.version (TimeSpan.FromSeconds 30.0) token
                     let available, text, reason =
@@ -177,7 +177,7 @@ module private Host =
                         if available then payload [ "available", node true; "version", node text ]
                         else payload [ "available", node false; "reason", node reason ]
                     let ids = Sandbox.owned () |> List.map (string >> node) |> Array.ofList |> JsonArray
-                    return success [ "providers", payload [ "sandbox", sandbox; "hyperV", payload [ "available", node false; "reason", node "unsupported" ] ]; "owned", ids ]
+                    return success [ "providers", payload [ "sandbox", sandbox; "hyper-v", payload [ "available", node false; "reason", node "unsupported" ] ]; "owned", ids ]
         }
 
     let created = Collections.Concurrent.ConcurrentDictionary<Guid, unit>()
@@ -194,7 +194,7 @@ module private Host =
                 match Vm.provider args.Provider, startupTimeout args.StartupTimeoutMs with
                 | Error error, _
                 | _, Error error -> return failure error
-                | Ok HyperV, _ -> return failure (Unsupported "hyperV is not supported")
+                | Ok HyperV, _ -> return failure (Unsupported "hyper-v is not supported")
                 | Ok Sandbox, Ok timeout ->
                     try
                         let guest = { Provider = Sandbox; Id = Guid.NewGuid(); Created = DateTimeOffset.UtcNow; Connected = false }
@@ -204,30 +204,31 @@ module private Host =
                         let config = Vm.configuration (Sandbox.inputPath guest.Id) (Sandbox.outputPath guest.Id)
                         let! started = Sandbox.start guest.Id config timeout token
                         let mutable state = Unknown
-                        let mutable mismatch = false
                         match started with
                         | Exited(0, output, _) ->
                             match Vm.startedId output with
-                            | Ok id when id <> guest.Id ->
-                                mismatch <- true
-                                let! _ = Sandbox.stop id (TimeSpan.FromSeconds 30.0) CancellationToken.None
-                                state <- Failed
+                            | Ok id when id <> guest.Id -> ()
                             | Ok _ ->
                                 let! ready, _ = Sandbox.readiness guest.Id "System" (max TimeSpan.Zero (timeout - clock.Elapsed)) token
                                 if ready then state <- Ready
                             | Error _ -> ()
                         | _ -> ()
-                        if state <> Ready && not mismatch then
-                            let! listed = membership guest.Id (TimeSpan.FromSeconds 30.0) CancellationToken.None
+                        if state <> Ready && not token.IsCancellationRequested then
+                            let grace = TimeSpan.FromSeconds 15.0
+                            let reconciliation = Diagnostics.Stopwatch.StartNew()
+                            let! listed = membership guest.Id grace token
                             let! finalReady =
                                 task {
                                     match listed with
-                                    | Ok true ->
-                                        let! probe = Sandbox.probe guest.Id "System" (TimeSpan.FromSeconds 30.0) CancellationToken.None
+                                    | Ok true when reconciliation.Elapsed < grace && not token.IsCancellationRequested ->
+                                        let! probe = Sandbox.probe guest.Id "System" (grace - reconciliation.Elapsed) token
                                         return Some(Sandbox.probeSucceeded probe)
                                     | _ -> return None
                                 }
                             state <- Vm.reconcile listed finalReady
+                        if token.IsCancellationRequested then
+                            let! _ = stop guest.Id
+                            state <- Unknown
                         return success
                             [ "id", node (string guest.Id)
                               "state", node (match state with Ready -> "ready" | Failed -> "failed" | Unknown -> "unknown")
@@ -249,7 +250,7 @@ module private Host =
                 | Error error -> return failure error
                 | Ok guest ->
                   match guest.Provider, startupTimeout args.StartupTimeoutMs with
-                  | HyperV, _ -> return failure (Unsupported "hyperV is not supported")
+                  | HyperV, _ -> return failure (Unsupported "hyper-v is not supported")
                   | Sandbox, Error error -> return failure error
                   | Sandbox, Ok timeout ->
                     if guest.Connected then
@@ -286,7 +287,7 @@ module private Host =
                 | Error error -> return failure error
                 | Ok guest ->
                   match guest.Provider with
-                  | HyperV -> return failure (Unsupported "hyperV is not supported")
+                  | HyperV -> return failure (Unsupported "hyper-v is not supported")
                   | Sandbox ->
                     let inputs = Option.defaultValue [] args.Inputs
                     let timeout = Option.defaultValue 900000 args.TimeoutMs
@@ -300,16 +301,23 @@ module private Host =
                     elif runAs <> "system" && runAs <> "existingLogin" then
                         return failure (InvalidInput "runAs is invalid")
                     else
-                        let! running = membership guest.Id (TimeSpan.FromSeconds 30.0) token
+                        let clock = Diagnostics.Stopwatch.StartNew()
+                        use deadline = new CancellationTokenSource(timeout)
+                        use linked = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token)
+                        let! checkedRunning = membership guest.Id (max TimeSpan.Zero (TimeSpan.FromMilliseconds(float timeout) - clock.Elapsed)) linked.Token
+                        let running =
+                            match checkedRunning with
+                            | _ when linked.IsCancellationRequested || clock.Elapsed >= TimeSpan.FromMilliseconds(float timeout) -> Ok true
+                            | Error(NativeFailed "wsb list timed out") ->
+                                deadline.Cancel()
+                                Ok true
+                            | result -> result
                         match running with
                         | Error error -> return failure error
                         | Ok false -> return failure (NotRunning "guest is not running")
-                        | Ok true when runAs = "existingLogin" && not guest.Connected ->
+                        | Ok true when not linked.IsCancellationRequested && runAs = "existingLogin" && not guest.Connected ->
                             return failure (ConnectRequired "connect is required")
                         | Ok true ->
-                            let clock = Diagnostics.Stopwatch.StartNew()
-                            use deadline = new CancellationTokenSource(timeout)
-                            use linked = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token)
                             let mutable staged = []
                             let mutable path = ""
                             let mutable result = TimedOut
@@ -317,15 +325,23 @@ module private Host =
                             try
                                 let name, output = Sandbox.allocateOutput guest.Id
                                 path <- output
-                                let! stagedResult = Sandbox.stageInputs guest.Id inputs linked.Token
+                                if clock.Elapsed >= TimeSpan.FromMilliseconds(float timeout) then
+                                    deadline.Cancel()
+                                linked.Token.ThrowIfCancellationRequested()
+                                let! stagedResult = Sandbox.stageInputs guest.Id name inputs linked.Token
                                 match stagedResult with
+                                | Error _ when linked.IsCancellationRequested ->
+                                    result <- if token.IsCancellationRequested then Cancelled else TimedOut
                                 | Error error -> stagingError <- Some error
                                 | Ok values ->
                                     staged <- values
                                     let remaining = max TimeSpan.Zero (TimeSpan.FromMilliseconds(float timeout) - clock.Elapsed)
                                     let nativeRunAs = if runAs = "system" then "System" else "ExistingLogin"
-                                    let! execution = Sandbox.exec guest.Id (Some Vm.guestOutPath) (Vm.command name args.Command) nativeRunAs remaining linked.Token
-                                    result <- if execution = Cancelled && not token.IsCancellationRequested then TimedOut else execution
+                                    if remaining > TimeSpan.Zero && not linked.IsCancellationRequested then
+                                        let! execution = Sandbox.exec guest.Id (Some Vm.guestOutPath) (Vm.command name args.Command) nativeRunAs remaining linked.Token
+                                        result <- if execution = Cancelled && not token.IsCancellationRequested then TimedOut else execution
+                                    elif token.IsCancellationRequested then
+                                        result <- Cancelled
                             with
                             | :? OperationCanceledException -> result <- if token.IsCancellationRequested then Cancelled else TimedOut
                             | :? IOException as error -> stagingError <- Some(NativeFailed error.Message)
