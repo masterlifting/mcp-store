@@ -231,7 +231,8 @@ project with no compiler task, and `unknown` otherwise.
 Stdout and stderr are the step outputs concatenated in step order without
 boundary markers. When no process runs, `exitCode` is 0 with an `inconclusive`
 verdict. The deadline covers every step and the binlog scan; later steps are
-not started once it expires.
+not started once it expires, and an expiry after the last step still gives a
+`timeout`.
 
 Inconclusive reasons are:
 
@@ -255,12 +256,18 @@ Inconclusive reasons are:
 | `Fantomas output could not be matched to the checked files` |
 | `dotnet sln list exited with code <n>`, `dotnet sln list output was truncated` |
 | `<n> solution member(s) were not loaded by dotnet format` |
+| `the workspace root contains several solution files`, `the workspace root could not be listed` |
 | `coverage incomplete: <n> skipped, <n> unknown` |
 | `no project or file was checked` |
 
-Solution members: a `.sln` or `.slnx` target adds one step after the format
-steps, `dotnet sln <solution> list`, because the binlog omits a member project
-that fails to load (malformed project XML, unresolvable SDK). Lines of its
+Solution members: a `.sln` or `.slnx` target, or an omitted target whose
+workspace root contains exactly one `.sln` or `.slnx` file (the solution
+`dotnet format` selects), adds one step after the format steps,
+`dotnet sln <solution> list`; a root with several solution files or one that
+cannot be listed is inconclusive (`the workspace root contains several solution
+files`, `the workspace root could not be listed`). The step exists because the
+binlog omits a member project that fails to load (malformed project XML,
+unresolvable SDK). Lines of its
 output that end in a project file extension are the members, resolved against
 the solution directory; header lines are not matched by text. A member absent
 from the binlog appears in coverage as `unknown` and makes the result

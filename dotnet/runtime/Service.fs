@@ -324,15 +324,15 @@ type DotnetService(
                 }
 
             // The whitespace binlog lists no project that failed to load, so a solution's own member list is the reference.
-            let listSolutionMembers () =
+            let listSolutionMembers (solution: string) =
                 task {
-                    match! runStep [ "sln"; key; "list" ] with
+                    match! runStep [ "sln"; solution; "list" ] with
                     | None -> return []
                     | Some value ->
                         match exitOf value, isTruncated value with
                         | Some 0, false ->
                             match! readOutput value with
-                            | Ok(stdout, _) -> return Format.solutionMembers root (Path.GetDirectoryName target.Value) stdout
+                            | Ok(stdout, _) -> return Format.solutionMembers root (Path.GetDirectoryName(Path.GetFullPath(solution, root))) stdout
                             | Error error ->
                                 failure <- Some error
                                 return []
@@ -344,6 +344,24 @@ type DotnetService(
                             return []
                         | None, _ -> return []
                 }
+
+            // Without a target, dotnet format selects the solution in the workspace root when there is exactly one.
+            let selectedSolution () =
+                match target with
+                | Some _ -> Ok(if extension = ".sln" || extension = ".slnx" then Some key else None)
+                | None ->
+                    try
+                        let solutions =
+                            Directory.EnumerateFiles root
+                            |> Seq.filter (fun file -> List.contains (Path.GetExtension(file).ToLowerInvariant()) [ ".sln"; ".slnx" ])
+                            |> List.ofSeq
+                        match solutions with
+                        | [] -> Ok None
+                        | [ single ] -> Ok(Some(Path.GetFileName single))
+                        | _ -> Error "the workspace root contains several solution files"
+                    with
+                    | :? IOException
+                    | :? UnauthorizedAccessException -> Error "the workspace root could not be listed"
 
             let projectRoute = target.IsNone || List.contains extension [ ".sln"; ".slnx"; ".csproj"; ".vbproj"; ".fsproj" ]
             if projectRoute then
@@ -411,14 +429,18 @@ type DotnetService(
                                     if fantomasChecked project && not (unknown.ContainsKey project) then CoverageState.Observed else CoverageState.Unknown
                                 elif whitespaceOk && styleOk then CoverageState.Observed
                                 else CoverageState.Unknown
-                        if (extension = ".sln" || extension = ".slnx") && not (blocked ()) then
-                            let! members = listSolutionMembers ()
-                            let loadedProjects = HashSet<string>(scan.Projects, comparer)
-                            let missing = members |> List.filter (loadedProjects.Contains >> not)
-                            for project in missing do
-                                states[project] <- CoverageState.Unknown
-                            if not missing.IsEmpty then
-                                conditions.Add(18, $"{missing.Length} solution member(s) were not loaded by dotnet format")
+                        if not (blocked ()) then
+                            match selectedSolution () with
+                            | Error reason -> conditions.Add(18, reason)
+                            | Ok None -> ()
+                            | Ok(Some solution) ->
+                                let! members = listSolutionMembers solution
+                                let loadedProjects = HashSet<string>(scan.Projects, comparer)
+                                let missing = members |> List.filter (loadedProjects.Contains >> not)
+                                for project in missing do
+                                    states[project] <- CoverageState.Unknown
+                                if not missing.IsEmpty then
+                                    conditions.Add(18, $"{missing.Length} solution member(s) were not loaded by dotnet format")
             elif extension = ".cs" then
                 let file = target.Value
                 states[key] <- CoverageState.Unknown
@@ -456,6 +478,7 @@ type DotnetService(
                                 if ownerProject.IsSome then "the .cs file is not compiled by its owning project"
                                 else "the .cs file was not loaded by dotnet format"
                             )
+                        | Some scan when scan.Budget -> conditions.Add(5, budgetReason)
                         | _ -> ()
                         let project = compiled |> List.tryHead |> Option.map (fun item -> item.ProjectFile)
                         whitespaceChanges |> Option.iter (addFindings (fun _ -> project))
@@ -475,6 +498,7 @@ type DotnetService(
                     if definitive.Contains(Format.argumentOf key) then states[key] <- CoverageState.Observed
                 else conditions.Add(14, "Fantomas is not declared in the workspace tool manifest")
 
+            checkDeadline ()
             match failure with
             | Some error -> return Error error
             | None ->
