@@ -203,7 +203,7 @@ Inconclusive script reasons are:
 `checks: ["format"]` is check-only: it never writes sources, passes no
 `--severity`, runs no analyzers, and does not install or restore tools.
 Restore output under `obj/` can appear. `configuration` is rejected; `noRestore`
-is rejected for `.fs` targets and otherwise adds `--no-restore`.
+is rejected for `.fs` and `.fsx` targets and otherwise adds `--no-restore`.
 
 Routing:
 
@@ -212,10 +212,13 @@ Routing:
   shows a C# or VB compiler task, `dotnet format style` with the same arguments
   without the binlog. The binlog supplies projects, compiler tasks, and sources.
 - `.cs` file: the owning `.csproj` is the nearest ancestor directory holding
-  exactly one, otherwise the file is checked as a file-based app. The file runs
-  with `--include <workspace-relative path>`, because `dotnet format` silently
-  matches nothing for an absolute `--include`. The file must appear in a `Csc`
-  task's sources.
+  exactly one. Several candidates in that directory are ambiguous ownership and
+  give an inconclusive result. With no owning project, the file is checked as a
+  file-based app. Only the owned-project route passes `--include <workspace-relative
+  path>`, because `dotnet format` silently matches nothing for an absolute
+  `--include`. The file must appear in a `Csc` task's sources; when the binlog
+  scan reaches its budget, the result is inconclusive for the budget even if the
+  file was not seen.
 - F# sources of a loaded project, and `.fs` or `.fsx` targets (the file only):
   `dotnet tool run fantomas check <./relative files>` in batches of at most
   24000 argument characters. Consumers pin `fantomas` in `.config/dotnet-tools.json` or

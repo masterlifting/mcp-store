@@ -279,10 +279,12 @@ type DotnetService(
             let scanBinlog () =
                 task {
                     checkDeadline ()
+                    let budget = remaining ()
+                    if hit.IsNone && budget <= TimeSpan.Zero then hit <- Some ProcessStatus.TimedOut
                     if hit.IsSome then return None
                     else
                         use linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
-                        linked.CancelAfter(remaining ())
+                        linked.CancelAfter budget
                         try
                             let! scan = Task.Run(fun () -> Format.scan root handle.Paths.Binlog quotas.MaxBinlogBytes linked.Token)
                             return Some scan
@@ -470,15 +472,17 @@ type DotnetService(
                                     && (ownerKey |> Option.forall (fun project -> comparer.Equals(item.ProjectFile, project)))
                                     && item.Sources |> List.exists (fun source -> comparer.Equals(source, file)))
                             | _ -> []
+                        // A capped scan keeps only a prefix of the sources, so absence from it proves nothing.
+                        let budgetHit = scanned |> Option.exists (fun scan -> scan.Failure.IsNone && scan.Budget)
                         match scanned with
                         | Some scan when scan.Failure.IsSome -> conditions.Add(8, scan.Failure.Value)
+                        | Some _ when budgetHit -> conditions.Add(5, budgetReason)
                         | Some _ when List.isEmpty compiled ->
                             conditions.Add(
                                 11,
                                 if ownerProject.IsSome then "the .cs file is not compiled by its owning project"
                                 else "the .cs file was not loaded by dotnet format"
                             )
-                        | Some scan when scan.Budget -> conditions.Add(5, budgetReason)
                         | _ -> ()
                         let project = compiled |> List.tryHead |> Option.map (fun item -> item.ProjectFile)
                         whitespaceChanges |> Option.iter (addFindings (fun _ -> project))
