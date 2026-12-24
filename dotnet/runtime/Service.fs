@@ -298,17 +298,19 @@ type DotnetService(
             // Returns the arguments of every source whose batch gave a definitive result.
             let fantomas (files: (string option * string) list) =
                 task {
+                    let groups = Dictionary<string, ResizeArray<string option * string>>(comparer)
+                    for file in files do
+                        let argument = Format.argumentOf (snd file)
+                        match groups.TryGetValue argument with
+                        | true, members -> members.Add file
+                        | _ -> groups[argument] <- ResizeArray [ file ]
                     let owners =
-                        files
-                        |> List.groupBy (snd >> Format.argumentOf)
-                        |> List.map (fun (argument, group) ->
-                            let project =
-                                match group |> List.map fst |> List.distinct with
-                                | [ single ] -> single
-                                | _ -> None
-                            argument, (project, snd group.Head))
+                        [ for KeyValue(argument, members) in groups ->
+                              let project =
+                                  if HashSet<string>(members |> Seq.map (fst >> Option.toObj), comparer).Count = 1 then fst members[0] else None
+                              argument, (project, snd members[0]) ]
                     let ownerOf = Map.ofList owners
-                    let definitive = HashSet<string>(StringComparer.Ordinal)
+                    let definitive = HashSet<string>(comparer)
                     for batch in Format.batches (owners |> List.map fst) do
                         if not (blocked ()) then
                             match! runStep (Invocation.fantomasArguments batch) with
@@ -388,14 +390,17 @@ type DotnetService(
                             conditions.Add(12, "no project was loaded by dotnet format")
                             None
                         | scanned -> scanned
-                    let sourceOwners = Dictionary<string, string>(comparer)
+                    let sourceOwners = Dictionary<string, string option>(comparer)
                     for scan in Option.toList loaded do
                         for compiler in scan.Compilers |> List.filter (fun item -> item.Compiler <> "Fsc") do
                             for source in compiler.Sources do
-                                sourceOwners.TryAdd(source, compiler.ProjectFile) |> ignore
+                                match sourceOwners.TryGetValue source with
+                                | true, Some owner when not (comparer.Equals(owner, compiler.ProjectFile)) -> sourceOwners[source] <- None
+                                | true, _ -> ()
+                                | _ -> sourceOwners[source] <- Some compiler.ProjectFile
                     let ownerOf (change: FormatChange) =
                         match sourceOwners.TryGetValue(Path.GetFullPath(change.ChangedFile, root)) with
-                        | true, value -> Some value
+                        | true, value -> value
                         | _ -> None
                     whitespaceChanges |> Option.iter (addFindings ownerOf)
                     match loaded with
@@ -418,12 +423,12 @@ type DotnetService(
                             conditions.Add(13, reason)
                         let! definitive =
                             task {
-                                if List.isEmpty files || blocked () then return HashSet<string>(StringComparer.Ordinal)
+                                if List.isEmpty files || blocked () then return HashSet<string>(comparer)
                                 elif Format.fantomasDeclared root then
                                     return! fantomas (files |> List.map (fun (project, relative) -> Some project, relative))
                                 else
                                     conditions.Add(14, "Fantomas is not declared in the workspace tool manifest")
-                                    return HashSet<string>(StringComparer.Ordinal)
+                                    return HashSet<string>(comparer)
                             }
                         let fantomasChecked project =
                             files
