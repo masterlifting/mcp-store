@@ -377,7 +377,12 @@ type DotnetService(
                                                         use linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
                                                         linked.CancelAfter(time)
                                                         try
-                                                            let! value = Task.Run(fun () -> Binlog.analyze root handle.Paths.Binlog Budgets.DefaultArtifactQuotas.MaxBinlogBytes linked.Token)
+                                                            let isSolution =
+                                                                path |> Option.exists (fun value ->
+                                                                    let extension = Path.GetExtension value
+                                                                    String.Equals(extension, ".sln", StringComparison.OrdinalIgnoreCase)
+                                                                    || String.Equals(extension, ".slnx", StringComparison.OrdinalIgnoreCase))
+                                                            let! value = Task.Run(fun () -> Binlog.analyze root handle.Paths.Binlog Budgets.DefaultArtifactQuotas.MaxBinlogBytes isSolution linked.Token)
                                                             linked.Token.ThrowIfCancellationRequested()
                                                             return value, None
                                                         with :? OperationCanceledException ->

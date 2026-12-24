@@ -86,16 +86,22 @@ The result contains `ok`, `runId`, `operation`, `status`, `exitCode`,
 `observedFindings`, `retainedFindings`, `coverage`, a `findings` preview, and
 `detailsAvailable`. Each finding has `checker`, `severity`, `code`, `project`,
 `targetFramework`, `file`, `startLine`, `startColumn`, `endLine`, `endColumn`,
-`message`, and `messageTruncated`. Compiler messages are verbatim up to the cap:
-preview messages use `MessageMaxLength` (512 characters), while retained messages
-use `MaxFindingMessageLength` (4096 characters). A page may shorten a single
-oversized message on the wire and set `messageTruncated`; retained evidence is unchanged.
+`message`, and `messageTruncated`. `checker` is `compiler` for diagnostics
+emitted by a Csc, Fsc, or Vbc task, including analyzer diagnostics, and `build`
+for other diagnostics. Messages are retained verbatim up to
+`MaxFindingMessageLength` (4096 UTF-16 code units); text cut at that limit is not
+retrievable. `messageTruncated` is true when text is cut. Preview messages are
+shortened further to `MessageMaxLength` (512 UTF-16 code units); a page may also
+shorten a message to fit the wire budget, without changing retained evidence.
 
 Coverage counts project and target framework entries: `observed` means a
-project context finished `CoreCompile`, `skipped` means a project context started
-without a finished `CoreCompile`, and `unknown` means an expected pair had no
+project context executed a Csc, Fsc, or Vbc task without skipping compiler
+execution, `skipped` means a project context started without such a task or a
+solution member is disabled, and `unknown` means an expected pair had no
 matching project context. The expected project set comes from binlog evaluation
-and project-start events, not from parsing `.sln` or `.slnx` files.
+and project-start events; solution members come from the solution configuration
+in those events, not from parsing `.sln` or `.slnx` files. Missing or unreadable
+solution member configuration makes the verdict inconclusive.
 `clean` requires complete coverage and no findings; incomplete coverage or
 execution that cannot establish a verdict is `inconclusive` with a reason.
 Otherwise findings yield `findings`.
@@ -111,13 +117,19 @@ allocation returns an error envelope; exhaustion during or at completion of the
 run returns a success envelope with `runId` null and an inconclusive verdict.
 
 For an analyze run, `details` kind `analysis` pages coverage entries first, then
-findings. If `RESULT_BUDGET_EXCEEDED` is returned at offset N, the entry at N
-cannot be represented because its metadata alone exceeds the wire budget; continue
-at offset N+1. Counts stay exact unless an accumulation cap was exceeded.
+findings. If an entry cannot fit the result budget, `RESULT_BUDGET_EXCEEDED` is
+returned at offset N; continue at offset N+1. Counts stay exact unless an
+accumulation cap was exceeded.
 `errors` and `warnings` expose build-parser text diagnostics. `output` exposes
 decoded text lines prefixed with `stdout: ` or `stderr: `, with stdout lines
 before stderr lines; unlike the byte-exact `stdout` and `stderr` pages, it does
 not preserve the original bytes or line endings.
+
+The analyze deadline covers the queue wait, process execution, binlog replay,
+and coverage and evidence shaping inside replay. Cancellation is checked between
+replayed events and during those loops; it is not a hard bound on an individual
+replay operation. Parsing captured output, persisting artifacts, and shaping the
+compact response after replay are outside that deadline.
 
 ## Run
 

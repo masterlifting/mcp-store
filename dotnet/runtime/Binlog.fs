@@ -5,8 +5,8 @@ open System.Collections.Generic
 open System.IO
 open System.Security.Cryptography
 open System.Text
-open System.Text.RegularExpressions
 open System.Threading
+open System.Xml
 open Microsoft.Build.Framework
 open Microsoft.Build.Logging.StructuredLogger
 
@@ -33,14 +33,15 @@ module Binlog =
             | :? NotSupportedException -> path
             | :? PathTooLongException -> path
 
-    let analyze (workspaceRoot: string) (binlogPath: string) (maxBytes: int64) (cancellationToken: CancellationToken) : AnalysisEvidence =
+    let analyze (workspaceRoot: string) (binlogPath: string) (maxBytes: int64) (isSolution: bool) (cancellationToken: CancellationToken) : AnalysisEvidence =
         let evaluations = Dictionary<int, string option * bool>()
         let expected = HashSet<string * string option>()
         let projects = Dictionary<int, string * string option>()
         let compiled = HashSet<int>()
-        let compileTargets = HashSet<int * int>()
+        let compilerTasks = Dictionary<int * int, bool>()
         let dispatchContexts = HashSet<int>()
         let identities = HashSet<string>()
+        let solutionMembers = Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase)
         let errors = ResizeArray<AnalysisFinding>()
         let warnings = ResizeArray<AnalysisFinding>()
         let mutable errorCount = 0
@@ -50,6 +51,41 @@ module Binlog =
         let mutable recoverable = false
         let mutable missingEvaluation = false
         let mutable failure: string option = None
+        let mutable solutionBuild = isSolution
+        let mutable solutionRead = false
+        let mutable solutionInvalid = false
+        let readSolution (xml: string) =
+            try
+                let settings = XmlReaderSettings(DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null)
+                use input = new StringReader(xml)
+                use xmlReader = XmlReader.Create(input, settings)
+                let mutable rootSeen = false
+                while xmlReader.Read() do
+                    cancellationToken.ThrowIfCancellationRequested()
+                    if xmlReader.NodeType = XmlNodeType.Element then
+                        if xmlReader.Depth = 0 then
+                            if xmlReader.Name <> "SolutionConfiguration" then solutionInvalid <- true
+                            else rootSeen <- true
+                        elif xmlReader.Name = "ProjectConfiguration" then
+                            let path = xmlReader.GetAttribute "AbsolutePath"
+                            let enabled = xmlReader.GetAttribute "BuildProjectInSolution"
+                            match Boolean.TryParse enabled with
+                            | true, value when not (String.IsNullOrWhiteSpace path) && Path.IsPathRooted path ->
+                                let relative = relativePath workspaceRoot path
+                                if Path.IsPathRooted relative then solutionInvalid <- true
+                                elif not (solutionMembers.ContainsKey relative) && solutionMembers.Count >= Budgets.MaxAnalysisPairs then budgetExceeded <- true
+                                elif not budgetExceeded then
+                                    match solutionMembers.TryGetValue relative with
+                                    | true, existing when existing <> value -> solutionInvalid <- true
+                                    | _ -> solutionMembers[relative] <- value
+                            | _ -> solutionInvalid <- true
+                if not rootSeen || solutionMembers.Count = 0 then solutionInvalid <- true
+                solutionRead <- true
+            with
+            | :? XmlException -> solutionInvalid <- true
+            | :? ArgumentException -> solutionInvalid <- true
+            | :? NotSupportedException -> solutionInvalid <- true
+            | :? PathTooLongException -> solutionInvalid <- true
         let contextId (context: BuildEventContext) = if isNull context then -1 else context.ProjectContextId
         let pairFor (context: BuildEventContext) =
             match projects.TryGetValue(contextId context) with
@@ -57,11 +93,9 @@ module Binlog =
             | _ -> None
         let addFinding severity code file line column endLine endColumn message (context: BuildEventContext) =
             let pair = pairFor context
-            let inside = not (isNull context) && compileTargets.Contains(context.ProjectContextId, context.TargetId)
+            let inside = not (isNull context) && compilerTasks.ContainsKey(context.ProjectContextId, context.TaskId)
             let checker =
-                if not inside then FindingChecker.Build
-                elif not (isNull code) && Regex.IsMatch(code, "^(CS|FS|BC)[0-9]+$", RegexOptions.CultureInvariant) then FindingChecker.Compiler
-                else FindingChecker.Analyzer
+                if inside then FindingChecker.Compiler else FindingChecker.Build
             let finding =
                 { Checker = checker
                   Severity = severity
@@ -114,6 +148,18 @@ module Binlog =
         reader.AnyEventRaised.Add(fun event ->
             cancellationToken.ThrowIfCancellationRequested()
             match event with
+            | :? ProjectStartedEventArgs as project when not budgetExceeded ->
+                if not (String.IsNullOrWhiteSpace project.ProjectFile)
+                   && ([ ".sln"; ".slnx" ] |> List.exists (fun ext -> project.ProjectFile.EndsWith(ext, StringComparison.OrdinalIgnoreCase))) then
+                    solutionBuild <- true
+                if not (isNull project.GlobalProperties) then
+                    match project.GlobalProperties.TryGetValue "CurrentSolutionConfigurationContents" with
+                    | true, xml ->
+                        solutionBuild <- true
+                        if not solutionRead && not solutionInvalid && not (String.IsNullOrWhiteSpace xml) then readSolution xml
+                    | _ -> ()
+            | _ -> ()
+            match event with
             | _ when budgetExceeded -> ()
             | :? ProjectEvaluationFinishedEventArgs as evaluation ->
                 let properties =
@@ -163,13 +209,23 @@ module Binlog =
                             dispatchContexts.Remove id |> ignore
                         let single = evaluation |> Option.bind fst
                         projects[id] <- (relativePath workspaceRoot project.ProjectFile, Option.orElse single globalFramework)
-            | :? TargetStartedEventArgs as target when target.TargetName = "CoreCompile" && not (isNull target.BuildEventContext) ->
-                if compileTargets.Count >= Budgets.MaxAnalysisContexts && not (compileTargets.Contains(target.BuildEventContext.ProjectContextId, target.BuildEventContext.TargetId)) then budgetExceeded <- true
-                else compileTargets.Add(target.BuildEventContext.ProjectContextId, target.BuildEventContext.TargetId) |> ignore
-            | :? TargetFinishedEventArgs as target when target.TargetName = "CoreCompile" && not (isNull target.BuildEventContext) ->
-                if compiled.Count >= Budgets.MaxAnalysisContexts && not (compiled.Contains(contextId target.BuildEventContext)) then budgetExceeded <- true
-                else compiled.Add(contextId target.BuildEventContext) |> ignore
-                compileTargets.Remove(target.BuildEventContext.ProjectContextId, target.BuildEventContext.TargetId) |> ignore
+            | :? TaskStartedEventArgs as task when not (isNull task.BuildEventContext) && List.contains task.TaskName [ "Csc"; "Fsc"; "Vbc" ] ->
+                let key = task.BuildEventContext.ProjectContextId, task.BuildEventContext.TaskId
+                if not (compilerTasks.ContainsKey key) && compilerTasks.Count >= Budgets.MaxAnalysisContexts then budgetExceeded <- true
+                else compilerTasks[key] <- false
+            | :? TaskParameterEventArgs as parameter when not (isNull parameter.BuildEventContext) && parameter.Kind = TaskParameterMessageKind.TaskInput && String.Equals(parameter.ItemType, "SkipCompilerExecution", StringComparison.OrdinalIgnoreCase) ->
+                let key = parameter.BuildEventContext.ProjectContextId, parameter.BuildEventContext.TaskId
+                if compilerTasks.ContainsKey key && not (isNull parameter.Items) then
+                    if parameter.Items |> Seq.cast<obj> |> Seq.exists (fun item -> String.Equals(string item, "true", StringComparison.OrdinalIgnoreCase)) then
+                        compilerTasks[key] <- true
+            | :? TaskFinishedEventArgs as task when not (isNull task.BuildEventContext) ->
+                let key = task.BuildEventContext.ProjectContextId, task.BuildEventContext.TaskId
+                match compilerTasks.TryGetValue key with
+                | true, false ->
+                    let id = contextId task.BuildEventContext
+                    if not (compiled.Contains id) && compiled.Count >= Budgets.MaxAnalysisContexts then budgetExceeded <- true
+                    else compiled.Add id |> ignore
+                | _ -> ()
             | :? BuildWarningEventArgs as warning ->
                 addFinding WarningDiagnostic warning.Code warning.File warning.LineNumber warning.ColumnNumber warning.EndLineNumber warning.EndColumnNumber warning.Message warning.BuildEventContext
             | :? BuildErrorEventArgs as error ->
@@ -198,6 +254,21 @@ module Binlog =
                     match states.TryGetValue pair with
                     | true, CoverageState.Observed -> ()
                     | _ -> states[pair] <- state
+        if solutionBuild && solutionRead && not solutionInvalid then
+            let knownProjects = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            for (path, _) as pair in expected do
+                knownProjects.Add path |> ignore
+                match solutionMembers.TryGetValue path with
+                | true, false -> states[pair] <- CoverageState.Skipped
+                | _ -> ()
+            for memberEntry in solutionMembers do
+                cancellationToken.ThrowIfCancellationRequested()
+                if not (knownProjects.Contains memberEntry.Key) then
+                    let pair = memberEntry.Key, None
+                    if expected.Count >= Budgets.MaxAnalysisPairs then budgetExceeded <- true
+                    else
+                        expected.Add pair |> ignore
+                        if not memberEntry.Value then states[pair] <- CoverageState.Skipped
         let entries =
             try
                 expected
@@ -228,6 +299,7 @@ module Binlog =
             | None when recoverable -> AnalysisVerdict.Inconclusive "binlog has recoverable read errors"
             | None when not finished -> AnalysisVerdict.Inconclusive "binlog is incomplete"
             | None when missingEvaluation -> AnalysisVerdict.Inconclusive "project started without evaluation"
+            | None when solutionBuild && (not solutionRead || solutionInvalid) -> AnalysisVerdict.Inconclusive "solution member configuration unavailable or invalid"
             | None when coverage.Skipped > 0 || coverage.Unknown > 0 -> AnalysisVerdict.Inconclusive $"coverage incomplete: {coverage.Skipped} skipped, {coverage.Unknown} unknown"
             | None when coverage.Observed = 0 -> AnalysisVerdict.Inconclusive "no project was compiled"
             | None when identities.Count > 0 -> AnalysisVerdict.Findings
