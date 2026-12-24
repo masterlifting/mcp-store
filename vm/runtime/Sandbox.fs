@@ -84,7 +84,6 @@ module Sandbox =
     let allocateOutput id =
         let name = Guid.NewGuid().ToString("N")
         let path = Path.Combine(outputPath id, name)
-        Directory.CreateDirectory path |> ignore
         name, path
 
     let stageInputs id (inputs: string list) (cancellationToken: CancellationToken) =

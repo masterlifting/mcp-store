@@ -17,6 +17,9 @@ destroyed. `preflight` lists owned IDs. Guest output uses the guest code page.
 Input files are read with the producer's user rights without secret filtering.
 If `wsb start` succeeds but returns no readable Id, a guest started under another
 ID is not owned and can remain running until the operator stops it.
+On MCP cancellation, the server stops the guest (or the stop can be unconfirmed)
+and the caller receives no response. Output redirection binds to the last command
+of a `&` chain; wrap the chain in parentheses to capture all of it.
 
 ## Build and distribution
 

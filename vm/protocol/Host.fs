@@ -324,7 +324,7 @@ module private Host =
                                     staged <- values
                                     let remaining = max TimeSpan.Zero (TimeSpan.FromMilliseconds(float timeout) - clock.Elapsed)
                                     let nativeRunAs = if runAs = "system" then "System" else "ExistingLogin"
-                                    let! execution = Sandbox.exec guest.Id (Some (Vm.guestOutPath + @"\" + name)) (Vm.command args.Command) nativeRunAs remaining linked.Token
+                                    let! execution = Sandbox.exec guest.Id (Some Vm.guestOutPath) (Vm.command name args.Command) nativeRunAs remaining linked.Token
                                     result <- if execution = Cancelled && not token.IsCancellationRequested then TimedOut else execution
                             with
                             | :? OperationCanceledException -> result <- if token.IsCancellationRequested then Cancelled else TimedOut
