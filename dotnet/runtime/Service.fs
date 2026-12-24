@@ -386,11 +386,13 @@ type DotnetService(
                         | None -> ()
                         | Some scan when scan.Failure.IsSome -> conditions.Add(8, scan.Failure.Value)
                         | Some scan ->
+                            // Scanned project files use the normalized separator form of PathAuthorization.relativePath.
+                            let ownerKey = ownerProject |> Option.map (PathAuthorization.relativePath root)
                             let compiled =
                                 scan.Compilers
                                 |> List.filter (fun item ->
                                     item.Compiler = "Csc"
-                                    && (ownerProject |> Option.forall (fun project -> comparer.Equals(item.ProjectFile, project)))
+                                    && (ownerKey |> Option.forall (fun project -> comparer.Equals(item.ProjectFile, project)))
                                     && item.Sources |> List.exists (fun source -> comparer.Equals(source, file)))
                             if List.isEmpty compiled then
                                 conditions.Add(
