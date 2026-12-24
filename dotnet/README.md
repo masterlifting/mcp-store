@@ -248,16 +248,25 @@ Inconclusive reasons are:
 | `the .cs file is not compiled by its owning project` |
 | `the .cs file was not loaded by dotnet format` |
 | `no project was loaded by dotnet format` |
-| `F# intermediate output directory unavailable`, `F# source outside the workspace or not checkable` |
+| `F# intermediate output directory unavailable`, `F# source list unavailable`, `F# source outside the workspace or not checkable` |
 | `Fantomas is not declared in the workspace tool manifest` |
 | `Fantomas could not check every file (tool unavailable or not restored, parse error, or missing input)` |
 | `Fantomas exited with code <n>` |
 | `Fantomas output could not be matched to the checked files` |
+| `dotnet sln list exited with code <n>`, `dotnet sln list output was truncated` |
+| `<n> solution member(s) were not loaded by dotnet format` |
 | `coverage incomplete: <n> skipped, <n> unknown` |
 | `no project or file was checked` |
 
-Limitation: in a solution run, a member project that fails to load is absent
-from the binlog and reported only on stderr, so it does not appear in coverage.
+Solution members: a `.sln` or `.slnx` target adds one step after the format
+steps, `dotnet sln <solution> list`, because the binlog omits a member project
+that fails to load (malformed project XML, unresolvable SDK). Lines of its
+output that end in a project file extension are the members, resolved against
+the solution directory; header lines are not matched by text. A member absent
+from the binlog appears in coverage as `unknown` and makes the result
+inconclusive. The step is skipped when an earlier step already made the result
+inconclusive. Documents that `dotnet format` skips inside a loaded project are
+not detected.
 
 ## Run
 

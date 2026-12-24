@@ -168,13 +168,15 @@ module Invocation =
 
     let analyze workspaceRoot (dotnetHost: string) budgets (options: AnalyzeOptions) (paths: ArtifactPaths) =
         result {
-            let! authorized = PathAuthorization.authorize VerificationOperation.Analyze workspaceRoot options.Target
+            let isFormat = options.Checks = Some [ "format" ]
+            let! authorized =
+                if isFormat then PathAuthorization.authorizeFormat workspaceRoot options.Target
+                else PathAuthorization.authorize VerificationOperation.Analyze workspaceRoot options.Target
             let! executable = AuthorizedInvocation.validateInjectedHost authorized.WorkspaceRoot dotnetHost
             let hasExtension extension =
                 authorized.Target
                 |> Option.exists (fun path -> String.Equals(Path.GetExtension path, extension, StringComparison.OrdinalIgnoreCase))
             let isScript = hasExtension ".fsx"
-            let isFormat = options.Checks = Some [ "format" ]
             if isScript && options.Configuration.IsSome then
                 return! Error(InvalidInput "configuration is not supported for .fsx targets")
             if isScript && options.NoRestore.IsSome then
@@ -200,8 +202,6 @@ module Invocation =
                           Timeout = timeout
                           AuthorizedPath = authorized }
             else
-                if hasExtension ".fs" then
-                    return! Error(InvalidInput "target must be a .NET project, solution, .cs or .fsx file")
                 let target = targetArgument authorized.WorkspaceRoot authorized.Target
                 let worker = Path.Combine(AppContext.BaseDirectory, "ScriptCheck.fsx")
                 if isScript then

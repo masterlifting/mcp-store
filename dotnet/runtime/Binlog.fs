@@ -16,7 +16,7 @@ module Binlog =
 
     let private positive value = if value > 0 then Some value else None
 
-    let private realProject (path: string) =
+    let internal realProject (path: string) =
         not (String.IsNullOrWhiteSpace path)
         && not ([ ".sln"; ".slnx"; ".metaproj" ] |> List.exists (fun ext -> path.EndsWith(ext, StringComparison.OrdinalIgnoreCase)))
 

@@ -47,10 +47,6 @@ module Format =
     let private maxBatchCharacters = 24000
     let private needsFormatting = Regex(@"^! (.+) needs formatting\.$", RegexOptions.CultureInvariant)
 
-    let private realProject (path: string) =
-        not (String.IsNullOrWhiteSpace path)
-        && not ([ ".sln"; ".slnx"; ".metaproj" ] |> List.exists (fun ext -> path.EndsWith(ext, StringComparison.OrdinalIgnoreCase)))
-
     let stepPaths (paths: ArtifactPaths) index =
         { paths with
             Stdout = Path.Combine(paths.Directory, $"step-{index}.stdout.log")
@@ -99,7 +95,7 @@ module Format =
         reader.AnyEventRaised.Add(fun event ->
             token.ThrowIfCancellationRequested()
             match event with
-            | :? ProjectStartedEventArgs as project when not (isNull project.BuildEventContext) && realProject project.ProjectFile ->
+            | :? ProjectStartedEventArgs as project when not (isNull project.BuildEventContext) && Binlog.realProject project.ProjectFile ->
                 started[project.BuildEventContext.ProjectContextId] <- project.ProjectFile
                 if seen.Add project.ProjectFile then projects.Add project.ProjectFile
             | :? TaskStartedEventArgs as task when not (isNull task.BuildEventContext) && List.contains task.TaskName [ "Csc"; "Fsc"; "Vbc" ] ->
@@ -241,7 +237,16 @@ module Format =
         | 99 -> Ok matched
         | code -> Result.Error(16, $"Fantomas exited with code {code}")
 
-    /// F# sources to check as (project, workspace-relative path), and per-project reasons for sources that cannot be checked.
+    /// Member project paths from `dotnet sln list` output as workspace-relative paths; header lines are told apart by the missing project file extension.
+    let solutionMembers (root: string) (solutionDirectory: string) (output: string) =
+        output.Split('\n')
+        |> Array.map (fun line -> line.Trim())
+        |> Array.filter (fun line -> Path.GetExtension(line).EndsWith("proj", StringComparison.OrdinalIgnoreCase))
+        |> Array.map (fun line -> PathAuthorization.relativePath root (Path.GetFullPath(line, solutionDirectory)))
+        |> Array.distinct
+        |> Array.toList
+
+    /// F# sources to check as (project, workspace-relative path), unique per project, and per-project reasons for sources that cannot be checked.
     let fsharpSources (root: string) (compilers: CompilerProject list) =
         let seen = HashSet<string>(comparer)
         let files = ResizeArray<string * string>()
@@ -249,6 +254,7 @@ module Format =
         for compiler in compilers |> List.filter (fun item -> item.Compiler = "Fsc") do
             match compiler.OutputAssembly with
             | None -> unknown[compiler.ProjectFile] <- "F# intermediate output directory unavailable"
+            | Some _ when List.isEmpty compiler.Sources -> unknown[compiler.ProjectFile] <- "F# source list unavailable"
             | Some output ->
                 let generated = Path.TrimEndingDirectorySeparator(Path.GetDirectoryName output) + string Path.DirectorySeparatorChar
                 for source in compiler.Sources do
@@ -258,7 +264,7 @@ module Format =
                             [ ".fs"; ".fsi"; ".fsx" ] |> List.exists (fun ext -> String.Equals(Path.GetExtension relative, ext, StringComparison.OrdinalIgnoreCase))
                             && PathAuthorization.validateWorkspaceFile root relative
                         if not checkable then unknown[compiler.ProjectFile] <- "F# source outside the workspace or not checkable"
-                        elif seen.Add relative then files.Add(compiler.ProjectFile, relative)
+                        elif seen.Add(compiler.ProjectFile + "\n" + relative) then files.Add(compiler.ProjectFile, relative)
         List.ofSeq files, unknown
 
     let private finding code project file line column (message: string) : AnalysisFinding =
