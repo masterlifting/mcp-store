@@ -1,6 +1,7 @@
 .tasks/
 dotnet/dist/
 workflow/dist/
+vm/dist/
 infrastructure/resolver/dist/
 **/bin/**
 **/obj/**
