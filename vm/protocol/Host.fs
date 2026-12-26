@@ -26,7 +26,16 @@ type ExecuteArguments =
 
 type IdArguments = { Id: string }
 
+type PrepareArguments =
+    { Iso: string option
+      Path: string option
+      WorkPath: string option
+      TimeoutMs: int option }
+
 module Schemas =
+    let prepare =
+        """{"type":"object","additionalProperties":false,"properties":{"iso":{"type":"string","minLength":1,"maxLength":400},"path":{"type":"string","minLength":1,"maxLength":160},"workPath":{"type":"string","minLength":1,"maxLength":160,"description":"Work directory for attempt files, required only when a base is built."},"timeoutMs":{"type":"integer","minimum":600000,"maximum":10800000,"default":3600000}}}"""
+
     let preflight =
         """{"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["sandbox","hyper-v"]}}}"""
 
@@ -57,6 +66,8 @@ module private Host =
             | PrerequisiteMissing m -> "PREREQUISITE_MISSING", m
             | NativeFailed m -> "NATIVE_FAILED", m
             | ConnectRequired m -> "CONNECT_REQUIRED", m
+            | BaseRequired m -> "BASE_REQUIRED", m
+            | Busy m -> "BUSY", m
         let message = if isNull message then "operation failed" else message
         let message = if message.Length > 1024 then message.Substring(0, 1024) else message
         McpAdapter.result true (payload [ "ok", node false; "error", payload [ "code", node code; "message", node message ] ])
@@ -84,7 +95,8 @@ module private Host =
                 | StartFailed message -> Error(PrerequisiteMissing message)
                 | Exited(_, _, error) -> Error(NativeFailed error)
                 | TimedOut -> Error(NativeFailed "wsb list timed out")
-                | Cancelled -> Error(NativeFailed "wsb list was cancelled")
+                | Cancelled
+                | ExitUnconfirmed -> Error(NativeFailed "wsb list was cancelled")
         }
 
     let stop id =
@@ -164,7 +176,23 @@ module private Host =
             | Ok (args: PreflightArguments) ->
                 match Vm.provider args.Provider with
                 | Error error -> return failure error
-                | Ok HyperV -> return failure (Unsupported "hyper-v is not supported")
+                | Ok HyperV ->
+                    let! status = HyperV.preflight (HyperV.defaultBasePath ()) token
+                    match status with
+                    | Error error -> return failure error
+                    | Ok status ->
+                        let optional (value: string option) = match value with Some text -> node text | None -> null
+                        let baseState =
+                            payload
+                                [ "state", node status.Base.State
+                                  "created", optional status.Base.Created
+                                  "credential", node status.Base.Credential
+                                  "path", node (HyperV.defaultBasePath ()) ]
+                        let provider =
+                            match status.Reason with
+                            | Some reason when not status.Available -> [ "available", node false; "reason", node reason ]
+                            | _ -> [ "available", node status.Available ]
+                        return success [ "providers", payload [ "hyper-v", payload (provider @ [ "base", baseState ]) ]; "owned", JsonArray() ]
                 | Ok Sandbox ->
                     let! version = Sandbox.version (TimeSpan.FromSeconds 30.0) token
                     let available, text, reason =
@@ -177,7 +205,7 @@ module private Host =
                         if available then payload [ "available", node true; "version", node text ]
                         else payload [ "available", node false; "reason", node reason ]
                     let ids = Sandbox.owned () |> List.map (string >> node) |> Array.ofList |> JsonArray
-                    return success [ "providers", payload [ "sandbox", sandbox; "hyper-v", payload [ "available", node false; "reason", node "unsupported" ] ]; "owned", ids ]
+                    return success [ "providers", payload [ "sandbox", sandbox ]; "owned", ids ]
         }
 
     let created = Collections.Concurrent.ConcurrentDictionary<Guid, unit>()
@@ -357,6 +385,7 @@ module private Host =
                                     | Exited(code, _, error) -> stagingError <- Some(NativeFailed $"wsb share failed with exit code {code}: {error}")
                                     | StartFailed message -> stagingError <- Some(PrerequisiteMissing message)
                                     | TimedOut -> result <- TimedOut
+                                    | ExitUnconfirmed
                                     | Cancelled -> result <- if token.IsCancellationRequested then Cancelled else TimedOut
                             with
                             | :? OperationCanceledException -> result <- if token.IsCancellationRequested then Cancelled else TimedOut
@@ -395,6 +424,7 @@ module private Host =
                                              | Ok true -> NativeFailed error
                                              | Error problem -> problem)
                                 | TimedOut
+                                | ExitUnconfirmed
                                 | Cancelled -> ()
                                 match executionError with
                                 | Some error -> return failure error
@@ -425,6 +455,45 @@ module private Host =
                                         return success (fields @ (exitCode |> Option.map (fun value -> [ "exitCode", node value ]) |> Option.defaultValue []))
         }
 
+    let prepare args token =
+        task {
+            match args with
+            | Error message -> return failure (InvalidInput message)
+            | Ok (args: PrepareArguments) ->
+                let path = Option.defaultWith HyperV.defaultBasePath args.Path
+                let timeoutMs = Option.defaultValue 3600000 args.TimeoutMs
+                let rooted (limit: int) (value: string) =
+                    try
+                        not (isNull value)
+                        && value.Length <= limit
+                        && value.IndexOfAny(Path.GetInvalidPathChars()) < 0
+                        && value.Length >= 3
+                        && Char.IsAsciiLetter value[0] && value[1] = ':' && value[2] = '\\'
+                        && Path.IsPathFullyQualified value
+                        && Path.GetFullPath value = value
+                    with _ ->
+                        false
+                if timeoutMs < 600000 || timeoutMs > 10800000 then
+                    return failure (InvalidInput "timeoutMs is out of range")
+                elif args.Iso |> Option.exists (fun iso -> not (rooted 400 iso) || not (iso.EndsWith(".iso", StringComparison.OrdinalIgnoreCase))) then
+                    return failure (InvalidInput "iso must be a drive-letter absolute .iso path")
+                elif not (rooted 160 path) || path.EndsWith "\\" || File.Exists path then
+                    return failure (InvalidInput "path must be an absolute directory path without a trailing separator")
+                elif args.WorkPath |> Option.exists (fun work -> not (rooted 160 work) || work.EndsWith "\\" || File.Exists work || work.Equals(path, StringComparison.OrdinalIgnoreCase) || work.StartsWith(path + "\\", StringComparison.OrdinalIgnoreCase) || path.StartsWith(work + "\\", StringComparison.OrdinalIgnoreCase)) then
+                    return failure (InvalidInput "workPath must be an absolute directory path separate from the base directory without a trailing separator")
+                else
+                    let clock = Diagnostics.Stopwatch.StartNew()
+                    let! prepared = HyperV.prepare args.Iso path args.WorkPath (TimeSpan.FromMilliseconds(float timeoutMs)) token
+                    return
+                        match prepared with
+                        | Error error -> failure error
+                        | Ok reused ->
+                            success
+                                [ "base", node path
+                                  "reused", node reused
+                                  "durationMs", node (int64 clock.Elapsed.TotalMilliseconds) ]
+        }
+
     let guarded handler args token =
         task {
             try
@@ -436,6 +505,7 @@ module private Host =
 
     let tools =
         [ McpAdapter.tool<PreflightArguments> "preflight" "Check provider availability and list owned guests." Schemas.preflight (guarded preflight)
+          McpAdapter.tool<PrepareArguments> "prepare" "Build or reuse the Hyper-V base disk." Schemas.prepare (guarded prepare)
           McpAdapter.tool<CreateArguments> "create" "Create a sandbox." Schemas.create (guarded create)
           McpAdapter.tool<StartArguments> "start" "Start an owned guest." Schemas.start (guarded start)
           McpAdapter.tool<ExecuteArguments> "execute" "Run a command in an owned guest." Schemas.execute (guarded execute)

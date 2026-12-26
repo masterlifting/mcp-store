@@ -9,12 +9,6 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
-type NativeResult =
-    | Exited of exitCode: int * stdout: string * stderr: string
-    | TimedOut
-    | Cancelled
-    | StartFailed of string
-
 type GuestOutput =
     { Text: string
       Bytes: int64
@@ -182,65 +176,21 @@ module Sandbox =
         | :? IOException as error -> Error(NativeFailed $"output read failed: {error.Message}")
         | :? UnauthorizedAccessException as error -> Error(NativeFailed $"output read failed: {error.Message}")
 
-    let private readBounded (reader: StreamReader) =
-        task {
-            let buffer = Array.zeroCreate<char> 4096
-            let text = StringBuilder()
-            let mutable reading = true
-            while reading do
-                let! count = reader.ReadAsync(buffer, 0, buffer.Length)
-                if count = 0 then
-                    reading <- false
-                else
-                    let take = min count (max 0 (16384 - text.Length))
-                    if take > 0 then text.Append(buffer, 0, take) |> ignore
-            return text.ToString()
-        }
-
-    let private launch (arguments: string list) (timeout: TimeSpan) (cancellationToken: CancellationToken) =
-        task {
-            let info = ProcessStartInfo("wsb.exe")
-            info.UseShellExecute <- false
-            info.CreateNoWindow <- true
-            info.RedirectStandardOutput <- true
-            info.RedirectStandardError <- true
-            for argument in arguments do
-                info.ArgumentList.Add argument
-            use child = new Process(StartInfo = info)
-            try
-                if not (child.Start()) then
-                    return StartFailed "wsb.exe could not be started"
-                else
-                    let stdout = readBounded child.StandardOutput
-                    let stderr = readBounded child.StandardError
-                    use deadline = new CancellationTokenSource(max TimeSpan.Zero timeout)
-                    use linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token)
-                    let mutable interrupted = false
-                    try
-                        do! child.WaitForExitAsync(linked.Token)
-                    with :? OperationCanceledException ->
-                        interrupted <- true
-                        try
-                            child.Kill(true)
-                        with
-                        | :? InvalidOperationException
-                        | :? Win32Exception
-                        | :? NotSupportedException -> ()
-                    if interrupted then
-                        if cancellationToken.IsCancellationRequested then return Cancelled else return TimedOut
-                    else
-                        let! output = stdout
-                        let! errors = stderr
-                        return Exited(child.ExitCode, output, errors)
-            with
-            | :? Win32Exception as error -> return StartFailed error.Message
-            | :? InvalidOperationException as error -> return StartFailed error.Message
-        }
-
     let private run (arguments: string list) (timeout: TimeSpan) (cancellationToken: CancellationToken) =
-        if cancellationToken.IsCancellationRequested then Task.FromResult Cancelled
-        elif timeout <= TimeSpan.Zero then Task.FromResult TimedOut
-        else launch arguments timeout cancellationToken
+        task {
+            let! result =
+                NativeProcess.run
+                    { FileName = "wsb.exe"
+                      Arguments = arguments
+                      Stdin = None
+                      MaxOutputChars = 16384
+                      Timeout = timeout }
+                    cancellationToken
+            return
+                match result with
+                | ExitUnconfirmed -> if cancellationToken.IsCancellationRequested then Cancelled else TimedOut
+                | other -> other
+        }
 
     let start id configuration timeout cancellationToken =
         run [ "start"; "--id"; string id; "--config"; configuration; "--raw" ] timeout cancellationToken
