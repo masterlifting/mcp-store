@@ -27,13 +27,14 @@ type ExecuteArguments =
 type IdArguments = { Id: string }
 
 type PrepareArguments =
-    { Iso: string
+    { Iso: string option
       Path: string option
+      WorkPath: string option
       TimeoutMs: int option }
 
 module Schemas =
     let prepare =
-        """{"type":"object","additionalProperties":false,"required":["iso"],"properties":{"iso":{"type":"string","minLength":1,"maxLength":400},"path":{"type":"string","minLength":1,"maxLength":160},"timeoutMs":{"type":"integer","minimum":600000,"maximum":10800000,"default":3600000}}}"""
+        """{"type":"object","additionalProperties":false,"properties":{"iso":{"type":"string","minLength":1,"maxLength":400},"path":{"type":"string","minLength":1,"maxLength":160},"workPath":{"type":"string","minLength":1,"maxLength":160,"description":"Work directory for attempt files, required only when a base is built."},"timeoutMs":{"type":"integer","minimum":600000,"maximum":10800000,"default":3600000}}}"""
 
     let preflight =
         """{"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["sandbox","hyper-v"]}}}"""
@@ -454,23 +455,6 @@ module private Host =
                                         return success (fields @ (exitCode |> Option.map (fun value -> [ "exitCode", node value ]) |> Option.defaultValue []))
         }
 
-    /// None when an ancestor's attributes cannot be read.
-    let private hasReparse (path: string) =
-        try
-            let mutable current = path
-            let mutable found = false
-            while not found && not (String.IsNullOrEmpty current) do
-                try
-                    if (File.GetAttributes current &&& FileAttributes.ReparsePoint) <> enum 0 then found <- true
-                with
-                | :? FileNotFoundException
-                | :? DirectoryNotFoundException -> ()
-                current <- Path.GetDirectoryName current
-            Some found
-        with
-        | :? IOException
-        | :? UnauthorizedAccessException -> None
-
     let prepare args token =
         task {
             match args with
@@ -483,38 +467,31 @@ module private Host =
                         not (isNull value)
                         && value.Length <= limit
                         && value.IndexOfAny(Path.GetInvalidPathChars()) < 0
+                        && value.Length >= 3
+                        && Char.IsAsciiLetter value[0] && value[1] = ':' && value[2] = '\\'
                         && Path.IsPathFullyQualified value
                         && Path.GetFullPath value = value
                     with _ ->
                         false
                 if timeoutMs < 600000 || timeoutMs > 10800000 then
                     return failure (InvalidInput "timeoutMs is out of range")
-                elif not (rooted 400 args.Iso) || args.Iso.Length < 3 || not (Char.IsAsciiLetter args.Iso[0] && args.Iso[1] = ':' && args.Iso[2] = '\\') || not (args.Iso.EndsWith(".iso", StringComparison.OrdinalIgnoreCase)) then
+                elif args.Iso |> Option.exists (fun iso -> not (rooted 400 iso) || not (iso.EndsWith(".iso", StringComparison.OrdinalIgnoreCase))) then
                     return failure (InvalidInput "iso must be a drive-letter absolute .iso path")
                 elif not (rooted 160 path) || path.EndsWith "\\" || File.Exists path then
                     return failure (InvalidInput "path must be an absolute directory path without a trailing separator")
-                elif not (File.Exists args.Iso) then
-                    return failure (InvalidInput "iso does not exist")
+                elif args.WorkPath |> Option.exists (fun work -> not (rooted 160 work) || work.EndsWith "\\" || File.Exists work || work.Equals(path, StringComparison.OrdinalIgnoreCase) || work.StartsWith(path + "\\", StringComparison.OrdinalIgnoreCase) || path.StartsWith(work + "\\", StringComparison.OrdinalIgnoreCase)) then
+                    return failure (InvalidInput "workPath must be an absolute directory path separate from the base directory without a trailing separator")
                 else
-                    let unresolved = InvalidInput "canonical iso or base path could not be resolved"
-                    match hasReparse path with
-                    | None -> return failure unresolved
-                    | Some true -> return failure (InvalidInput "path must not contain a reparse point")
-                    | Some false ->
-                        match Containment.isoInsidePath args.Iso path with
-                        | None -> return failure unresolved
-                        | Some true -> return failure (InvalidInput "iso must be outside the base path")
-                        | Some false ->
-                            let clock = Diagnostics.Stopwatch.StartNew()
-                            let! prepared = HyperV.prepare args.Iso path (TimeSpan.FromMilliseconds(float timeoutMs)) token
-                            return
-                                match prepared with
-                                | Error error -> failure error
-                                | Ok reused ->
-                                    success
-                                        [ "base", node path
-                                          "reused", node reused
-                                          "durationMs", node (int64 clock.Elapsed.TotalMilliseconds) ]
+                    let clock = Diagnostics.Stopwatch.StartNew()
+                    let! prepared = HyperV.prepare args.Iso path args.WorkPath (TimeSpan.FromMilliseconds(float timeoutMs)) token
+                    return
+                        match prepared with
+                        | Error error -> failure error
+                        | Ok reused ->
+                            success
+                                [ "base", node path
+                                  "reused", node reused
+                                  "durationMs", node (int64 clock.Elapsed.TotalMilliseconds) ]
         }
 
     let guarded handler args token =

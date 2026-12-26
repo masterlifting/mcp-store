@@ -19,22 +19,25 @@ default base state (`absent`, `ready`, `incomplete`, `damaged`), its created dat
 and credential presence. It never returns values. When `Get-VMHost` fails and the
 user is not in Hyper-V Administrators, it reports `membership`; the server never elevates.
 
-`prepare` is the only Hyper-V operation that changes state. It builds the Windows
-11 Pro base disk from `iso` (a drive-letter absolute path to an existing `.iso` outside the base directory; UNC and device paths are rejected early)
-under `path` (default `%LOCALAPPDATA%\Mcp.Vm\hyper-v\base`) inside `timeoutMs`
-(600000–10800000, default 3600000), or reuses a ready base (`reused: true`). The
-path must not contain reparse points. The native script checks, under the base
-lock, that the ISO is neither a reparse point nor inside the base directory. The
-base volume needs the ISO size plus 40 GB free; that check runs under the lock
-after the base is inspected and only before a new build, and a shortfall returns
-`PREREQUISITE_MISSING` with the required and available bytes.
+`prepare` builds a Windows 11 Pro base or reuses a ready base (`reused: true`).
+`path` is the base directory (default `%LOCALAPPDATA%\Mcp.Vm\hyper-v\base`).
+`iso` is an optional drive-letter absolute `.iso` path and `workPath` is an
+optional work directory for attempt files; both are required to build a base.
+The directory paths must be normalized drive-letter absolute paths without a
+trailing separator, at most 160 characters, and neither `path` nor `workPath`
+may be the same as or inside the other. The ISO path is at most 400 characters. A ready base is reused without
+reading the ISO. `timeoutMs` ranges from 600000 to 10800000 (default 3600000).
 
-A damaged MCP base (invalid `base.json` or missing artifacts) returns
-`BASE_REQUIRED`; a non-empty directory without the `.mcp-vm-protected` marker that
-holds unknown entries returns `INVALID_INPUT`. `prepare.lock` is created only in an
-absent, empty or marked directory, so a rejected foreign directory is not modified;
-a rejected marked directory can keep an empty `prepare.lock`. Another
-running prepare returns `BUSY`.
+The base directory contains only `prepare.lock`, `prepare.json`, `base.json`,
+`base.vhdx`, `credential.xml`, and attempt-specific `prepare.json.<attempt>.tmp`
+and `base.json.<attempt>.tmp` record files. Other entries return `INVALID_INPUT`
+without modifying the directory. A `.mcp-vm-protected` file is unknown content;
+delete that file or rebuild in a clean directory. A damaged base returns
+`BASE_REQUIRED`; another running prepare returns `BUSY`. A build uses
+`<workPath>\mcp-vm-base-<attempt>` for its copied ISO, answer image, and builder
+configuration. The base volume needs 40 GB free and the work volume needs the
+ISO size; needs add when they share a volume. A shortfall returns
+`PREREQUISITE_MISSING` with required and available bytes.
 
 The base directory keeps the ACL it inherits or that the caller gave it; Hyper-V
 adds its own entries to the directory and the files it uses. The server sets no
@@ -43,9 +46,8 @@ into the answer image, and stored only in the base's DPAPI-protected
 `credential.xml` (current user). Read it locally as the same user with
 `(Import-Clixml <base>\credential.xml).GetNetworkCredential().Password`. The
 answer image `answer.iso` is transient and deleted before the base is sealed.
-Deletion is not forensic erasure. A hard crash can leave plaintext `answer.iso` until
-the next prepare on that path reconciles it; if its identity was never journalled,
-it is retained and reported for manual deletion. The operator trusts the supplied ISO.
+Deletion is not forensic erasure. A hard crash can leave plaintext `answer.iso`
+in the attempt directory until reconciliation. The operator trusts the supplied ISO.
 
 Before sealing, the guest cleanup deletes every `*unattend*.xml` under
 `C:\Windows\Panther`, `C:\Windows\System32\Sysprep` and
@@ -55,28 +57,22 @@ counts as absent only when the guest confirms it does not exist.
 
 After a cancelled or timed-out build, the server stops the writer and waits up to
 10 seconds to confirm its exit. After a failed, cancelled or timed-out build, and
-only after a confirmed writer exit, it reconciles the builder VM and files the
-journal recorded, inside a separate fixed 120-second window. A failed or timed-out
-call reports the cleanup outcome; a cancelled call gets no reply, but the cleanup
-still runs. A VM is removed only when its name, configuration directory and disk
-match the journal and its attached ISOs are a permitted subset of the journalled
-ISOs. Before the journal records the VM id, a VM with no disk and no DVD drive also
-matches, because `New-VM` can stop before it attaches the disk. Otherwise the VM is
-retained, and every file stays with it. A failed on-entry
-reconciliation of an earlier attempt reports that attempt's outcome, and its id when
-the journal supplies one.
-
-Sandbox `execute` inputs are opened without following reparse points and are
-rejected when they are reparse points, have a link count other than 1, lie inside
-`%LOCALAPPDATA%\Mcp.Vm`, or sit below a directory holding `.mcp-vm-protected`.
+only after a confirmed writer exit, it reconciles the builder VM and the files
+identified by the journal's work directory and builder name, inside a separate
+fixed 120-second window. A failed or timed-out
+call reports the cleanup outcome; a cancelled call gets no reply, but cleanup
+still runs. Reconciliation identifies the builder by its recorded VM id and name,
+or by a unique name before the id is recorded. If removal is not proven, every
+file stays. Otherwise cleanup removes only the attempt files and fixed base files
+recorded by the procedure, and removes the journal last. An earlier attempt's
+work directory is recorded in its journal.
 
 ## Limitations
 
 Hyper-V `create`, `start`, `execute`, `status`, `connect`, `stop` and `destroy` are
-not supported yet. `prepare` is not release-qualified. One native run on a host
-with a virtual TPM completed the answer image (ADODB.Stream to IMAPI2FS), the
-install, PowerShell Direct and the seal; the `LabConfig` bypass used when no
-virtual TPM is available was not exercised. Guest
+not supported yet. `prepare` is not release-qualified. Its build flow has not
+been exercised on a host, including the `LabConfig` bypass used when no virtual
+TPM is available. Guest
 networking is disabled. The server stops guests it created at session end;
 if the server is hard-killed, those guests can remain running until stopped or
 destroyed. `preflight` lists owned IDs. Guest output uses the guest code page.

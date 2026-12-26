@@ -102,24 +102,21 @@ module Sandbox =
                             | Ok () -> ()
                         return match failure with Some error -> Error error | None -> Ok()
                     else
-                        match Containment.openForStaging source with
-                        | Error error -> return Error error
-                        | Ok opened ->
-                            use sourceFile = opened
-                            use targetFile = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None)
-                            let buffer = Array.zeroCreate<byte> 65536
-                            let mutable finished = false
-                            let mutable failure = None
-                            while not finished && failure.IsNone do
-                                let! count = sourceFile.ReadAsync(buffer.AsMemory(), cancellationToken)
-                                if count = 0 then
-                                    finished <- true
-                                elif total + int64 count > limit then
-                                    failure <- Some(InvalidInput $"input exceeds total size limit: {source}")
-                                else
-                                    total <- total + int64 count
-                                    do! targetFile.WriteAsync(buffer.AsMemory(0, count), cancellationToken)
-                            return match failure with Some error -> Error error | None -> Ok()
+                        use sourceFile = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read)
+                        use targetFile = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None)
+                        let buffer = Array.zeroCreate<byte> 65536
+                        let mutable finished = false
+                        let mutable failure = None
+                        while not finished && failure.IsNone do
+                            let! count = sourceFile.ReadAsync(buffer.AsMemory(), cancellationToken)
+                            if count = 0 then
+                                finished <- true
+                            elif total + int64 count > limit then
+                                failure <- Some(InvalidInput $"input exceeds total size limit: {source}")
+                            else
+                                total <- total + int64 count
+                                do! targetFile.WriteAsync(buffer.AsMemory(0, count), cancellationToken)
+                        return match failure with Some error -> Error error | None -> Ok()
                 }
             task {
                 if inputs.Length > 32 then

@@ -47,7 +47,7 @@ module HyperV =
                 match operation with
                 | "preflight" -> set [ "request"; "environment"; "path"; "inspect"; "preflight" ]
                 | "reconcile" -> set [ "request"; "path"; "inspect"; "lock"; "reconcile" ]
-                | "prepare" -> set [ "request"; "environment"; "path"; "iso"; "inspect"; "lock"; "reconcile"; "reuse"; "space"; "protect"; "journal"; "copy-iso"; "builder"; "tpm"; "answer"; "boot"; "install"; "verify"; "shutdown"; "seal"; "commit" ]
+                | "prepare" -> set [ "request"; "environment"; "path"; "iso-required"; "iso"; "work-required"; "work"; "inspect"; "lock"; "reconcile"; "reuse"; "space"; "journal"; "copy-iso"; "builder"; "tpm"; "answer"; "boot"; "install"; "verify"; "shutdown"; "seal"; "commit" ]
                 | _ -> Set.empty
             let validLine = output.Length <= 16384 && output.EndsWith("\n") && output.IndexOf('\n') = output.Length - 1 && (output.IndexOf('\r') = -1 || output.IndexOf('\r') = output.Length - 2 && output.LastIndexOf('\r') = output.Length - 2)
             let text (obj: JsonObject) (name: string) =
@@ -92,14 +92,14 @@ module HyperV =
                         | _ -> Set.empty
                     let nativeSteps =
                         match operation with
-                        | "preflight" -> set [ "request"; "environment"; "inspect" ]
+                        | "preflight" -> set [ "request"; "environment"; "path"; "inspect" ]
                         | "reconcile" -> set [ "request"; "path"; "inspect"; "lock"; "reconcile" ]
-                        | "prepare" -> set [ "request"; "environment"; "path"; "iso"; "inspect"; "lock"; "reconcile"; "space"; "protect"; "journal"; "copy-iso"; "builder"; "tpm"; "answer"; "boot"; "install"; "verify"; "shutdown"; "seal"; "commit" ]
+                        | "prepare" -> set [ "request"; "environment"; "path"; "iso"; "work"; "inspect"; "lock"; "reconcile"; "space"; "journal"; "copy-iso"; "builder"; "tpm"; "answer"; "boot"; "install"; "verify"; "shutdown"; "seal"; "commit" ]
                         | _ -> Set.empty
                     match code, step with
                     | "INVALID_INPUT", "request" -> keys = empty
                     | "INVALID_INPUT", "path" -> keys = empty
-                    | "INVALID_INPUT", ("iso" | "inspect") when operation = "prepare" -> keys = empty
+                    | "INVALID_INPUT", ("iso-required" | "iso" | "work-required" | "work" | "inspect") when operation = "prepare" -> keys = empty
                     | "BUSY", "lock" when operation = "prepare" || operation = "reconcile" -> keys = empty
                     | "BASE_REQUIRED", "inspect" when operation = "prepare" -> keys = empty
                     | "PREREQUISITE_MISSING", "environment" when operation = "prepare" ->
@@ -107,9 +107,10 @@ module HyperV =
                     | "PREREQUISITE_MISSING", "space" when operation = "prepare" ->
                         keys = set [ "requiredBytes"; "availableBytes" ] && optionalNumber "requiredBytes" && optionalNumber "availableBytes"
                     | "NATIVE_FAILED", "reconcile" when operation = "prepare" ->
-                        (keys = set [ "outcome"; "attemptId" ]
-                         || (keys = set [ "outcome" ] && text data "outcome" <> Some "committed"))
-                        && (text data "outcome" |> Option.exists outcomes.Contains)
+                        keys = empty
+                        || ((keys = set [ "outcome"; "attemptId" ]
+                             || (keys = set [ "outcome" ] && text data "outcome" <> Some "committed"))
+                            && (text data "outcome" |> Option.exists outcomes.Contains))
                     | "NATIVE_FAILED", _ when nativeSteps.Contains step ->
                         keys = empty
                         || (timeoutSteps.Contains step && keys = set [ "timeout" ] && boolean data "timeout" = Some true)
@@ -204,14 +205,21 @@ module HyperV =
     let private guid (value: string option) =
         value |> Option.filter (fun text -> fst (Guid.TryParseExact(text, "D")))
 
-    let private failed (reply: Reply) =
+    let private failed operation (reply: Reply) =
         let step = reply.Step
         match reply.Code with
-        | "INVALID_INPUT" -> InvalidInput $"hyper-v request was rejected at {step}"
+        | "INVALID_INPUT" ->
+            match operation, step with
+            | "prepare", "iso-required" -> InvalidInput "iso is required to build a base"
+            | "prepare", "iso" -> InvalidInput "iso does not exist"
+            | "prepare", "work-required" -> InvalidInput "workPath is required to build a base"
+            | "prepare", "work" -> InvalidInput "workPath is not a usable directory"
+            | "prepare", "inspect" -> InvalidInput "the base directory contains entries that prepare does not own"
+            | _ -> InvalidInput $"hyper-v request was rejected at {step}"
         | "PREREQUISITE_MISSING" ->
             match field reply.Data "reason", number reply.Data "requiredBytes", number reply.Data "availableBytes" with
             | Some reason, _, _ when reasons.Contains reason -> PrerequisiteMissing $"hyper-v is unavailable ({reason})"
-            | _, Some required, Some available -> PrerequisiteMissing $"the base volume needs {required} free bytes; {available} are available"
+            | _, Some required, Some available -> PrerequisiteMissing $"the base or work volume needs {required} free bytes; {available} are available"
             | _ -> PrerequisiteMissing $"hyper-v prerequisite is missing at {step}"
         | "BUSY" -> Busy "another prepare holds the base directory"
         | "BASE_REQUIRED" -> BaseRequired "the base directory is damaged; a clean base path is required"
@@ -232,7 +240,7 @@ module HyperV =
                         { Available = flag reply.Data "available"
                           Reason = reason
                           Base = { State = state; Created = created; Credential = flag baseObject "credential" } }
-                | Replied reply -> Error(failed reply)
+                | Replied reply -> Error(failed "preflight" reply)
                 | Missing message -> Error(PrerequisiteMissing message)
                 | Broken _ -> Error(NativeFailed "hyper-v preflight failed at response")
                 | Interrupted -> Error(NativeFailed "hyper-v preflight timed out")
@@ -263,16 +271,21 @@ module HyperV =
         }
 
     // Ok true: an existing base was reused; Ok false: a new base was built.
-    let prepare (iso: string) (path: string) (budget: TimeSpan) token : Task<Result<bool, VmError>> =
+    let prepare (iso: string option) (path: string) (workPath: string option) (budget: TimeSpan) token : Task<Result<bool, VmError>> =
         task {
             let attempt = Guid.NewGuid().ToString "D"
             let seconds = int (Math.Ceiling budget.TotalSeconds)
             let fields =
-                [ "iso", text iso
+                [ "iso", (iso |> Option.map text |> Option.defaultValue null)
+                  "workPath", (workPath |> Option.map text |> Option.defaultValue null)
                   "path", text path
                   "attemptId", text attempt
                   "budgetSeconds", JsonValue.Create seconds :> JsonNode ]
             let! result = call "prepare" (request fields) budget token
+            let workDirectory =
+                match workPath with
+                | Some work -> $"the work directory {work}\\mcp-vm-base-{attempt}"
+                | None -> "the work directory named in the journal, when one exists"
             let withCleanup (reason: string) =
                 task {
                     let! recovery = reconcile path attempt
@@ -283,9 +296,12 @@ module HyperV =
                         | RecoveryBusy -> Error(Busy $"another prepare holds the base directory; cleanup did not run for attempt {attempt}")
                         | Settled (outcome, journalAttempt) ->
                             let inspected = journalAttempt |> Option.defaultValue attempt
-                            Error(NativeFailed $"{reason}; cleanup {outcome} for attempt {attempt}; operator action: inspect the Hyper-V VM mcp-vm-base-{inspected} and the base directory files before running prepare again")
+                            let directories =
+                                if inspected = attempt then $"the base directory {path} and {workDirectory}"
+                                else "the base directory and the work directory recorded in its journal"
+                            Error(NativeFailed $"{reason}; cleanup {outcome} for attempt {attempt}; operator action: inspect the builder VM mcp-vm-base-{inspected}, {directories} before running prepare again")
                         | RecoveryUnknown ->
-                            Error(NativeFailed $"{reason}; cleanup unknown for attempt {attempt}; operator action: inspect the Hyper-V VM mcp-vm-base-{attempt} and the base directory files before running prepare again")
+                            Error(NativeFailed $"{reason}; cleanup unknown for attempt {attempt}; operator action: inspect the builder VM mcp-vm-base-{attempt}, the base directory {path} and {workDirectory} before running prepare again")
                 }
             match result with
             | Replied reply when reply.Ok -> return Ok(flag reply.Data "reused")
@@ -294,12 +310,12 @@ module HyperV =
                 let outcome = field reply.Data "outcome" |> Option.filter outcomes.Contains |> Option.defaultValue "unknown"
                 match guid (field reply.Data "attemptId") with
                 | Some earlier ->
-                    return Error(NativeFailed $"hyper-v prepare failed at reconcile; cleanup of the earlier attempt {earlier} was {outcome}; operator action: inspect the Hyper-V VM mcp-vm-base-{earlier} and the base directory files before running prepare again")
-                | None -> return Error(NativeFailed $"hyper-v prepare failed at reconcile; cleanup of an earlier attempt was {outcome}; operator action: inspect the base directory before running prepare again")
+                    return Error(NativeFailed $"hyper-v prepare failed at reconcile; cleanup of the earlier attempt {earlier} was {outcome}; operator action: inspect the builder VM mcp-vm-base-{earlier}, the base directory and the work directory named in the journal, when one exists, before running prepare again")
+                | None -> return Error(NativeFailed $"hyper-v prepare failed at reconcile; cleanup of an earlier attempt was {outcome}; operator action: inspect the builder VM, the base directory and the work directory named in the journal, when one exists, before running prepare again")
             | Replied reply when reply.Code = "NATIVE_FAILED" -> return! withCleanup $"hyper-v prepare failed at {reply.Step}"
-            | Replied reply -> return Error(failed reply)
+            | Replied reply -> return Error(failed "prepare" reply)
             | Missing message -> return Error(PrerequisiteMissing message)
             | Broken _ -> return! withCleanup "hyper-v prepare failed at response"
             | Interrupted -> return! withCleanup "hyper-v prepare was interrupted"
-            | Unconfirmed -> return Error(NativeFailed $"hyper-v prepare was interrupted; exit was not confirmed; a native process may still run; cleanup did not run for attempt {attempt}; operator action: confirm that no powershell.exe child of the server still runs and inspect the Hyper-V VM mcp-vm-base-{attempt} and the base directory files before running prepare again")
+            | Unconfirmed -> return Error(NativeFailed $"hyper-v prepare was interrupted; exit was not confirmed; a native process may still run; cleanup did not run for attempt {attempt}; operator action: confirm that no powershell.exe child of the server still runs and inspect the builder VM mcp-vm-base-{attempt}, the base directory {path} and {workDirectory} before running prepare again")
         }

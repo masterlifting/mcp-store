@@ -24,7 +24,6 @@ $script:Journal = $null
 
 $script:Names = @{
     Lock    = 'prepare.lock'
-    Marker  = '.mcp-vm-protected'
     Journal = 'prepare.json'
     Base    = 'base.json'
     Disk    = 'base.vhdx'
@@ -38,193 +37,16 @@ $script:ExtraSpaceBytes = 40GB
 
 Add-Type -TypeDefinition @'
 using System;
-using System.ComponentModel;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Security;
 using System.Text;
-using Microsoft.Win32.SafeHandles;
-
-public sealed class McpVmFacts
-{
-    public uint Attributes;
-    public uint Links;
-    public string Identity;
-    public string Path;
-    public long Length;
-}
 
 public static class McpVmNative
 {
     public const string PasswordToken = "@@MCP-VM-PASSWORD@@";
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct ByHandleInfo
-    {
-        public uint Attributes;
-        public uint CreateLow;
-        public uint CreateHigh;
-        public uint AccessLow;
-        public uint AccessHigh;
-        public uint WriteLow;
-        public uint WriteHigh;
-        public uint Serial;
-        public uint SizeHigh;
-        public uint SizeLow;
-        public uint Links;
-        public uint IndexHigh;
-        public uint IndexLow;
-    }
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleInfo info);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint length, uint flags);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, IntPtr info, uint size);
-
-    const uint Delete = 0x00010000;
-    const uint ReadAttributes = 0x80;
-    const uint WriteAttributes = 0x100;
-    const uint OpenReparsePoint = 0x00200000;
-    const uint BackupSemantics = 0x02000000;
-    const uint ReparseAttribute = 0x400;
-    const uint DirectoryAttribute = 0x10;
-    const uint ReadOnlyAttribute = 0x1;
-    const uint NormalAttribute = 0x80;
-
-    static SafeFileHandle Open(string path, uint access, uint flags)
-    {
-        SafeFileHandle handle = CreateFileW(path, access, 7u, IntPtr.Zero, 3u, flags, IntPtr.Zero);
-        if (handle.IsInvalid)
-        {
-            int code = Marshal.GetLastWin32Error();
-            handle.Dispose();
-            throw new IOException(new Win32Exception(code).Message);
-        }
-        return handle;
-    }
-
-    static string FinalPath(SafeFileHandle handle)
-    {
-        StringBuilder builder = new StringBuilder(1024);
-        uint length = GetFinalPathNameByHandleW(handle, builder, 1024u, 0u);
-        if (length >= 1024u)
-        {
-            builder = new StringBuilder((int)length + 1);
-            length = GetFinalPathNameByHandleW(handle, builder, length + 1, 0u);
-        }
-        if (length == 0u)
-        {
-            throw new IOException("final path unavailable");
-        }
-        string text = builder.ToString();
-        if (text.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) { return @"\\" + text.Substring(8); }
-        if (text.StartsWith(@"\\?\", StringComparison.Ordinal)) { return text.Substring(4); }
-        return text;
-    }
-
-    static McpVmFacts Facts(SafeFileHandle handle)
-    {
-        ByHandleInfo info;
-        if (!GetFileInformationByHandle(handle, out info))
-        {
-            throw new IOException("file facts unavailable");
-        }
-        McpVmFacts facts = new McpVmFacts();
-        facts.Attributes = info.Attributes;
-        facts.Links = info.Links;
-        ulong index = ((ulong)info.IndexHigh << 32) | info.IndexLow;
-        facts.Identity = info.Serial.ToString("x8") + ":" + index.ToString("x16");
-        facts.Length = (long)(((ulong)info.SizeHigh << 32) | info.SizeLow);
-        facts.Path = FinalPath(handle);
-        return facts;
-    }
-
-    static bool Direct(McpVmFacts facts, string directory, string name)
-    {
-        return (facts.Attributes & (ReparseAttribute | DirectoryAttribute)) == 0
-            && facts.Links == 1
-            && string.Equals(facts.Path, System.IO.Path.Combine(directory, name), StringComparison.OrdinalIgnoreCase);
-    }
-
-    public static string CanonicalDirectory(string path)
-    {
-        using (SafeFileHandle handle = Open(path, ReadAttributes, BackupSemantics))
-        {
-            return FinalPath(handle);
-        }
-    }
-
-    public static string CanonicalFile(string path)
-    {
-        using (SafeFileHandle handle = Open(path, ReadAttributes, 0u))
-        {
-            return FinalPath(handle);
-        }
-    }
-
-    public static long Length(string path)
-    {
-        using (SafeFileHandle handle = Open(path, ReadAttributes, 0u))
-        {
-            return Facts(handle).Length;
-        }
-    }
-
-    // Identity of a regular, single-link file directly inside the canonical directory; null otherwise.
-    public static string Inspect(string directory, string name)
-    {
-        try
-        {
-            using (SafeFileHandle handle = Open(System.IO.Path.Combine(directory, name), ReadAttributes, OpenReparsePoint))
-            {
-                McpVmFacts facts = Facts(handle);
-                return Direct(facts, directory, name) ? facts.Identity : null;
-            }
-        }
-        catch (IOException)
-        {
-            return null;
-        }
-    }
-
-    public static string CreateNew(string directory, string name)
-    {
-        string path = System.IO.Path.Combine(directory, name);
-        using (FileStream stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-        {
-            McpVmFacts facts = Facts(stream.SafeFileHandle);
-            if (!Direct(facts, directory, name))
-            {
-                throw new IOException("created file is not a regular file inside the directory");
-            }
-            return facts.Identity;
-        }
-    }
-
-    // Copies into a file that CreateNew made earlier; the open handle must still carry the journalled identity.
-    public static void CopyInto(string source, string directory, string name, string identity)
-    {
-        using (FileStream input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 1048576, FileOptions.SequentialScan))
-        using (FileStream output = new FileStream(System.IO.Path.Combine(directory, name), FileMode.Open, FileAccess.Write, FileShare.None, 1048576))
-        {
-            McpVmFacts facts = Facts(output.SafeFileHandle);
-            if (!Direct(facts, directory, name) || !string.Equals(facts.Identity, identity, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new IOException("target file is not the journalled regular file inside the directory");
-            }
-            input.CopyTo(output, 1048576);
-            output.Flush(true);
-        }
-    }
 
     // The password leaves its SecureString only inside this call and is written straight into the binary ADODB.Stream.
     public static void WriteAnswer(object stream, string template, SecureString password)
@@ -258,14 +80,14 @@ public static class McpVmNative
         }
     }
 
-    public static void WriteImage(object imageStream, string directory, string name)
+    public static void WriteImage(object imageStream, string path)
     {
         IStream source = (IStream)imageStream;
         byte[] buffer = new byte[65536];
         IntPtr read = Marshal.AllocHGlobal(4);
         try
         {
-            using (FileStream output = new FileStream(System.IO.Path.Combine(directory, name), FileMode.Open, FileAccess.Write, FileShare.None))
+            using (FileStream output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 while (true)
                 {
@@ -283,118 +105,6 @@ public static class McpVmNative
         }
     }
 
-    // The temp name carries the attempt id so reconciliation can recognise its own leftovers.
-    public static void WriteRecord(string directory, string name, string attempt, string text)
-    {
-        string target = System.IO.Path.Combine(directory, name);
-        string temp = target + "." + attempt + ".tmp";
-        byte[] bytes = new UTF8Encoding(false).GetBytes(text);
-        using (FileStream stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-        {
-            stream.Write(bytes, 0, bytes.Length);
-            stream.Flush(true);
-        }
-        if (File.Exists(target))
-        {
-            File.Replace(temp, target, null);
-        }
-        else
-        {
-            File.Move(temp, target);
-        }
-    }
-
-    public static string ReadRecord(string directory, string name)
-    {
-        if (Inspect(directory, name) == null)
-        {
-            return null;
-        }
-        return File.ReadAllText(System.IO.Path.Combine(directory, name), new UTF8Encoding(false, true));
-    }
-
-    static void SetAttributes(SafeFileHandle handle, uint attributes)
-    {
-        IntPtr info = Marshal.AllocHGlobal(40);
-        try
-        {
-            for (int offset = 0; offset < 32; offset += 8) { Marshal.WriteInt64(info, offset, 0L); }
-            Marshal.WriteInt32(info, 32, (int)attributes);
-            Marshal.WriteInt32(info, 36, 0);
-            if (!SetFileInformationByHandle(handle, 0, info, 40u))
-            {
-                throw new IOException(new Win32Exception(Marshal.GetLastWin32Error()).Message);
-            }
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(info);
-        }
-    }
-
-    // gone: no entry; deleted: removed through the verified handle; retained: anything unproven. A null or empty identity skips the
-    // identity comparison (PowerShell passes $null to a string parameter as the empty string).
-    public static string DeleteMatching(string directory, string name, string identity)
-    {
-        string path = System.IO.Path.Combine(directory, name);
-        try
-        {
-            File.GetAttributes(path);
-        }
-        catch (FileNotFoundException) { return "gone"; }
-        catch (DirectoryNotFoundException) { return "gone"; }
-        try
-        {
-            using (SafeFileHandle handle = Open(path, Delete | ReadAttributes | WriteAttributes, OpenReparsePoint))
-            {
-                McpVmFacts facts = Facts(handle);
-                if (!Direct(facts, directory, name)) { return "retained"; }
-                if (!string.IsNullOrEmpty(identity) && !string.Equals(facts.Identity, identity, StringComparison.OrdinalIgnoreCase)) { return "retained"; }
-                if ((facts.Attributes & ReadOnlyAttribute) != 0)
-                {
-                    uint cleared = facts.Attributes & ~ReadOnlyAttribute;
-                    SetAttributes(handle, cleared == 0 ? NormalAttribute : cleared);
-                }
-                IntPtr disposition = Marshal.AllocHGlobal(1);
-                try
-                {
-                    Marshal.WriteByte(disposition, 1);
-                    if (!SetFileInformationByHandle(handle, 4, disposition, 1u)) { return "retained"; }
-                }
-                finally
-                {
-                    Marshal.FreeHGlobal(disposition);
-                }
-            }
-        }
-        catch (IOException) { return "retained"; }
-        try
-        {
-            File.GetAttributes(path);
-            return "retained";
-        }
-        catch (FileNotFoundException) { return "deleted"; }
-        catch (DirectoryNotFoundException) { return "deleted"; }
-    }
-
-    public static bool SetReadOnlyMatching(string directory, string name, string identity, bool readOnly)
-    {
-        try
-        {
-            using (SafeFileHandle handle = Open(System.IO.Path.Combine(directory, name), ReadAttributes | WriteAttributes, OpenReparsePoint))
-            {
-                McpVmFacts facts = Facts(handle);
-                if (!Direct(facts, directory, name) || !string.Equals(facts.Identity, identity, StringComparison.OrdinalIgnoreCase)) { return false; }
-                uint attributes = readOnly ? (facts.Attributes | ReadOnlyAttribute) : (facts.Attributes & ~ReadOnlyAttribute);
-                SetAttributes(handle, attributes == 0 ? NormalAttribute : attributes);
-                return true;
-            }
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-    }
 }
 '@
 
@@ -458,6 +168,8 @@ function Assert-Request($request, [string[]] $names) {
             if ($value -lt 30 -or $value -gt 36000) { Stop-With 'INVALID_INPUT' 'request' }
         } elseif ($name -ceq 'attemptId') {
             if (-not (Test-Guid $value)) { Stop-With 'INVALID_INPUT' 'request' }
+        } elseif ($Operation -ceq 'prepare' -and ($name -ceq 'iso' -or $name -ceq 'workPath' -or $name -ceq 'path')) {
+            continue
         } elseif ($value -isnot [string] -or $value.Length -eq 0 -or $value.Length -gt 400) {
             Stop-With 'INVALID_INPUT' 'request'
         }
@@ -470,6 +182,18 @@ function Test-Inside([string] $root, [string] $path) {
         $path.StartsWith($trimmed + '\', [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Get-VolumeSpace([string] $path, [object[]] $mounts) {
+    $best = $null
+    foreach ($mount in $mounts) {
+        $name = [string]$mount.name
+        if ((Test-Inside $name $path) -and ($null -eq $best -or $name.Length -gt $best.name.Length)) {
+            $best = $mount
+        }
+    }
+    if ($null -eq $best) { Stop-With 'NATIVE_FAILED' 'space' }
+    return @{ identity = [string]$best.device; available = [long]$best.available }
+}
+
 function Get-Attributes([string] $path) {
     try {
         return [IO.File]::GetAttributes($path)
@@ -480,17 +204,18 @@ function Get-Attributes([string] $path) {
     }
 }
 
-function Assert-DirectoryPath($value) {
+function Assert-DirectoryPath($value, [bool] $lexicalOnly = $false) {
+    if ($value -isnot [string] -or $value.Length -eq 0) { Stop-With 'INVALID_INPUT' 'path' }
     $full = $null
     try { $full = [IO.Path]::GetFullPath($value) } catch { Stop-With 'INVALID_INPUT' 'path' }
     if ($value -notmatch '^[A-Za-z]:\\' -or $full -cne $value -or $value.EndsWith('\') -or $value.Length -gt 160) {
         Stop-With 'INVALID_INPUT' 'path'
     }
+    if ($lexicalOnly) { return $value }
     $current = $value
     while (-not [string]::IsNullOrEmpty($current)) {
         $attributes = Get-Attributes $current
         if ($null -ne $attributes) {
-            if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Stop-With 'INVALID_INPUT' 'path' }
             if (($attributes -band [IO.FileAttributes]::Directory) -eq 0) { Stop-With 'INVALID_INPUT' 'path' }
         }
         $current = [IO.Path]::GetDirectoryName($current)
@@ -499,13 +224,12 @@ function Assert-DirectoryPath($value) {
 }
 
 function Assert-IsoPath($value) {
+    if ($value -isnot [string] -or $value.Length -eq 0 -or $value.Length -gt 400) { Stop-With 'INVALID_INPUT' 'path' }
     $full = $null
-    try { $full = [IO.Path]::GetFullPath($value) } catch { Stop-With 'INVALID_INPUT' 'iso' }
+    try { $full = [IO.Path]::GetFullPath($value) } catch { Stop-With 'INVALID_INPUT' 'path' }
     if ($value -notmatch '^[A-Za-z]:\\' -or $full -cne $value -or -not $value.EndsWith('.iso', [StringComparison]::OrdinalIgnoreCase)) {
-        Stop-With 'INVALID_INPUT' 'iso'
+        Stop-With 'INVALID_INPUT' 'path'
     }
-    $attributes = Get-Attributes $value
-    if ($null -eq $attributes -or ($attributes -band [IO.FileAttributes]::Directory) -ne 0) { Stop-With 'INVALID_INPUT' 'iso' }
     return $value
 }
 
@@ -535,20 +259,42 @@ function Get-HyperVStatus {
 }
 
 function Read-Record([string] $directory, [string] $name) {
-    $text = $null
-    try { $text = [McpVmNative]::ReadRecord($directory, $name) } catch { return @{ state = 'invalid'; value = $null } }
-    if ($null -eq $text) {
-        if ($null -ne (Get-Attributes (Join-Path $directory $name))) { return @{ state = 'invalid'; value = $null } }
+    $path = Join-Path $directory $name
+    if ($null -eq (Get-Attributes $path)) {
         return @{ state = 'absent'; value = $null }
     }
+    try { $text = [IO.File]::ReadAllText($path) } catch { return @{ state = 'invalid'; value = $null } }
     try { return @{ state = 'ok'; value = (ConvertFrom-Json -InputObject $text) } } catch { return @{ state = 'invalid'; value = $null } }
 }
 
 function Save-Record([string] $directory, [string] $name, [string] $attempt, $object) {
-    [McpVmNative]::WriteRecord($directory, $name, $attempt, (ConvertTo-Json -InputObject $object -Depth 6 -Compress))
+    $target = Join-Path $directory $name
+    $temp = Join-Path $directory (Get-TempName $name $attempt)
+    [IO.File]::WriteAllText($temp, (ConvertTo-Json -InputObject $object -Depth 6 -Compress))
+    if ([IO.File]::Exists($target)) {
+        [IO.File]::Replace($temp, $target, [System.Management.Automation.Language.NullString]::Value)
+    } else {
+        [IO.File]::Move($temp, $target)
+    }
 }
 
 function Get-TempName([string] $name, [string] $attempt) { return $name + '.' + $attempt + '.tmp' }
+
+# Returns the one attempt id when the base directory holds only the lock and record temp files of that attempt.
+function Get-TempAttempt([string] $directory) {
+    $attempts = @()
+    foreach ($entry in [IO.Directory]::GetFileSystemEntries($directory)) {
+        $name = [IO.Path]::GetFileName($entry)
+        if ($name -ceq $script:Names.Lock) { continue }
+        $tempMatch = [regex]::Match($name, '^(?:prepare\.json|base\.json)\.([0-9a-fA-F-]+)\.tmp$')
+        if (-not $tempMatch.Success) { return $null }
+        $attempt = $tempMatch.Groups[1].Value
+        if (-not (Test-Guid $attempt)) { return $null }
+        if ($attempts -cnotcontains $attempt) { $attempts += $attempt }
+    }
+    if ($attempts.Count -ne 1) { return $null }
+    return $attempts[0]
+}
 
 $script:TempPattern = '^(prepare|base)\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp\z'
 
@@ -564,7 +310,7 @@ function Test-BaseRecord($value) {
 }
 
 function Test-Credential([string] $directory) {
-    if ($null -eq [McpVmNative]::Inspect($directory, $script:Names.Credential)) { return $false }
+    if (-not [IO.File]::Exists((Join-Path $directory $script:Names.Credential))) { return $false }
     try {
         $credential = Import-Clixml -LiteralPath (Join-Path $directory $script:Names.Credential)
         return ($credential -is [pscredential]) -and $credential.UserName -ceq $script:Account
@@ -574,25 +320,27 @@ function Test-Credential([string] $directory) {
 }
 
 function Get-BaseState([string] $directory) {
-    $result = @{ state = 'absent'; created = $null; credential = $false; foreign = $false; marked = $false }
+    $result = @{ state = 'absent'; created = $null; credential = $false; foreign = $false }
     if (-not [IO.Directory]::Exists($directory)) { return $result }
-    $names = @([IO.Directory]::GetFileSystemEntries($directory) | ForEach-Object { [IO.Path]::GetFileName($_) })
-    $owned = @($script:Names.Marker, $script:Names.Lock, $script:Names.Journal, $script:Names.Base, $script:Names.Disk, $script:Names.Credential, $script:Names.InstallIso, $script:Names.AnswerIso)
-    $result.marked = $names -ccontains $script:Names.Marker
-    $content = @($names | Where-Object { $_ -ne $script:Names.Marker -and $_ -ne $script:Names.Lock })
+    $entries = @([IO.Directory]::GetFileSystemEntries($directory))
+    $names = @($entries | ForEach-Object { [IO.Path]::GetFileName($_) })
+    $owned = @($script:Names.Lock, $script:Names.Journal, $script:Names.Base, $script:Names.Disk, $script:Names.Credential)
+    foreach ($entry in $entries) {
+        $name = [IO.Path]::GetFileName($entry)
+        if (($owned -cnotcontains $name -and $name -cnotmatch $script:TempPattern) -or [IO.Directory]::Exists($entry)) {
+            $result.state = 'unknown'
+            $result.foreign = $true
+            return $result
+        }
+    }
+    $content = @($names | Where-Object { $_ -cne $script:Names.Lock })
     if ($content.Count -eq 0) { return $result }
     $result.state = 'damaged'
-    if (-not $result.marked) {
-        $unknown = @($names | Where-Object { $owned -cnotcontains $_ -and $_ -cnotmatch $script:TempPattern })
-        $result.foreign = $unknown.Count -gt 0
-        return $result
-    }
     $result.credential = Test-Credential $directory
     $base = Read-Record $directory $script:Names.Base
     if ($base.state -eq 'ok') {
         $disk = Join-Path $directory $script:Names.Disk
-        $diskAttributes = $null
-        if ($null -ne [McpVmNative]::Inspect($directory, $script:Names.Disk)) { $diskAttributes = Get-Attributes $disk }
+        $diskAttributes = Get-Attributes $disk
         if ((Test-BaseRecord $base.value) -and $null -ne $diskAttributes -and ($diskAttributes -band [IO.FileAttributes]::ReadOnly) -ne 0 -and $result.credential) {
             $result.state = 'ready'
             $result.created = $base.value.created
@@ -613,11 +361,10 @@ function Get-BaseState([string] $directory) {
     return $result
 }
 
-function Open-Lock([string] $directory, [bool] $existingOnly = $false) {
+function Open-Lock([string] $directory) {
     $path = Join-Path $directory $script:Names.Lock
     try {
-        $mode = if ($existingOnly) { [IO.FileMode]::Open } else { [IO.FileMode]::OpenOrCreate }
-        $stream = New-Object IO.FileStream($path, $mode, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $stream = New-Object IO.FileStream($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     } catch [IO.IOException] {
         # New-Object wraps the constructor failure; the Win32 code is on the inner IOException.
         $failure = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
@@ -625,35 +372,23 @@ function Open-Lock([string] $directory, [bool] $existingOnly = $false) {
         if ($code -eq 32 -or $code -eq 33) { Stop-With 'BUSY' 'lock' }
         Stop-With 'NATIVE_FAILED' 'lock'
     }
-    if ($null -eq [McpVmNative]::Inspect($directory, $script:Names.Lock)) {
-        $stream.Dispose()
-        Stop-With 'NATIVE_FAILED' 'lock'
-    }
     return $stream
-}
-
-function Assert-Marker([string] $directory) {
-    $marker = Join-Path $directory $script:Names.Marker
-    if ($null -ne [McpVmNative]::Inspect($directory, $script:Names.Marker)) { return }
-    if ($null -ne (Get-Attributes $marker)) { Stop-With 'NATIVE_FAILED' 'protect' }
-    [void][McpVmNative]::CreateNew($directory, $script:Names.Marker)
 }
 
 function Remove-EmptyTree([string] $path) {
     foreach ($entry in @([IO.Directory]::GetDirectories($path))) {
         $attributes = Get-Attributes $entry
-        if ($null -eq $attributes -or ($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        if ($null -eq $attributes) { continue }
         Remove-EmptyTree $entry
         try { [IO.Directory]::Delete($entry) } catch [IO.IOException] { $null = $_ }
     }
 }
 
 # Removes only empty Hyper-V folders under the builder's own configuration directory; true when that directory is gone.
-function Remove-BuilderDirectory([string] $directory, [string] $attempt) {
-    $root = Join-Path $directory ('mcp-vm-base-' + $attempt)
+function Remove-BuilderDirectory([string] $root) {
     $attributes = Get-Attributes $root
     if ($null -eq $attributes) { return $true }
-    if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or ($attributes -band [IO.FileAttributes]::Directory) -eq 0) { return $false }
+    if (($attributes -band [IO.FileAttributes]::Directory) -eq 0) { return $false }
     Remove-EmptyTree $root
     try { [IO.Directory]::Delete($root) } catch [IO.IOException] { $null = $_ }
     return $null -eq (Get-Attributes $root)
@@ -679,40 +414,12 @@ function Test-BuilderNameFree([string] $attempt) {
     }
 }
 
-function Test-JournalledFile([string] $directory, $journal, [string] $name, $path) {
-    $identity = $journal.files.$name
-    if ($null -eq $identity -or [string]::IsNullOrEmpty($path)) { return $false }
-    $canonical = [McpVmNative]::CanonicalFile($path)
-    if (-not $canonical.Equals((Join-Path $directory $name), [StringComparison]::OrdinalIgnoreCase)) { return $false }
-    return [McpVmNative]::Inspect($directory, $name) -ceq $identity
-}
-
-# Proof of ownership: exact name, exact configuration directory, exactly the journalled disk (or no disk in phase started, where New-VM may stop before it attaches one), and DVDs only for the journalled ISOs in the phases that attach them. Any failure to establish a fact is a mismatch.
-function Test-BuilderVm($vm, [string] $directory, $journal) {
-    try {
-        if ($vm.Name -cne $journal.builderName) { return $false }
-        $configuration = [McpVmNative]::CanonicalDirectory($vm.Path)
-        if (-not $configuration.Equals((Join-Path $directory $journal.builderName), [StringComparison]::OrdinalIgnoreCase)) { return $false }
-        $disks = @(Get-VMHardDiskDrive -VM $vm)
-        $diskless = $disks.Count -eq 0 -and $journal.phase -ceq 'started'
-        if (-not $diskless -and ($disks.Count -ne 1 -or -not (Test-JournalledFile $directory $journal $script:Names.Disk $disks[0].Path))) { return $false }
-        $drives = @(Get-VMDvdDrive -VM $vm)
-        if ($drives.Count -gt 2) { return $false }
-        if ($drives.Count -gt 0 -and $journal.phase -cne 'attached' -and $journal.phase -cne 'sealing') { return $false }
-        $seen = @()
-        foreach ($drive in $drives) {
-            $name = @($script:Names.InstallIso, $script:Names.AnswerIso) | Where-Object { $seen -cnotcontains $_ -and (Test-JournalledFile $directory $journal $_ $drive.Path) } | Select-Object -First 1
-            if ($null -eq $name) { return $false }
-            $seen += $name
-        }
-        return $true
-    } catch {
-        return $false
-    }
+function Test-BuilderVm($vm, $journal) {
+    return $vm.Name -ceq $journal.builderName
 }
 
 # Returns the validated builder VM, 'none' when it is confirmed absent, or 'doubt' when ownership or absence is not proven.
-function Resolve-BuilderVm([string] $directory, $journal) {
+function Resolve-BuilderVm($journal) {
     try {
         $vm = $null
         if ($null -ne $journal.vmId) {
@@ -724,15 +431,15 @@ function Resolve-BuilderVm([string] $directory, $journal) {
             if ($found.Count -gt 1) { return 'doubt' }
             $vm = $found[0]
         }
-        if (-not (Test-BuilderVm $vm $directory $journal)) { return 'doubt' }
+        if (-not (Test-BuilderVm $vm $journal)) { return 'doubt' }
         return $vm
     } catch {
         return 'doubt'
     }
 }
 
-function Remove-BuilderVm([string] $directory, $journal) {
-    $vm = Resolve-BuilderVm $directory $journal
+function Remove-BuilderVm($journal) {
+    $vm = Resolve-BuilderVm $journal
     if ($vm -is [string]) { return $vm -ceq 'none' }
     $id = $vm.Id
     if ($vm.State -ne 'Off') {
@@ -744,13 +451,14 @@ function Remove-BuilderVm([string] $directory, $journal) {
             Start-Sleep -Seconds 1
         }
     }
-    $vm = Resolve-BuilderVm $directory $journal
-    if ($vm -is [string]) { return $vm -ceq 'none' }
-    Remove-VM -VM $vm -Force -ErrorAction Stop
+    $vm = Find-Vm $id
+    if ($null -eq $vm) { return $true }
+    if ($vm.Name -cne $journal.builderName -or $vm.State -ne 'Off') { return $false }
+    $vm | Remove-VM -Force -ErrorAction Stop
     try { return $null -eq (Find-Vm $id) } catch { return $false }
 }
-function Test-JournalRecord($value) {
-    if (-not (Test-Shape $value @('kind', 'attemptId', 'phase', 'builderName', 'vmId', 'tpm', 'iso', 'files'))) { return $false }
+function Test-JournalRecord($value, [string] $directory) {
+    if (-not (Test-Shape $value @('kind', 'attemptId', 'phase', 'builderName', 'vmId', 'tpm', 'iso', 'workPath'))) { return $false }
     if ($value.kind -isnot [string] -or $value.kind -cne 'mcp-vm-prepare' -or -not (Test-Guid $value.attemptId)) { return $false }
     if ($value.phase -isnot [string] -or @('started', 'builder', 'secret', 'attached', 'sealing') -cnotcontains $value.phase) { return $false }
     if ($value.builderName -isnot [string] -or $value.builderName -cne ('mcp-vm-base-' + $value.attemptId)) { return $false }
@@ -761,13 +469,12 @@ function Test-JournalRecord($value) {
     if (-not (Test-Shape $value.iso @('name', 'size'))) { return $false }
     if ($value.iso.name -isnot [string] -or $value.iso.name.Length -eq 0) { return $false }
     if (($value.iso.size -isnot [int] -and $value.iso.size -isnot [long]) -or $value.iso.size -lt 0) { return $false }
-    $files = @($script:Names.InstallIso, $script:Names.AnswerIso, $script:Names.Disk, $script:Names.Credential)
-    if (-not (Test-Shape $value.files $files)) { return $false }
-    foreach ($name in $files) {
-        $identity = $value.files.$name
-        if ($null -ne $identity -and ($identity -isnot [string] -or $identity -cnotmatch '^[0-9a-f]{8}:[0-9a-f]{16}\z')) { return $false }
-    }
-    return $true
+    $workPath = $value.workPath
+    if ($workPath -isnot [string] -or $workPath -notmatch '^[A-Za-z]:\\' -or $workPath.Length -gt 160 -or $workPath.EndsWith('\')) { return $false }
+    try {
+        if ([IO.Path]::GetFullPath($workPath) -cne $workPath) { return $false }
+    } catch { return $false }
+    return -not (Test-Inside $directory $workPath) -and -not (Test-Inside $workPath $directory)
 }
 
 # Outcomes: committed, removed, retained. The caller holds the directory lock. Only entries of the expected attempt are deleted.
@@ -775,18 +482,17 @@ function Invoke-Reconcile([string] $directory, [string] $expectedAttempt) {
     $base = Read-Record $directory $script:Names.Base
     $journal = Read-Record $directory $script:Names.Journal
     if ($base.state -eq 'invalid' -or $journal.state -eq 'invalid') { return 'retained' }
-    if ($journal.state -eq 'ok' -and -not (Test-JournalRecord $journal.value)) { return 'retained' }
+    if ($journal.state -eq 'ok' -and -not (Test-JournalRecord $journal.value $directory)) { return 'retained' }
     if ($base.state -eq 'ok') {
         if (-not (Test-BaseRecord $base.value) -or $base.value.attemptId -cne $expectedAttempt -or (Get-BaseState $directory).state -cne 'ready') { return 'retained' }
         if ($journal.state -eq 'ok') {
             if ($journal.value.attemptId -cne $expectedAttempt) { return 'retained' }
-            if ([McpVmNative]::DeleteMatching($directory, $script:Names.Journal, $null) -eq 'retained') { return 'retained' }
+            try { [IO.File]::Delete((Join-Path $directory $script:Names.Journal)) } catch { return 'retained' }
         }
         return 'committed'
     }
     if ($journal.state -ne 'ok') {
-        # Without a journal only the marker, the lock and this attempt's own temp files may remain.
-        $allowed = @($script:Names.Marker, $script:Names.Lock, (Get-TempName $script:Names.Journal $expectedAttempt), (Get-TempName $script:Names.Base $expectedAttempt))
+        $allowed = @($script:Names.Lock, (Get-TempName $script:Names.Journal $expectedAttempt), (Get-TempName $script:Names.Base $expectedAttempt))
         $names = @([IO.Directory]::GetFileSystemEntries($directory) | ForEach-Object { [IO.Path]::GetFileName($_) })
         if (@($names | Where-Object { $allowed -cnotcontains $_ }).Count -gt 0) { return 'retained' }
         if (-not (Test-BuilderNameFree $expectedAttempt)) { return 'retained' }
@@ -795,34 +501,49 @@ function Invoke-Reconcile([string] $directory, [string] $expectedAttempt) {
     if ($journal.state -eq 'ok') {
         $record = $journal.value
         if ($record.attemptId -cne $expectedAttempt) { return 'retained' }
+        $own = @($script:Names.Lock, $script:Names.Journal, $script:Names.Credential, $script:Names.Disk, (Get-TempName $script:Names.Journal $expectedAttempt), (Get-TempName $script:Names.Base $expectedAttempt))
+        $entries = @([IO.Directory]::GetFileSystemEntries($directory) | ForEach-Object { [IO.Path]::GetFileName($_) })
+        if (@($entries | Where-Object { $own -cnotcontains $_ }).Count -gt 0) { return 'retained' }
+        $attemptDir = Join-Path $record.workPath $record.builderName
         # A retained builder VM keeps every file it may use.
-        if (-not (Remove-BuilderVm $directory $record)) { return 'retained' }
-        $order = @($script:Names.AnswerIso, $script:Names.Credential, $script:Names.InstallIso, $script:Names.Disk)
-        foreach ($name in $order) {
+        try {
+            if (-not (Remove-BuilderVm $record)) { return 'retained' }
+        } catch { return 'retained' }
+        $order = @(
+            (Join-Path $attemptDir $script:Names.AnswerIso),
+            (Join-Path $directory $script:Names.Credential),
+            (Join-Path $attemptDir $script:Names.InstallIso),
+            (Join-Path $directory $script:Names.Disk)
+        )
+        foreach ($path in $order) {
             Assert-Budget $script:Step
-            $identity = $record.files.$name
-            if ($null -eq $identity) {
-                if ($null -ne (Get-Attributes (Join-Path $directory $name))) { $clean = $false }
-            } elseif ([McpVmNative]::DeleteMatching($directory, $name, $identity) -eq 'retained') {
-                $clean = $false
-            }
+            try {
+                $attributes = Get-Attributes $path
+                if ($null -ne $attributes) {
+                    if (($attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+                        [IO.File]::SetAttributes($path, ($attributes -band (-bnot [IO.FileAttributes]::ReadOnly)))
+                    }
+                    [IO.File]::Delete($path)
+                }
+            } catch { $clean = $false }
         }
-        if ($clean -and -not (Remove-BuilderDirectory $directory $record.attemptId)) { $clean = $false }
+        if ($clean) {
+            try {
+                if (-not (Remove-BuilderDirectory $attemptDir)) { $clean = $false }
+            } catch { $clean = $false }
+        }
     }
     foreach ($name in @($script:Names.Journal, $script:Names.Base)) {
-        if ([McpVmNative]::DeleteMatching($directory, (Get-TempName $name $expectedAttempt), $null) -eq 'retained') { $clean = $false }
+        try { [IO.File]::Delete((Join-Path $directory (Get-TempName $name $expectedAttempt))) } catch { $clean = $false }
     }
     if (-not $clean) { return 'retained' }
-    if ($journal.state -eq 'ok' -and [McpVmNative]::DeleteMatching($directory, $script:Names.Journal, $null) -eq 'retained') { return 'retained' }
+    if ($journal.state -eq 'ok') {
+        try { [IO.File]::Delete((Join-Path $directory $script:Names.Journal)) } catch { return 'retained' }
+    }
     return 'removed'
 }
 
 function Save-Journal { Save-Record $script:Dir $script:Names.Journal $script:Journal.attemptId $script:Journal }
-
-function Set-JournalFile([string] $name, [string] $identity) {
-    $script:Journal.files[$name] = $identity
-    Save-Journal
-}
 
 function Set-JournalPhase([string] $phase) {
     $script:Journal.phase = $phase
@@ -913,7 +634,7 @@ function Write-AnswerIso([string] $template, [securestring] $password, [string] 
         $image.VolumeName = 'UNATTEND'
         $image.Root.AddFile('Autounattend.xml', $stream)
         $result = $image.CreateResultImage()
-        [McpVmNative]::WriteImage($result.ImageStream, $directory, $name)
+        [McpVmNative]::WriteImage($result.ImageStream, (Join-Path $directory $name))
     } finally {
         if ($null -ne $stream) { try { $stream.Close() } catch { $null = $_ } ; [void][Runtime.InteropServices.Marshal]::ReleaseComObject($stream) }
         if ($null -ne $image) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($image) }
@@ -995,9 +716,10 @@ function Test-GuestResult($result) {
 }
 function Get-AttemptId($request) { return $request.attemptId }
 
-function Invoke-Build([string] $iso, [string] $attempt, [long] $isoSize) {
+function Invoke-Build([string] $iso, [string] $attempt, [long] $isoSize, [string] $workPath) {
     $dir = $script:Dir
     $name = 'mcp-vm-base-' + $attempt
+    $attemptDir = Join-Path $workPath $name
     $script:Step = 'journal'
     $script:Journal = [ordered]@{
         kind        = 'mcp-vm-prepare'
@@ -1007,34 +729,21 @@ function Invoke-Build([string] $iso, [string] $attempt, [long] $isoSize) {
         vmId        = $null
         tpm         = $null
         iso         = [ordered]@{ name = [IO.Path]::GetFileName($iso); size = $isoSize }
-        files       = [ordered]@{
-            'install.iso'    = $null
-            'answer.iso'     = $null
-            'base.vhdx'      = $null
-            'credential.xml' = $null
-        }
+        workPath    = $workPath
     }
     Save-Journal
-
-    Assert-Budget 'copy-iso'
-    $script:Step = 'copy-iso'
-    $installIdentity = [McpVmNative]::CreateNew($dir, $script:Names.InstallIso)
-    Set-JournalFile $script:Names.InstallIso $installIdentity
-    [McpVmNative]::CopyInto($iso, $dir, $script:Names.InstallIso, $installIdentity)
+    try { [void][IO.Directory]::CreateDirectory($workPath) } catch { Stop-With 'NATIVE_FAILED' 'journal' }
 
     $script:Step = 'builder'
     $vhd = Join-Path $dir $script:Names.Disk
     if ($null -ne (Get-Attributes $vhd)) { Stop-With 'NATIVE_FAILED' 'builder' }
     $null = New-VHD -Path $vhd -SizeBytes 64GB -Dynamic -ErrorAction Stop
-    $diskIdentity = [McpVmNative]::Inspect($dir, $script:Names.Disk)
-    if ($null -eq $diskIdentity) { Stop-With 'NATIVE_FAILED' 'builder' }
-    Set-JournalFile $script:Names.Disk $diskIdentity
-    $vm = New-VM -Name $name -Generation 2 -MemoryStartupBytes 4GB -VHDPath $vhd -Path $dir -ErrorAction Stop
+    $vm = New-VM -Name $name -Generation 2 -MemoryStartupBytes 4GB -VHDPath $vhd -Path $workPath -ErrorAction Stop
     $script:Journal.vmId = $vm.Id.ToString()
     $script:Journal.phase = 'builder'
     Save-Journal
     $vm = Get-VM -Id $vm.Id -ErrorAction Stop
-    if (-not (Test-BuilderVm $vm $dir ([pscustomobject]$script:Journal))) { Stop-With 'NATIVE_FAILED' 'builder' }
+    if (-not (Test-BuilderVm $vm ([pscustomobject]$script:Journal))) { Stop-With 'NATIVE_FAILED' 'builder' }
     Get-VMNetworkAdapter -VM $vm | Remove-VMNetworkAdapter
     Set-VMProcessor -VM $vm -Count 2
     Set-VMMemory -VM $vm -DynamicMemoryEnabled $false
@@ -1052,24 +761,28 @@ function Invoke-Build([string] $iso, [string] $attempt, [long] $isoSize) {
     $script:Journal.tpm = $tpm
     Save-Journal
 
+    $script:Step = 'copy-iso'
+    Assert-Budget 'copy-iso'
+    [void][IO.Directory]::CreateDirectory($attemptDir)
+    [IO.File]::Copy($iso, (Join-Path $attemptDir $script:Names.InstallIso), $false)
+
     Assert-Budget 'answer'
     $script:Step = 'answer'
     $password = New-Password
     $script:Secret = $password
-    Set-JournalFile $script:Names.Credential ([McpVmNative]::CreateNew($dir, $script:Names.Credential))
+    if ($null -ne (Get-Attributes (Join-Path $dir $script:Names.Credential))) { Stop-With 'NATIVE_FAILED' 'answer' }
     $credential = New-Object pscredential($script:Account, $password)
     $credential | Export-Clixml -LiteralPath (Join-Path $dir $script:Names.Credential)
-    Set-JournalFile $script:Names.AnswerIso ([McpVmNative]::CreateNew($dir, $script:Names.AnswerIso))
-    Write-AnswerIso (New-AnswerXml (-not $tpm)) $password $dir $script:Names.AnswerIso
+    Write-AnswerIso (New-AnswerXml (-not $tpm)) $password $attemptDir $script:Names.AnswerIso
     $script:Journal.phase = 'secret'
     Save-Journal
 
     $script:Step = 'boot'
+    $existingBootOrder = @((Get-VMFirmware -VM $vm).BootOrder)
+    $installDrive = Add-VMDvdDrive -VM $vm -Path (Join-Path $attemptDir $script:Names.InstallIso) -Passthru
+    $answerDrive = Add-VMDvdDrive -VM $vm -Path (Join-Path $attemptDir $script:Names.AnswerIso) -Passthru
     $script:Journal.phase = 'attached'
     Save-Journal
-    $existingBootOrder = @((Get-VMFirmware -VM $vm).BootOrder)
-    $installDrive = Add-VMDvdDrive -VM $vm -Path (Join-Path $dir $script:Names.InstallIso) -Passthru
-    $answerDrive = Add-VMDvdDrive -VM $vm -Path (Join-Path $dir $script:Names.AnswerIso) -Passthru
     Set-VMFirmware -VM $vm -BootOrder (@($installDrive, $answerDrive) + $existingBootOrder)
     Start-VM -VM $vm
     Send-BootKeys $vm
@@ -1097,15 +810,24 @@ function Invoke-Build([string] $iso, [string] $attempt, [long] $isoSize) {
     $script:Journal.phase = 'sealing'
     Save-Journal
     $vm = Get-VM -Id $vm.Id
-    if (-not (Test-BuilderVm $vm $dir ([pscustomobject]$script:Journal))) { Stop-With 'NATIVE_FAILED' 'seal' }
+    if (-not (Test-BuilderVm $vm ([pscustomobject]$script:Journal))) { Stop-With 'NATIVE_FAILED' 'seal' }
     Get-VMDvdDrive -VM $vm | Remove-VMDvdDrive
+    $vm | Remove-VM -Force -ErrorAction Stop
+    if ($null -ne (Find-Vm $vm.Id)) { Stop-With 'NATIVE_FAILED' 'seal' }
     foreach ($file in @($script:Names.AnswerIso, $script:Names.InstallIso)) {
-        $outcome = [McpVmNative]::DeleteMatching($dir, $file, $script:Journal.files[$file])
-        if ($outcome -eq 'retained') { Stop-With 'NATIVE_FAILED' 'seal' }
+        $copy = Join-Path $attemptDir $file
+        $attributes = Get-Attributes $copy
+        if ($null -ne $attributes) {
+            if (($attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+                [IO.File]::SetAttributes($copy, ($attributes -band (-bnot [IO.FileAttributes]::ReadOnly)))
+            }
+            [IO.File]::Delete($copy)
+        }
     }
-    if (-not (Remove-BuilderVm $dir ([pscustomobject]$script:Journal))) { Stop-With 'NATIVE_FAILED' 'seal' }
-    if (-not (Remove-BuilderDirectory $dir $attempt)) { Stop-With 'NATIVE_FAILED' 'seal' }
-    if (-not [McpVmNative]::SetReadOnlyMatching($dir, $script:Names.Disk, $script:Journal.files[$script:Names.Disk], $true)) { Stop-With 'NATIVE_FAILED' 'seal' }
+    Remove-EmptyTree $attemptDir
+    try { [IO.Directory]::Delete($attemptDir) } catch [IO.IOException] { $null = $_ }
+    if ($null -ne (Get-Attributes $attemptDir)) { Stop-With 'NATIVE_FAILED' 'seal' }
+    [IO.File]::SetAttributes($vhd, ([IO.File]::GetAttributes($vhd) -bor [IO.FileAttributes]::ReadOnly))
 
     $script:Step = 'commit'
     $created = [DateTimeOffset]::UtcNow.ToString('o')
@@ -1118,7 +840,7 @@ function Invoke-Build([string] $iso, [string] $attempt, [long] $isoSize) {
         iso       = [ordered]@{ name = [IO.Path]::GetFileName($iso); size = $isoSize }
         disk      = $script:Names.Disk
     })
-    if ([McpVmNative]::DeleteMatching($dir, $script:Names.Journal, $null) -eq 'retained') { Stop-With 'NATIVE_FAILED' 'commit' }
+    [IO.File]::Delete((Join-Path $dir $script:Names.Journal))
 }
 
 function Get-OutcomeData([string] $outcome, [string] $attempt) {
@@ -1129,46 +851,49 @@ function Get-OutcomeData([string] $outcome, [string] $attempt) {
 
 function Invoke-Preflight($request) {
     Assert-Request $request @('path')
-    $script:Step = 'environment'
+    $script:Step = 'path'
     $directory = Assert-DirectoryPath $request.path
+    $script:Step = 'environment'
     $reason = Get-HyperVStatus
     $state = @{ state = 'absent'; created = $null; credential = $false }
     if ([IO.Directory]::Exists($directory)) {
         $script:Step = 'inspect'
-        $canonical = [McpVmNative]::CanonicalDirectory($directory)
-        $found = Get-BaseState $canonical
-        $state = @{ state = $found.state; created = $found.created; credential = $found.credential }
+        $found = Get-BaseState $directory
+        $baseState = if ($found.state -eq 'unknown') { 'damaged' } else { $found.state }
+        $state = @{ state = $baseState; created = $found.created; credential = $found.credential }
     }
     $script:Response = @{ ok = $true; code = 'OK'; step = 'preflight'; data = @{ available = ($null -eq $reason); reason = $reason; base = $state } }
 }
 
 # The lock file is created only in a directory this module owns or that holds nothing; any other directory stays unmodified.
 function Assert-Lockable($found) {
-    if ($found.marked -or $found.state -eq 'absent') { return }
     if ($found.foreign) { Stop-With 'INVALID_INPUT' 'inspect' }
-    Stop-With 'BASE_REQUIRED' 'inspect'
 }
 
 function Invoke-Prepare($request) {
-    Assert-Request $request @('iso', 'path', 'attemptId', 'budgetSeconds')
+    Assert-Request $request @('iso', 'workPath', 'path', 'attemptId', 'budgetSeconds')
     $script:Deadline = [DateTime]::UtcNow.AddSeconds([double]$request.budgetSeconds)
     $script:Step = 'environment'
     $reason = Get-HyperVStatus
     if ($null -ne $reason) { Stop-With 'PREREQUISITE_MISSING' 'environment' @{ reason = $reason } }
     $script:Step = 'path'
     $directory = Assert-DirectoryPath $request.path
-    $iso = Assert-IsoPath $request.iso
+    $iso = $null
+    $workPath = $null
+    if ($null -ne $request.iso) { $iso = Assert-IsoPath $request.iso }
+    if ($null -ne $request.workPath) {
+        $workPath = Assert-DirectoryPath $request.workPath $true
+        if ((Test-Inside $directory $workPath) -or (Test-Inside $workPath $directory)) { Stop-With 'INVALID_INPUT' 'path' }
+    }
     $attempt = $request.attemptId
     if ([IO.Directory]::Exists($directory)) {
-        $script:Dir = [McpVmNative]::CanonicalDirectory($directory)
-        if (-not $script:Dir.Equals($directory, [StringComparison]::OrdinalIgnoreCase)) { Stop-With 'INVALID_INPUT' 'path' }
+        $script:Dir = $directory
         $script:Step = 'inspect'
         Assert-Lockable (Get-BaseState $script:Dir)
     } else {
         [void][IO.Directory]::CreateDirectory($directory)
         $null = Assert-DirectoryPath $directory
-        $script:Dir = [McpVmNative]::CanonicalDirectory($directory)
-        if (-not $script:Dir.Equals($directory, [StringComparison]::OrdinalIgnoreCase)) { Stop-With 'INVALID_INPUT' 'path' }
+        $script:Dir = $directory
     }
 
     $script:Step = 'lock'
@@ -1176,11 +901,6 @@ function Invoke-Prepare($request) {
     try {
         $script:Step = 'path'
         $null = Assert-DirectoryPath $script:Dir
-        $script:Step = 'iso'
-        $isoAttributes = Get-Attributes $iso
-        if ($null -eq $isoAttributes -or ($isoAttributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Stop-With 'INVALID_INPUT' 'iso' }
-        if (Test-Inside $script:Dir ([McpVmNative]::CanonicalFile($iso))) { Stop-With 'INVALID_INPUT' 'iso' }
-
         $script:Step = 'inspect'
         $found = Get-BaseState $script:Dir
         Assert-Lockable $found
@@ -1192,7 +912,7 @@ function Invoke-Prepare($request) {
                     try {
                         $journal = Read-Record $script:Dir $script:Names.Journal
                         if ($journal.state -eq 'ok' -and $null -ne $journal.value -and $null -ne $journal.value.PSObject.Properties['attemptId'] -and (Test-Guid $journal.value.attemptId)) { $expected = $journal.value.attemptId }
-                        $validJournal = $journal.state -eq 'ok' -and (Test-JournalRecord $journal.value)
+                        $validJournal = $journal.state -eq 'ok' -and (Test-JournalRecord $journal.value $script:Dir)
                         $outcome = if ($validJournal) { Invoke-Reconcile $script:Dir $expected } else { 'retained' }
                     } catch {
                         Stop-With 'NATIVE_FAILED' 'reconcile' (Get-OutcomeData 'retained' $expected)
@@ -1202,18 +922,23 @@ function Invoke-Prepare($request) {
                 $script:Response = @{ ok = $true; code = 'OK'; step = 'reuse'; data = @{ reused = $true } }
                 return
             }
-            'damaged' {
-                if ($found.foreign) { Stop-With 'INVALID_INPUT' 'inspect' }
-                Stop-With 'BASE_REQUIRED' 'inspect'
-            }
+            'damaged' { Stop-With 'BASE_REQUIRED' 'inspect' }
             'incomplete' {
                 $script:Step = 'reconcile'
                 $expected = ''
                 try {
                     $journal = Read-Record $script:Dir $script:Names.Journal
                     if ($journal.state -eq 'ok' -and $null -ne $journal.value -and $null -ne $journal.value.PSObject.Properties['attemptId'] -and (Test-Guid $journal.value.attemptId)) { $expected = $journal.value.attemptId }
-                    $validJournal = $journal.state -eq 'ok' -and (Test-JournalRecord $journal.value)
-                    $outcome = if ($validJournal) { Invoke-Reconcile $script:Dir $expected } else { 'retained' }
+                    $validJournal = $journal.state -eq 'ok' -and (Test-JournalRecord $journal.value $script:Dir)
+                    if ($validJournal) {
+                        $outcome = Invoke-Reconcile $script:Dir $expected
+                    } elseif ($journal.state -eq 'absent') {
+                        $tempAttempt = Get-TempAttempt $script:Dir
+                        if ($null -ne $tempAttempt) { $expected = $tempAttempt }
+                        $outcome = if ($null -ne $tempAttempt) { Invoke-Reconcile $script:Dir $tempAttempt } else { 'retained' }
+                    } else {
+                        $outcome = 'retained'
+                    }
                     $found = Get-BaseState $script:Dir
                 } catch {
                     Stop-With 'NATIVE_FAILED' 'reconcile' (Get-OutcomeData 'retained' $expected)
@@ -1226,16 +951,52 @@ function Invoke-Prepare($request) {
             }
         }
 
+        if ($null -eq $iso) { Stop-With 'INVALID_INPUT' 'iso-required' }
+        $script:Step = 'iso'
+        if (-not [IO.File]::Exists($iso)) { Stop-With 'INVALID_INPUT' 'iso' }
+        $isoSize = (New-Object IO.FileInfo($iso)).Length
+        if ($null -eq $workPath) { Stop-With 'INVALID_INPUT' 'work-required' }
+        $script:Step = 'work'
+        try {
+            if ([IO.File]::Exists($workPath)) { Stop-With 'INVALID_INPUT' 'work' }
+            if ([IO.Directory]::Exists($workPath)) {
+                if ($null -ne (Get-Attributes (Join-Path $workPath ('mcp-vm-base-' + $attempt)))) { Stop-With 'INVALID_INPUT' 'work' }
+            } else {
+                $ancestor = $workPath
+                while (-not [IO.Directory]::Exists($ancestor)) {
+                    $parent = [IO.Path]::GetDirectoryName($ancestor)
+                    if ([string]::IsNullOrEmpty($parent) -or [IO.File]::Exists($parent)) { Stop-With 'INVALID_INPUT' 'work' }
+                    $ancestor = $parent
+                }
+            }
+        } catch {
+            Stop-With 'INVALID_INPUT' 'work'
+        }
+
         $script:Step = 'space'
-        $isoSize = [McpVmNative]::Length($iso)
-        $required = $isoSize + $script:ExtraSpaceBytes
-        $available = (New-Object IO.DriveInfo([IO.Path]::GetPathRoot($script:Dir))).AvailableFreeSpace
+        $volumes = @{}
+        foreach ($volume in @(Get-CimInstance -ClassName Win32_Volume -ErrorAction Stop)) {
+            $volumes[[string]$volume.DeviceId] = $volume
+        }
+        $mounts = @(foreach ($mount in @(Get-CimInstance -ClassName Win32_MountPoint -ErrorAction Stop)) {
+            $device = [string]$mount.Volume.DeviceID
+            if ($volumes.ContainsKey($device) -and ([string]$mount.Directory.Name) -match '^[A-Za-z]:\\') {
+                @{ name = [string]$mount.Directory.Name; device = $device; available = [long]$volumes[$device].FreeSpace }
+            }
+        })
+        $baseVolume = Get-VolumeSpace $script:Dir $mounts
+        $workVolume = Get-VolumeSpace $workPath $mounts
+        $sameVolume = $baseVolume.identity.Equals($workVolume.identity, [StringComparison]::OrdinalIgnoreCase)
+        $required = $script:ExtraSpaceBytes
+        if ($sameVolume) { $required += $isoSize }
+        $available = $baseVolume.available
         if ($available -lt $required) { Stop-With 'PREREQUISITE_MISSING' 'space' @{ requiredBytes = $required; availableBytes = $available } }
+        if (-not $sameVolume) {
+            $available = $workVolume.available
+            if ($available -lt $isoSize) { Stop-With 'PREREQUISITE_MISSING' 'space' @{ requiredBytes = $isoSize; availableBytes = $available } }
+        }
 
-        $script:Step = 'protect'
-        Assert-Marker $script:Dir
-
-        Invoke-Build $iso $attempt $isoSize
+        Invoke-Build $iso $attempt $isoSize $workPath
         $script:Response = @{ ok = $true; code = 'OK'; step = 'commit'; data = @{ reused = $false } }
     } finally {
         $lock.Dispose()
@@ -1252,22 +1013,11 @@ function Invoke-ReconcileOperation($request) {
         $script:Response = @{ ok = $true; code = 'OK'; step = 'reconcile'; data = @{ outcome = $outcome } }
         return
     }
-    $script:Dir = [McpVmNative]::CanonicalDirectory($directory)
+    $script:Dir = $directory
     $script:Step = 'inspect'
     $found = Get-BaseState $script:Dir
-    if (-not $found.marked) {
-        $lock = $null
-        try {
-            if ($null -ne (Get-Attributes (Join-Path $script:Dir $script:Names.Lock))) {
-                $script:Step = 'lock'
-                $lock = Open-Lock $script:Dir $true
-                $found = Get-BaseState $script:Dir
-            }
-            $outcome = if (-not $found.marked -and $found.state -eq 'absent' -and (Test-BuilderNameFree $request.attemptId)) { 'removed' } else { 'retained' }
-            $script:Response = @{ ok = $true; code = 'OK'; step = 'reconcile'; data = @{ outcome = $outcome } }
-        } finally {
-            if ($null -ne $lock) { $lock.Dispose() }
-        }
+    if ($found.foreign) {
+        $script:Response = @{ ok = $true; code = 'OK'; step = 'reconcile'; data = @{ outcome = 'retained' } }
         return
     }
     $script:Step = 'lock'
@@ -1278,7 +1028,7 @@ function Invoke-ReconcileOperation($request) {
         $journalAttempt = ''
         if ($outcome -eq 'retained') {
             $journal = Read-Record $script:Dir $script:Names.Journal
-            if ($journal.state -eq 'ok' -and (Test-JournalRecord $journal.value) -and $journal.value.attemptId -cne $request.attemptId) { $journalAttempt = $journal.value.attemptId }
+            if ($journal.state -eq 'ok' -and (Test-JournalRecord $journal.value $script:Dir) -and $journal.value.attemptId -cne $request.attemptId) { $journalAttempt = $journal.value.attemptId }
         }
         $script:Response = @{ ok = $true; code = 'OK'; step = 'reconcile'; data = (Get-OutcomeData $outcome $journalAttempt) }
     } finally {
