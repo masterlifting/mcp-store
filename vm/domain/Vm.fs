@@ -16,6 +16,8 @@ type VmError =
     | PrerequisiteMissing of string
     | NativeFailed of string
     | ConnectRequired of string
+    | BaseRequired of string
+    | Busy of string
 
 type Guest =
     { Provider: Provider

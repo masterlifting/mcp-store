@@ -9,12 +9,6 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
-type NativeResult =
-    | Exited of exitCode: int * stdout: string * stderr: string
-    | TimedOut
-    | Cancelled
-    | StartFailed of string
-
 type GuestOutput =
     { Text: string
       Bytes: int64
@@ -108,21 +102,24 @@ module Sandbox =
                             | Ok () -> ()
                         return match failure with Some error -> Error error | None -> Ok()
                     else
-                        use sourceFile = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read)
-                        use targetFile = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None)
-                        let buffer = Array.zeroCreate<byte> 65536
-                        let mutable finished = false
-                        let mutable failure = None
-                        while not finished && failure.IsNone do
-                            let! count = sourceFile.ReadAsync(buffer.AsMemory(), cancellationToken)
-                            if count = 0 then
-                                finished <- true
-                            elif total + int64 count > limit then
-                                failure <- Some(InvalidInput $"input exceeds total size limit: {source}")
-                            else
-                                total <- total + int64 count
-                                do! targetFile.WriteAsync(buffer.AsMemory(0, count), cancellationToken)
-                        return match failure with Some error -> Error error | None -> Ok()
+                        match Containment.openForStaging source with
+                        | Error error -> return Error error
+                        | Ok opened ->
+                            use sourceFile = opened
+                            use targetFile = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None)
+                            let buffer = Array.zeroCreate<byte> 65536
+                            let mutable finished = false
+                            let mutable failure = None
+                            while not finished && failure.IsNone do
+                                let! count = sourceFile.ReadAsync(buffer.AsMemory(), cancellationToken)
+                                if count = 0 then
+                                    finished <- true
+                                elif total + int64 count > limit then
+                                    failure <- Some(InvalidInput $"input exceeds total size limit: {source}")
+                                else
+                                    total <- total + int64 count
+                                    do! targetFile.WriteAsync(buffer.AsMemory(0, count), cancellationToken)
+                            return match failure with Some error -> Error error | None -> Ok()
                 }
             task {
                 if inputs.Length > 32 then
@@ -182,65 +179,21 @@ module Sandbox =
         | :? IOException as error -> Error(NativeFailed $"output read failed: {error.Message}")
         | :? UnauthorizedAccessException as error -> Error(NativeFailed $"output read failed: {error.Message}")
 
-    let private readBounded (reader: StreamReader) =
-        task {
-            let buffer = Array.zeroCreate<char> 4096
-            let text = StringBuilder()
-            let mutable reading = true
-            while reading do
-                let! count = reader.ReadAsync(buffer, 0, buffer.Length)
-                if count = 0 then
-                    reading <- false
-                else
-                    let take = min count (max 0 (16384 - text.Length))
-                    if take > 0 then text.Append(buffer, 0, take) |> ignore
-            return text.ToString()
-        }
-
-    let private launch (arguments: string list) (timeout: TimeSpan) (cancellationToken: CancellationToken) =
-        task {
-            let info = ProcessStartInfo("wsb.exe")
-            info.UseShellExecute <- false
-            info.CreateNoWindow <- true
-            info.RedirectStandardOutput <- true
-            info.RedirectStandardError <- true
-            for argument in arguments do
-                info.ArgumentList.Add argument
-            use child = new Process(StartInfo = info)
-            try
-                if not (child.Start()) then
-                    return StartFailed "wsb.exe could not be started"
-                else
-                    let stdout = readBounded child.StandardOutput
-                    let stderr = readBounded child.StandardError
-                    use deadline = new CancellationTokenSource(max TimeSpan.Zero timeout)
-                    use linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token)
-                    let mutable interrupted = false
-                    try
-                        do! child.WaitForExitAsync(linked.Token)
-                    with :? OperationCanceledException ->
-                        interrupted <- true
-                        try
-                            child.Kill(true)
-                        with
-                        | :? InvalidOperationException
-                        | :? Win32Exception
-                        | :? NotSupportedException -> ()
-                    if interrupted then
-                        if cancellationToken.IsCancellationRequested then return Cancelled else return TimedOut
-                    else
-                        let! output = stdout
-                        let! errors = stderr
-                        return Exited(child.ExitCode, output, errors)
-            with
-            | :? Win32Exception as error -> return StartFailed error.Message
-            | :? InvalidOperationException as error -> return StartFailed error.Message
-        }
-
     let private run (arguments: string list) (timeout: TimeSpan) (cancellationToken: CancellationToken) =
-        if cancellationToken.IsCancellationRequested then Task.FromResult Cancelled
-        elif timeout <= TimeSpan.Zero then Task.FromResult TimedOut
-        else launch arguments timeout cancellationToken
+        task {
+            let! result =
+                NativeProcess.run
+                    { FileName = "wsb.exe"
+                      Arguments = arguments
+                      Stdin = None
+                      MaxOutputChars = 16384
+                      Timeout = timeout }
+                    cancellationToken
+            return
+                match result with
+                | ExitUnconfirmed -> if cancellationToken.IsCancellationRequested then Cancelled else TimedOut
+                | other -> other
+        }
 
     let start id configuration timeout cancellationToken =
         run [ "start"; "--id"; string id; "--config"; configuration; "--raw" ] timeout cancellationToken
