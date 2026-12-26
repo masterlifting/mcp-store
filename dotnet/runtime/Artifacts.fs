@@ -5,6 +5,7 @@ open System.Collections.Concurrent
 open System.IO
 open System.Security.Cryptography
 open System.Text
+open System.Text.Encodings.Web
 open System.Text.Json
 open System.Threading
 
@@ -293,7 +294,11 @@ type ArtifactRegistry(artifactRoot: string, workspaceNamespace: string, retentio
 
 module ArtifactFiles =
     let private jsonOptions =
-        JsonSerializerOptions(WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase)
+        JsonSerializerOptions(
+            WriteIndented = true,
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        )
 
     let readAsync path : Async<Result<string, VerificationError>> =
         async {
