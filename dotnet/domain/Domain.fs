@@ -150,6 +150,7 @@ type RunOptions =
     { File: string
       Args: string list
       Stdin: string
+      Environment: Map<string, string>
       NoCache: bool
       Timeout: TimeSpan option }
 
@@ -190,6 +191,8 @@ type CompactRunResult =
       Stderr: string
       StdoutBytes: int64
       StderrBytes: int64
+      StdoutTruncated: bool
+      StderrTruncated: bool
       Stdin: StdinOutcome }
 
 type CompactTestResult =

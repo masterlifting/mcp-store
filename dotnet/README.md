@@ -293,6 +293,13 @@ as individual tokens, without a shell. From the workspace root the commands are
 `dotnet run --file <absolute-file> [--no-cache] -- <args>` and
 `dotnet fsi --exec <absolute-file> -- <args>`. Consumers own execution permissions.
 
+`environment` optionally sets or overrides variables in the child process only;
+omitting it or passing an empty object leaves the inherited environment unchanged.
+It accepts at most 32 entries. Names must be non-empty, at most 256 characters,
+and contain neither `=` nor NUL; string values must be non-null, at most 32768
+characters, and contain no NUL. Removal is not supported. On Windows variable
+names are case-insensitive in the child environment.
+
 Each build, test, and run child has redirected stdin. Run writes the supplied
 text as UTF-8 without a byte order mark, then closes stdin; an omitted value is
 empty. Build and test close stdin without writing. The run result `stdin` is
@@ -326,6 +333,9 @@ Output starts with at most 8 KiB of stdout and 4 KiB of stderr and can be shorte
 further to fit the 16 KiB serialized result budget. The `details` kinds `output`,
 `errors`, and `warnings` expose retained evidence, subject to the existing artifact
 and paging quotas.
+`stdoutTruncated` and `stderrTruncated` indicate that the corresponding inline
+text does not contain all bytes read. The `details` kinds `stdout` and `stderr`
+provide the full output subject to retention quotas.
 
 The `stdout` and `stderr` details kinds expose byte-exact retained output for
 run, build, test, and analyze. Each item is base64 for up to 360 bytes. Reassemble output

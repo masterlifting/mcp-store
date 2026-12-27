@@ -33,6 +33,7 @@ type RunArguments =
     { File: string
       Args: string list option
       Stdin: string option
+      Environment: Map<string, string> option
       NoCache: bool option
       TimeoutMs: int option }
 
@@ -56,7 +57,7 @@ module private McpHost =
         """{"type":"object","additionalProperties":false,"required":["runId","kind"],"properties":{"runId":{"type":"string","minLength":1},"kind":{"type":"string","enum":["errors","warnings","failed-tests","output","stdout","stderr","analysis"]},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":128,"default":32}}}"""
 
     let private runSchema =
-        """{"type":"object","additionalProperties":false,"required":["file"],"properties":{"file":{"type":"string","description":"Workspace-relative .cs or .fsx file."},"args":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":1024},"description":"Program arguments."},"stdin":{"type":"string","maxLength":65536,"description":"UTF-8 text written to standard input, then closed; empty when omitted."},"noCache":{"type":"boolean","default":false,"description":"C# only: force a rebuild."},"timeoutMs":{"type":"integer","minimum":100,"maximum":1800000,"default":180000}}}"""
+        """{"type":"object","additionalProperties":false,"required":["file"],"properties":{"file":{"type":"string","description":"Workspace-relative .cs or .fsx file."},"args":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":1024},"description":"Program arguments."},"stdin":{"type":"string","maxLength":65536,"description":"UTF-8 text written to standard input, then closed; empty when omitted."},"environment":{"type":"object","maxProperties":32,"propertyNames":{"minLength":1,"maxLength":256},"additionalProperties":{"type":"string","maxLength":32768},"description":"Variables to set or override in the child process only."},"noCache":{"type":"boolean","default":false,"description":"C# only: force a rebuild."},"timeoutMs":{"type":"integer","minimum":100,"maximum":1800000,"default":180000}}}"""
 
     let boundedMessage (message: string) =
         let value = if isNull message then "operation failed" else message
@@ -164,6 +165,7 @@ module private McpHost =
                 match output with
                 | Some name ->
                     let text = content[name].GetValue<string>()
+                    content[name + "Truncated"] <- node true
                     let setPrefix length =
                         let length =
                             if length > 0 && Char.IsHighSurrogate text[length - 1] then length - 1 else length
@@ -241,6 +243,8 @@ module private McpHost =
               "stderr", node result.Stderr
               "stdoutBytes", node result.StdoutBytes
               "stderrBytes", node result.StderrBytes
+              "stdoutTruncated", node result.StdoutTruncated
+              "stderrTruncated", node result.StderrTruncated
               "stdin", node (match result.Stdin with
                              | StdinOutcome.None -> "none"
                              | StdinOutcome.Written -> "written"
@@ -398,7 +402,7 @@ module private McpHost =
                       }))
           McpAdapter.tool<RunArguments>
               "run"
-              "Run a workspace .cs file or .fsx script with a deadline and stdin outcome."
+              "Run a workspace .cs file or .fsx script with a deadline and stdin outcome. environment sets or overrides child-only variables: at most 32 entries, names 1-256 characters without '=' or NUL, values at most 32768 characters without NUL; Windows names are case-insensitive. stdoutTruncated and stderrTruncated indicate incomplete inline output; details stdout/stderr provide retained bytes subject to retention."
               runSchema
               (fun arguments cancellationToken ->
                   guarded (fun () ->
@@ -411,6 +415,7 @@ module private McpHost =
                                   { File = arguments.File
                                     Args = arguments.Args |> Option.defaultValue []
                                     Stdin = arguments.Stdin |> Option.defaultValue ""
+                                    Environment = arguments.Environment |> Option.defaultValue Map.empty
                                     NoCache = arguments.NoCache |> Option.defaultValue false
                                     Timeout = timeout arguments.TimeoutMs }
                               let! verification = service.VerifyRun(options, cancellationToken = cancellationToken)
