@@ -549,7 +549,7 @@ type DotnetService(
         let bytes = Encoding.UTF8.GetBytes value
         let chars = Array.zeroCreate<char> (min maxBytes bytes.Length)
         let count = Encoding.UTF8.GetDecoder().GetChars(bytes, 0, min maxBytes bytes.Length, chars, 0, false)
-        String(chars, 0, count)
+        String(chars, 0, count), bytes.Length > maxBytes
 
     let streamPage request path observed ended =
         match Budgets.validatePage effectiveBudgets request with
@@ -629,12 +629,16 @@ type DotnetService(
                                     match completion with
                                     | Error error -> return abort handle error
                                     | Ok() ->
+                                        let stdoutPrefix, stdoutCut = prefixBytes 8192 stdout
+                                        let stderrPrefix, stderrCut = prefixBytes 4096 stderr
                                         return Ok
                                             { Summary = Budgets.compactBuild effectiveBudgets handle.RunId VerificationOperation.Run execution diagnostics
-                                              Stdout = prefixBytes 8192 stdout
-                                              Stderr = prefixBytes 4096 stderr
+                                              Stdout = stdoutPrefix
+                                              Stderr = stderrPrefix
                                               StdoutBytes = execution.StdoutBytes
                                               StderrBytes = execution.StderrBytes
+                                              StdoutTruncated = stdoutCut || FileInfo(execution.StdoutPath).Length < execution.StdoutBytes
+                                              StderrTruncated = stderrCut || FileInfo(execution.StderrPath).Length < execution.StderrBytes
                                               Stdin = execution.Stdin }
                 finally
                     lease |> Option.iter (fun value -> releaseReference path value acquired)

@@ -19,6 +19,7 @@ type private InvocationData =
       WorkspaceRoot: string
       Arguments: string list
       Stdin: string
+      Environment: Map<string, string>
       Timeout: TimeSpan
       AuthorizedPath: AuthorizedPath }
 
@@ -104,6 +105,7 @@ module AuthorizedInvocation =
     let arguments (AuthorizedInvocation invocation) = invocation.Arguments
     let timeout (AuthorizedInvocation invocation) = invocation.Timeout
     let stdin (AuthorizedInvocation invocation) = invocation.Stdin
+    let environment (AuthorizedInvocation invocation) = invocation.Environment
     let target (AuthorizedInvocation invocation) = invocation.AuthorizedPath.Target
 
     let withArguments arguments (AuthorizedInvocation invocation) =
@@ -153,6 +155,7 @@ module Invocation =
                       WorkspaceRoot = authorized.WorkspaceRoot
                       Arguments = arguments
                       Stdin = ""
+                      Environment = Map.empty
                       Timeout = timeout
                       AuthorizedPath = authorized }
         }
@@ -215,6 +218,7 @@ module Invocation =
                       WorkspaceRoot = authorized.WorkspaceRoot
                       Arguments = arguments
                       Stdin = ""
+                      Environment = Map.empty
                       Timeout = timeout
                       AuthorizedPath = authorized }
         }
@@ -249,6 +253,7 @@ module Invocation =
                       WorkspaceRoot = authorized.WorkspaceRoot
                       Arguments = arguments
                       Stdin = ""
+                      Environment = Map.empty
                       Timeout = timeout
                       AuthorizedPath = authorized }
         }
@@ -264,6 +269,11 @@ module Invocation =
                 return! Error(InvalidInput "args must contain at most 32 strings of at most 1024 characters without NUL")
             elif isNull options.Stdin || options.Stdin.Length > 65536 then
                 return! Error(InvalidInput "stdin must be at most 65536 characters")
+            elif options.Environment.Count > 32
+                 || options.Environment |> Map.exists (fun name value ->
+                     String.IsNullOrEmpty name || name.Length > 256 || name.IndexOfAny([| '='; '\u0000' |]) >= 0
+                     || isNull value || value.Length > 32768 || value.IndexOf('\u0000') >= 0) then
+                return! Error(InvalidInput "environment must contain at most 32 entries with valid names of at most 256 characters and values of at most 32768 characters without NUL")
             elif isScript && options.NoCache then
                 return! Error(InvalidInput "noCache is only supported for .cs files")
             else
@@ -277,6 +287,7 @@ module Invocation =
                           WorkspaceRoot = authorized.WorkspaceRoot
                           Arguments = arguments
                           Stdin = options.Stdin
+                          Environment = options.Environment
                           Timeout = timeout
                           AuthorizedPath = authorized }
         }

@@ -107,6 +107,9 @@ module ProcessRunner =
                 for argument in AuthorizedInvocation.arguments invocation do
                     startInfo.ArgumentList.Add argument
 
+                for KeyValue(name, value) in AuthorizedInvocation.environment invocation do
+                    startInfo.Environment[name] <- value
+
                 use child = new Process(StartInfo = startInfo)
                 let stopwatch = Stopwatch.StartNew()
                 let mutable started = false
