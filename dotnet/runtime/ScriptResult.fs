@@ -17,6 +17,7 @@ module ScriptResult =
             "source-limit", "script source limit exceeded"
             "graph-limit", "script dependency graph limit exceeded"
             "load-cycle", "script dependency cycle detected"
+            "repeated-load", "script file is evaluated in more than one submission"
             "unsupported-load", "script load directive is unsupported"
             "reference-directive", "script reference directive is unsupported"
             "include-directive", "script include directive is unsupported"
