@@ -1,0 +1,8 @@
+# csharp baseline version 1
+is_global = true
+global_level = -1000
+dotnet_diagnostic.CA1068.severity = warning
+dotnet_diagnostic.CA1310.severity = warning
+dotnet_diagnostic.CA2012.severity = warning
+dotnet_diagnostic.CA2016.severity = warning
+dotnet_diagnostic.CA2254.severity = warning

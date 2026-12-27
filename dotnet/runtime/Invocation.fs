@@ -120,17 +120,17 @@ module Invocation =
         | Some path -> [ Path.GetFullPath path ]
         | None -> [ root ]
 
-    let private validateScriptWorker path =
+    let private validateAsset name path =
         try
             if not (File.Exists path) || Directory.Exists path then
-                Error(ArtifactFailure "script worker is not a regular file")
+                Error(ArtifactFailure $"{name} is not a regular file")
             elif (File.GetAttributes path).HasFlag FileAttributes.ReparsePoint then
-                Error(ArtifactFailure "script worker must not be a reparse point")
+                Error(ArtifactFailure $"{name} must not be a reparse point")
             else
                 Ok()
         with
         | :? IOException
-        | :? UnauthorizedAccessException -> Error(ArtifactFailure "script worker could not be inspected")
+        | :? UnauthorizedAccessException -> Error(ArtifactFailure $"{name} could not be inspected")
 
     let build workspaceRoot (dotnetHost: string) budgets (options: BuildOptions) (paths: ArtifactPaths) =
         result {
@@ -172,6 +172,16 @@ module Invocation =
     let analyze workspaceRoot (dotnetHost: string) budgets (options: AnalyzeOptions) (paths: ArtifactPaths) =
         result {
             let isFormat = options.Checks = Some [ "format" ]
+            if options.Baseline.IsSome && options.Baseline <> Some "csharp" then
+                return! Error(InvalidInput "baseline must be csharp")
+            if options.Baseline.IsSome && isFormat then
+                return! Error(InvalidInput "baseline is not supported for the format check")
+            if options.Baseline.IsSome
+               && (options.Target |> Option.exists (fun target ->
+                   not (isNull target)
+                   && ([ ".fsx"; ".fs"; ".fsproj"; ".vbproj" ]
+                       |> List.exists (fun extension -> target.EndsWith(extension, StringComparison.OrdinalIgnoreCase))))) then
+                return! Error(InvalidInput "baseline is not supported for F# or VB targets")
             let! authorized =
                 if isFormat then PathAuthorization.authorizeFormat workspaceRoot options.Target
                 else PathAuthorization.authorize VerificationOperation.Analyze workspaceRoot options.Target
@@ -196,7 +206,11 @@ module Invocation =
                     return! Error(InvalidInput "noRestore is not supported for .fs targets")
             let worker = Path.Combine(AppContext.BaseDirectory, "ScriptCheck.fsx")
             if isScript && not isFormat then
-                do! validateScriptWorker worker
+                do! validateAsset "script worker" worker
+            let baselineTargets = Path.Combine(AppContext.BaseDirectory, "AnalyzerBaseline.targets")
+            if options.Baseline.IsSome then
+                do! validateAsset "baseline targets" baselineTargets
+                do! validateAsset "baseline globalconfig" (Path.Combine(AppContext.BaseDirectory, "AnalyzerBaseline.globalconfig"))
             let arguments =
                 if isFormat then
                     // Format steps are built per run by the service and launched through withArguments.
@@ -218,7 +232,9 @@ module Invocation =
                       WorkspaceRoot = authorized.WorkspaceRoot
                       Arguments = arguments
                       Stdin = ""
-                      Environment = Map.empty
+                      Environment =
+                          if options.Baseline.IsSome then Map.ofList [ "CustomAfterMicrosoftCommonTargets", baselineTargets ]
+                          else Map.empty
                       Timeout = timeout
                       AuthorizedPath = authorized }
         }

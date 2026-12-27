@@ -83,6 +83,24 @@ include `configuration`, `noRestore`, `checks` (exactly one of `diagnostics` or
 `format`), and `timeoutMs`. The `format` check is described under Format and also
 accepts `.fs` targets.
 
+Set `baseline` to `csharp` to opt in to analyzer baseline version 1 for
+`diagnostics`. It sets CA1068, CA1310, CA2012, CA2016 and CA2254 to warning.
+The result includes `baseline: { "id": "csharp", "version": 1 }` when selected;
+the field is absent otherwise. The version increases when the rule set changes.
+The baseline cannot be combined with `format` or a direct `.fsx`, `.fs`,
+`.fsproj` or `.vbproj` target. Solutions, `.csproj` projects and `.cs`
+file-based apps are supported; F# and VB projects inside a solution compile
+without the baseline.
+
+Project rule-ID entries in `.editorconfig`, project `.globalconfig` files,
+`GlobalAnalyzerConfigFiles`, `NoWarn`, `TreatWarningsAsErrors` and a
+non-default `AnalysisMode` (for example `None`) take precedence over the
+baseline. Baseline rule-ID entries take precedence over
+project category-level and bulk severity entries. A project that defines
+`CustomAfterMicrosoftCommonTargets` overrides the injection, so the baseline
+does not apply to that project. The result identifies the selected baseline,
+not proof that every project applied it.
+
 The result contains `ok`, `runId`, `operation`, `status`, `exitCode`,
 `durationMs`, `verdict`, `reason`, `errorCount`, `warningCount`,
 `observedFindings`, `retainedFindings`, `coverage`, a `findings` preview, and

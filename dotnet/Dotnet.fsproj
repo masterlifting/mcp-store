@@ -37,6 +37,8 @@
     <Compile Include="protocol/Host.fs" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="runtime/baseline/AnalyzerBaseline.globalconfig" Link="AnalyzerBaseline.globalconfig" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="runtime/baseline/AnalyzerBaseline.targets" Link="AnalyzerBaseline.targets" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="runtime/script/ScriptCheck.fsx" Link="ScriptCheck.fsx" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

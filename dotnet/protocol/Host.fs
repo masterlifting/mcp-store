@@ -20,6 +20,7 @@ type AnalyzeArguments =
       Configuration: string option
       NoRestore: bool option
       Checks: string list option
+      Baseline: string option
       TimeoutMs: int option }
 
 type TestArguments =
@@ -51,7 +52,7 @@ module private McpHost =
         """{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string","description":"Workspace-relative .NET project or solution file."},"configuration":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$","default":"Release","description":"Safe configuration name; defaults to Release."},"filter":{"type":"string","minLength":1,"maxLength":512,"description":"One controlled dotnet test filter value."},"noBuild":{"type":"boolean","default":false,"description":"Skip build; defaults to false."},"timeoutMs":{"type":"integer","minimum":100,"maximum":1800000,"default":300000,"description":"Timeout in milliseconds; defaults to five minutes."}}}"""
 
     let private analyzeSchema =
-        """{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string","description":"Workspace-relative .NET project, solution, .cs file or .fsx script; an .fs file is supported only for the format check."},"configuration":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$","default":"Release","description":"Safe configuration name; defaults to Release. Not supported for .fsx targets or the format check."},"noRestore":{"type":"boolean","default":false,"description":"Skip restore; defaults to false. Not supported for .fs or .fsx targets."},"checks":{"type":"array","items":{"type":"string","enum":["diagnostics","format"]},"minItems":1,"maxItems":1,"default":["diagnostics"],"description":"Exactly one check: diagnostics (default) or format (check-only, never writes sources)."},"timeoutMs":{"type":"integer","minimum":100,"maximum":1800000,"default":300000,"description":"Timeout in milliseconds; defaults to five minutes."}}}"""
+        """{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string","description":"Workspace-relative .NET project, solution, .cs file or .fsx script; an .fs file is supported only for the format check."},"configuration":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$","default":"Release","description":"Safe configuration name; defaults to Release. Not supported for .fsx targets or the format check."},"noRestore":{"type":"boolean","default":false,"description":"Skip restore; defaults to false. Not supported for .fs or .fsx targets."},"checks":{"type":"array","items":{"type":"string","enum":["diagnostics","format"]},"minItems":1,"maxItems":1,"default":["diagnostics"],"description":"Exactly one check: diagnostics (default) or format (check-only, never writes sources)."},"baseline":{"type":"string","enum":["csharp"],"description":"Opt in to the C# analyzer baseline for diagnostics."},"timeoutMs":{"type":"integer","minimum":100,"maximum":1800000,"default":300000,"description":"Timeout in milliseconds; defaults to five minutes."}}}"""
 
     let private detailsSchema =
         """{"type":"object","additionalProperties":false,"required":["runId","kind"],"properties":{"runId":{"type":"string","minLength":1},"kind":{"type":"string","enum":["errors","warnings","failed-tests","output","stdout","stderr","analysis"]},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":128,"default":32}}}"""
@@ -277,7 +278,7 @@ module private McpHost =
             | Clean -> "clean", None
             | Findings -> "findings", None
             | AnalysisVerdict.Inconclusive value -> "inconclusive", Some value
-        payload
+        let fields =
             [ "ok", node true
               "runId", optional result.RunId
               "operation", node "analyze"
@@ -293,6 +294,11 @@ module private McpHost =
               "coverage", payload [ "observed", node result.Coverage.Observed; "skipped", node result.Coverage.Skipped; "unknown", node result.Coverage.Unknown ]
               "findings", JsonArray(result.Findings |> List.map (findingFields >> payload >> (fun value -> value :> JsonNode)) |> Array.ofList)
               "detailsAvailable", node result.DetailsAvailable ]
+        let content = payload fields
+        match result.Baseline with
+        | Some baseline -> content["baseline"] <- payload [ "id", node baseline.Id; "version", node baseline.Version ]
+        | None -> ()
+        content
 
     let private detailsResult (page: DetailPage) =
         let items =
@@ -362,7 +368,7 @@ module private McpHost =
                       }))
           McpAdapter.tool<AnalyzeArguments>
               "analyze"
-              "Run a fresh non-incremental dotnet build of a project, solution or .cs file-based app and return structured compiler and analyzer diagnostics with coverage and a verdict. An .fsx target is type-checked with its in-workspace #load closure by the SDK F# compiler service, without building or executing it; loaded files are checked in F# Interactive #load order, a file evaluated in more than one #load submission gives inconclusive, and the target's declarations are checked after all loaded files. With checks [\"format\"] it reports formatting violations without writing sources: dotnet format for C#/VB and Fantomas for F# sources."
+              "Run a fresh non-incremental dotnet build of a project, solution or .cs file-based app and return structured compiler and analyzer diagnostics with coverage and a verdict. Opt in to the C# analyzer baseline with baseline \"csharp\" for diagnostics. An .fsx target is type-checked with its in-workspace #load closure by the SDK F# compiler service, without building or executing it; loaded files are checked in F# Interactive #load order, a file evaluated in more than one #load submission gives inconclusive, and the target's declarations are checked after all loaded files. With checks [\"format\"] it reports formatting violations without writing sources: dotnet format for C#/VB and Fantomas for F# sources."
               analyzeSchema
               (fun arguments cancellationToken ->
                   guarded (fun () ->
@@ -375,6 +381,7 @@ module private McpHost =
                                     Configuration = arguments.Configuration
                                     NoRestore = arguments.NoRestore
                                     Checks = arguments.Checks
+                                    Baseline = arguments.Baseline
                                     Timeout = timeout arguments.TimeoutMs }
 
                               let! verification = service.VerifyAnalyze(options, cancellationToken = cancellationToken)

@@ -214,6 +214,7 @@ module Budgets =
                     Message = shorten budgets.MessageMaxLength finding.Message
                     MessageTruncated = finding.MessageTruncated || finding.Message.Length > budgets.MessageMaxLength })
         { RunId = Option.map RunId.value runId
+          Baseline = None
           Status = VerificationStatus.ofExecution VerificationOperation.Analyze execution
           ExitCode = match execution.Status with | ProcessStatus.Completed code -> Some code | _ -> None
           DurationMs = int64 execution.Duration.TotalMilliseconds

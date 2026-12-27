@@ -698,6 +698,7 @@ type DotnetService(
                   Coverage = { Observed = 0; Skipped = 0; Unknown = 0; Entries = [] } }
             let quotaResult reason : CompactAnalyzeResult =
                 { RunId = None
+                  Baseline = AnalyzerBaseline.selected options.Baseline
                   Status = VerificationStatus.InfrastructureFailure
                   ExitCode = None
                   DurationMs = stopwatch.ElapsedMilliseconds
@@ -718,7 +719,7 @@ type DotnetService(
                     | Error error -> return false, Error(analysisArtifactError error)
                     | Ok() ->
                         let compact = Budgets.compactAnalyze effectiveBudgets (Some handle.RunId) execution analysis
-                        return true, Ok { compact with Status = overrideStatus |> Option.defaultValue compact.Status }
+                        return true, Ok { compact with Status = overrideStatus |> Option.defaultValue compact.Status; Baseline = AnalyzerBaseline.selected options.Baseline }
                 }
             match Invocation.analyze root injectedHost effectiveBudgets options emptyPaths with
             | Error error -> return Error error

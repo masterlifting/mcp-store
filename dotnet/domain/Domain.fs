@@ -137,7 +137,20 @@ type AnalyzeOptions =
       Configuration: string option
       NoRestore: bool option
       Checks: string list option
+      Baseline: string option
       Timeout: TimeSpan option }
+
+type AnalyzerBaseline =
+    { Id: string
+      Version: int }
+
+[<RequireQualifiedAccess>]
+module AnalyzerBaseline =
+    [<Literal>]
+    let Version = 1
+
+    let selected candidate =
+        if candidate = Some "csharp" then Some { Id = "csharp"; Version = Version } else None
 
 type TestOptions =
     { Target: string option
@@ -208,6 +221,7 @@ type CompactTestResult =
 
 type CompactAnalyzeResult =
     { RunId: string option
+      Baseline: AnalyzerBaseline option
       Status: VerificationStatus
       ExitCode: int option
       DurationMs: int64

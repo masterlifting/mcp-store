@@ -1,8 +1,10 @@
 {
   "componentId": "dotnet",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "entryDll": "Mcp.Dotnet.dll",
   "publishedFiles": [
+    "AnalyzerBaseline.globalconfig",
+    "AnalyzerBaseline.targets",
     "FSharp.Core.dll",
     "Mcp.Dotnet.deps.json",
     "Mcp.Dotnet.dll",
