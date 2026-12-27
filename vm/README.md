@@ -1,25 +1,31 @@
 # Mcp.Vm producer
 
 `vm/` owns the stdio MCP producer for owned virtual-machine guests and its
-distribution. Windows Sandbox is the supported guest provider. Hyper-V supports
-`preflight` and `prepare` only.
+distribution. It supports Windows Sandbox and Hyper-V guests.
 
 ## Tools
 
 `preflight` lists owned Sandbox guests and provider availability. `create`, `start`,
 `execute`, `status`, `connect`, `stop`, and `destroy` manage owned Sandbox guests.
-Only `create` among guest lifecycle tools accepts a provider selector; `create` with provider `hyper-v` returns
-`UNSUPPORTED`. The other guest tools take no provider.
-Windows Sandbox guests cannot restart after stopping.
+Hyper-V supports `preflight`, `prepare`, `create`, `start`, `status`, `connect`,
+`stop`, and `destroy`. Hyper-V `execute` returns `UNSUPPORTED`. Only `create`
+among guest lifecycle tools accepts a provider selector; the other guest tools
+route by guest ID. Windows Sandbox guests cannot restart after stopping.
 
 `preflight` without a provider reports Sandbox only. With provider `hyper-v` it
 reports whether the Hyper-V module, the `vmms` service and `Get-VMHost` work for
 the current user (reason `module`, `service`, `host` or `membership`), and the
 default base state (`absent`, `ready`, `incomplete`, `damaged`), its created date
-and credential presence. It never returns values. When `Get-VMHost` fails and the
+and credential presence. Its `owned` array contains up to 64 valid guest records
+as `{id, state, created}`, newest first. The list is read from disk even when
+Hyper-V is unavailable; invalid records and other entries are excluded.
+It never returns credential values. When `Get-VMHost` fails and the
 user is not in Hyper-V Administrators, it reports `membership`; the server never elevates.
+The Hyper-V result has `providers.hyper-v` with `available`, optional `reason`
+and `base` (`state`, `created`, `credential`, `path`), plus the `owned` array.
 
-`prepare` builds a Windows 11 Pro base or reuses a ready base (`reused: true`).
+`prepare` builds a Windows 11 Pro base or reuses a ready base. Its result is
+`{base, reused, durationMs}`; `reused: true` identifies a ready base.
 `path` is the base directory (default `%LOCALAPPDATA%\Mcp.Vm\hyper-v\base`).
 `iso` is an optional drive-letter absolute `.iso` path and `workPath` is an
 optional work directory for attempt files; both are required to build a base.
@@ -67,15 +73,114 @@ file stays. Otherwise cleanup removes only the attempt files and fixed base file
 recorded by the procedure, and removes the journal last. An earlier attempt's
 work directory is recorded in its journal.
 
+## Hyper-V guests
+
+Guests live under `%LOCALAPPDATA%\Mcp.Vm\hyper-v\guests\<id>`, where `id` is a
+GUID. The guest directory contains `guest.json`, `disk.vhdx`, the Hyper-V
+configuration folder `mcp-vm-<id>`, and the transient record file
+`guest.json.<id>.tmp`. The writer holds `<guest root>\<id>.lock` outside the
+guest directory with exclusive access and delete-on-close.
+
+The strict `guest.json` record contains `kind: mcp-vm-guest`, `id`, `state`
+(`pending` or `created`), UTC `created`, `name: mcp-vm-<id>`, `parent` (the
+base's `base.vhdx` path), and `disk: disk.vhdx`. It is written atomically;
+the credential stays in the base and is imported only by the PowerShell child.
+The generated credential is never returned by the tools.
+
+`create` accepts `provider: hyper-v`, optional `base` (default
+`%LOCALAPPDATA%\Mcp.Vm\hyper-v\base`) and `startupTimeoutMs` from 10000 to
+600000 (default 120000). The base path must be a normalized drive-letter
+absolute directory path of at most 160 characters, without a trailing separator,
+and must not overlap the guest directory. The base must be ready, including a
+usable credential, or `create` returns `BASE_REQUIRED`.
+
+The child writes a `pending` record before creating the differencing disk and
+VM. The VM is Generation 2, with 4 GB static memory, 2 vCPUs, no network
+adapter or vTPM, checkpoints disabled, and Secure Boot with the
+`MicrosoftWindows` template. It starts the VM, commits the `created` record,
+then probes PowerShell Direct. The result is `{id, state}`: `ready` means the
+probe succeeded; `unknown` means the startup window ended while the VM was
+observed running, with worker shutdown reserved inside that deadline. The
+startup deadline is anchored to the worker's VM uptime observation after
+`Start-VM`. The probe and VM-state workers start before the VM start deadline;
+worker launch and readiness are bounded by the setup deadline, which reserves
+time for worker shutdown. An unconfirmed setup worker launch or shutdown returns
+`NATIVE_FAILED` at `start` without create recovery and reports the operator
+action to confirm no PowerShell child remains. One absolute deadline covers
+probe dispatch, credential transfer, execution, confirmed termination, retry
+delay, state observation, and worker shutdown; an unresponsive worker is killed
+within that deadline, and an unconfirmed exit, a non-Running VM, or an
+observation that cannot complete before the deadline returns `NATIVE_FAILED` at
+`probe`. If the operation budget cannot reach the requested startup deadline, the
+probe can still return `ready`, but otherwise returns `NATIVE_FAILED` at `probe`
+instead of `unknown`.
+
+After a native create failure, invalid response, or interruption, the server
+reconciles only after the writer's exit is confirmed, using a separate
+60-second window. The error identifies the guest and reports `committed`
+(usable), `removed`, or `retained`, with the applicable next action. Recovery
+can also be busy or have an unknown outcome. If exit is not confirmed, cleanup
+does not run; the error gives the guest ID and operator action. Validation
+errors and a held guest lock return without reconciliation.
+
+- `start` starts an Off guest or probes an already Running guest. Other VM
+  states fail. A missing parent disk or unusable credential returns
+  `BASE_REQUIRED`. It accepts the same `startupTimeoutMs` range and returns
+  `{id, state: ready|unknown}`.
+- `stop` attempts graceful shutdown for up to 60 seconds, then forces
+  `TurnOff` if needed, within a 120-second operation budget. It succeeds only
+  when Off is confirmed, keeps the disk and record, and returns
+  `{id, running: false}`.
+- `status` accepts pending and created records and returns
+  `{id, provider: "hyper-v", created, record, state, heartbeat}`. The VM state
+  is `running`, `off`, `paused`, `saved`, `starting`, `stopping`, `reset`,
+  `other`, or `absent`. Heartbeat is true only for a running VM whose
+  Heartbeat integration service reports `OK`.
+- `connect` launches `vmconnect.exe localhost -G <vmId>` for the owned VM and
+  returns `{id, console: "launched"}`. It provides console access only: it
+  neither proves a login nor changes the record. `startupTimeoutMs` is ignored
+  for Hyper-V connect.
+- `destroy` accepts pending or created records. It validates the record and
+  resolves at most one VM with the exact guest name; an absent VM is allowed.
+  It stops and removes the VM and confirms its absence before deleting guest
+  files. It deletes only the fixed disk and temporary record and empty
+  configuration folders, then `guest.json` last and the empty guest directory.
+  A missing parent disk does not block destruction. Unexpected entries or
+  unproven removal are retained. Success is `{id, removed: true}`. Guest
+  reconciliation returns `committed` for a created record only when the guest
+  directory still passes the fixed entry check; unexpected entries return
+  `retained` without changes.
+
+For `start`, `stop`, and `connect`, ownership requires a valid `created`
+record and exactly one VM named `mcp-vm-<id>`. Invalid or pending records and
+missing or multiple matching VMs return `NOT_OWNED`. `status` and `destroy`
+also accept a valid pending record. Unowned VMs are never changed. Path checks
+are lexical; ownership does not verify VM configuration paths or disk sets.
+The host routes an ID to the provider whose `guest.json` record exists under
+that provider's guest directory; records in both provider roots return
+`NATIVE_FAILED` with `guest record is ambiguous`. The Hyper-V child validates
+the full strict record. Hyper-V guests are not stopped at server exit.
+
+For create and start, `BASE_REQUIRED` reports `the Hyper-V base is missing or
+not ready`. A guest lock held by another operation returns `BUSY` with
+`another operation holds the guest`; `NOT_OWNED` reports `guest is not owned`.
+A native stop-step failure reports `guest stop was not confirmed`. Destroy
+failures report the guest ID, retained disposition and operator action.
+Other native failures, timeouts, or unconfirmed exits have their own fixed
+messages; raw native errors and credentials are not returned.
+
 ## Limitations
 
-Hyper-V `create`, `start`, `execute`, `status`, `connect`, `stop` and `destroy` are
-not supported yet. `prepare` is not release-qualified. Its build flow has not
-been exercised on a host, including the `LabConfig` bypass used when no virtual
-TPM is available. Guest
-networking is disabled. The server stops guests it created at session end;
-if the server is hard-killed, those guests can remain running until stopped or
-destroyed. `preflight` lists owned IDs. Guest output uses the guest code page.
+Hyper-V `execute` is unsupported. Hyper-V `prepare` and guest lifecycle
+operations require manual qualification on a Hyper-V host, including the
+`LabConfig` bypass used when no virtual TPM is available. No release
+qualification is claimed. Console connect does not establish a login.
+Deletion is not forensic erasure.
+
+Sandbox guest networking is disabled. The server stops Sandbox guests it created
+at session end; if the server is hard-killed, those guests can remain running
+until stopped or destroyed. Sandbox `preflight` lists owned IDs. Guest output
+uses the guest code page.
 Input files are read with the producer's user rights without secret filtering.
 If `wsb start` returns an unreadable or different ID, a guest started under
 another ID is not owned and can remain running until the operator runs `wsb stop`.
