@@ -19,6 +19,7 @@ $script:Step = 'request'
 $script:Secret = $null
 $script:Response = $null
 $script:Deadline = [DateTime]::MaxValue
+$script:CleanupGrace = [TimeSpan]::FromSeconds(20)
 $script:Dir = $null
 $script:Journal = $null
 
@@ -347,13 +348,14 @@ function Test-BaseRecord($value) {
 }
 
 function Test-GuestRecord($value, [string] $directory, [string] $id) {
-    if (-not (Test-Shape $value @('kind', 'id', 'state', 'created', 'name', 'parent', 'disk'))) { return $false }
+    if (-not (Test-Shape $value @('kind', 'id', 'state', 'created', 'name', 'vmId', 'parent', 'disk'))) { return $false }
     if (-not (Test-Guid $id) -or $value.kind -isnot [string] -or $value.kind -cne 'mcp-vm-guest' -or
         $value.id -isnot [string] -or $value.id -cne $id -or
         $value.state -isnot [string] -or @('pending', 'created') -cnotcontains $value.state -or
         $value.name -isnot [string] -or $value.name -cne ('mcp-vm-' + $id) -or
         $value.disk -isnot [string] -or $value.disk -cne 'disk.vhdx' -or
         $value.parent -isnot [string] -or $value.created -isnot [string]) { return $false }
+    if (($value.state -ceq 'created' -or $null -ne $value.vmId) -and -not (Test-Guid $value.vmId)) { return $false }
     $created = [DateTimeOffset]::MinValue
     if (-not [DateTimeOffset]::TryParseExact($value.created, 'o', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref] $created) -or
         $created.Offset -ne [TimeSpan]::Zero) { return $false }
@@ -473,7 +475,7 @@ function Remove-EmptyTree([string] $path) {
     }
 }
 
-# Removes only empty Hyper-V folders under the builder's own configuration directory; true when that directory is gone.
+# Removes only empty Hyper-V folders under a VM's own configuration directory; true when that directory is gone.
 function Remove-BuilderDirectory([string] $root) {
     $attributes = Get-Attributes $root
     if ($null -eq $attributes) { return $true }
@@ -507,20 +509,20 @@ function Test-BuilderVm($vm, $journal) {
     return $vm.Name -ceq $journal.builderName
 }
 
-# Returns the validated builder VM, 'none' when it is confirmed absent, or 'doubt' when ownership or absence is not proven.
-function Resolve-BuilderVm($journal) {
+# Returns the named VM, 'none' when confirmed absent, or 'doubt' when ownership or absence is not proven.
+function Resolve-Vm($vmId, [string] $name) {
     try {
         $vm = $null
-        if ($null -ne $journal.vmId) {
-            $vm = Find-Vm ([guid]$journal.vmId)
+        if ($null -ne $vmId) {
+            $vm = Find-Vm ([guid]$vmId)
             if ($null -eq $vm) { return 'none' }
         } else {
-            $found = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ceq $journal.builderName })
+            $found = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ceq $name })
             if ($found.Count -eq 0) { return 'none' }
             if ($found.Count -gt 1) { return 'doubt' }
             $vm = $found[0]
         }
-        if (-not (Test-BuilderVm $vm $journal)) { return 'doubt' }
+        if ($vm.Name -cne $name) { return 'doubt' }
         return $vm
     } catch {
         return 'doubt'
@@ -528,7 +530,7 @@ function Resolve-BuilderVm($journal) {
 }
 
 function Remove-BuilderVm($journal) {
-    $vm = Resolve-BuilderVm $journal
+    $vm = Resolve-Vm $journal.vmId $journal.builderName
     if ($vm -is [string]) { return $vm -ceq 'none' }
     $id = $vm.Id
     if ($vm.State -ne 'Off') {
@@ -1141,381 +1143,33 @@ function Invoke-ReconcileOperation($request) {
     }
 }
 
-function Wait-ProbeExit($process, [DateTime] $limit) {
-    if ($null -eq $process) { return $true }
-    $remaining = $limit - [DateTime]::UtcNow
-    if ($remaining -le [TimeSpan]::Zero) { return $false }
-    $timeoutMs = [int][Math]::Min([int]::MaxValue, [Math]::Floor($remaining.TotalMilliseconds))
-    $exited = $false
-    try {
-        $exited = $process.WaitForExit($timeoutMs)
-    } catch {
-        return $false
-    }
-    if (-not $exited) { return $false }
-    return ([DateTime]::UtcNow -le $limit)
-}
-
-function Start-GuestWorker([DateTime] $launchLimit, [DateTime] $cleanupLimit) {
-    if ([DateTime]::UtcNow -ge $launchLimit) { return @{ Status = 'none'; Process = $null } }
-    if ($cleanupLimit -lt $launchLimit) { $cleanupLimit = $launchLimit }
-    $worker = @'
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-$WarningPreference = 'SilentlyContinue'
-$InformationPreference = 'SilentlyContinue'
-$VerbosePreference = 'SilentlyContinue'
-$deadlineTicks = 0L
-$rawDeadline = [Environment]::GetEnvironmentVariable('MCPVM_WORKER_DEADLINE')
-if (-not [long]::TryParse($rawDeadline, [ref]$deadlineTicks) -or [DateTime]::UtcNow.Ticks -gt $deadlineTicks) {
-    [Console]::Out.WriteLine('expired')
-    exit 2
-}
-Import-Module Hyper-V -ErrorAction Stop
-if ([DateTime]::UtcNow.Ticks -gt $deadlineTicks) {
-    [Console]::Out.WriteLine('expired')
-    exit 2
-}
-[Console]::Out.WriteLine('ready')
-[Console]::Out.Flush()
-while ($true) {
-    $line = [Console]::In.ReadLine()
-    if ($null -eq $line) { break }
-    $parts = $line.Split('|')
-    try {
-        switch ($parts[0]) {
-            'state' {
-                $vm = Get-VM -Id ([guid]$parts[1]) -ErrorAction Stop
-                [Console]::Out.WriteLine('state|' + $vm.State.ToString())
-            }
-            'uptime' {
-                $vm = Get-VM -Id ([guid]$parts[1]) -ErrorAction Stop
-                $observed = [DateTime]::UtcNow.ToString('o')
-                $ms = ([double]$vm.Uptime.TotalMilliseconds).ToString([Globalization.CultureInfo]::InvariantCulture)
-                [Console]::Out.WriteLine('uptime|' + $vm.State.ToString() + '|' + $ms + '|' + $observed)
-            }
-            'probe' {
-                $credential = [Management.Automation.PSSerializer]::Deserialize([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[1])))
-                $session = New-PSSession -VMId ([guid]$parts[2]) -Credential $credential -ErrorAction Stop
-                Remove-PSSession -Session $session -ErrorAction Stop
-                [Console]::Out.WriteLine('probe|ready')
-            }
-            default {
-                [Console]::Out.WriteLine('error')
-            }
-        }
-    } catch {
-        if ($parts[0] -eq 'probe') {
-            [Console]::Out.WriteLine('probe|failed')
-        } else {
-            [Console]::Out.WriteLine('error')
-        }
-    }
-    [Console]::Out.Flush()
-}
-'@
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($worker))
-    $start = New-Object System.Diagnostics.ProcessStartInfo
-    $start.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $start.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + $encoded
-    $start.UseShellExecute = $false
-    $start.RedirectStandardInput = $true
-    $start.RedirectStandardOutput = $true
-    $start.RedirectStandardError = $true
-    $start.CreateNoWindow = $true
-    $start.EnvironmentVariables['MCPVM_WORKER_DEADLINE'] = $launchLimit.Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)
-    if ([DateTime]::UtcNow -ge $launchLimit) { return @{ Status = 'none'; Process = $null } }
-    $runspace = $null
-    $shell = $null
-    $abandoned = $false
-    $launched = $false
-    try {
-        $runspace = [runspacefactory]::CreateRunspace()
-        $runspace.Open()
-        $shell = [powershell]::Create()
-        $shell.Runspace = $runspace
-        $null = $shell.AddScript({
-            param($info, $launchTicks, $cleanupTicks)
-            $ProgressPreference = 'SilentlyContinue'
-            $WarningPreference = 'SilentlyContinue'
-            try {
-                $process = [System.Diagnostics.Process]::Start($info)
-            } catch {
-                return @{ Status = 'none'; Process = $null }
-            }
-            if ($null -eq $process) { return @{ Status = 'none'; Process = $null } }
-            if ([DateTime]::UtcNow.Ticks -gt $launchTicks) {
-                try { if (-not $process.HasExited) { $process.Kill() } } catch { $null = $_ }
-                $exited = $false
-                try {
-                    $remainingMs = [double]($cleanupTicks - [DateTime]::UtcNow.Ticks) / 10000.0
-                    if ($remainingMs -gt 0) {
-                        $timeoutMs = [int][Math]::Min([int]::MaxValue, [Math]::Floor($remainingMs))
-                        $exited = $process.WaitForExit($timeoutMs)
-                    } else {
-                        $exited = $process.HasExited
-                    }
-                } catch {
-                    $exited = $false
-                }
-                try { $process.Dispose() } catch { $null = $_ }
-                if ($exited) { return @{ Status = 'late'; Process = $null } }
-                return @{ Status = 'unconfirmed'; Process = $null }
-            }
-            return @{ Status = 'started'; Process = $process }
-        }).AddArgument($start).AddArgument($launchLimit.Ticks).AddArgument($cleanupLimit.Ticks)
-        $async = $shell.BeginInvoke()
-        $launched = $true
-        $remaining = $cleanupLimit - [DateTime]::UtcNow
-        if ($remaining -le [TimeSpan]::Zero) {
-            $abandoned = $true
-            return @{ Status = 'unconfirmed'; Process = $null }
-        }
-        $timeoutMs = [int][Math]::Min([int]::MaxValue, [Math]::Floor($remaining.TotalMilliseconds))
-        if (-not $async.AsyncWaitHandle.WaitOne($timeoutMs)) {
-            $abandoned = $true
-            return @{ Status = 'unconfirmed'; Process = $null }
-        }
-        $output = $null
-        try {
-            $output = $shell.EndInvoke($async)
-        } catch {
-            return @{ Status = 'unconfirmed'; Process = $null }
-        }
-        if ($null -eq $output -or $output.Count -lt 1) { return @{ Status = 'unconfirmed'; Process = $null } }
-        $entry = $output[0]
-        if ($null -eq $entry) { return @{ Status = 'none'; Process = $null } }
-        $status = [string]$entry.Status
-        if ($status -ceq 'started') {
-            $process = $entry.Process
-            if ($process -isnot [System.Diagnostics.Process]) { return @{ Status = 'unconfirmed'; Process = $null } }
-            if ([DateTime]::UtcNow -gt $launchLimit) {
-                try { if (-not $process.HasExited) { $process.Kill() } } catch { $null = $_ }
-                $exited = Wait-ProbeExit $process $cleanupLimit
-                try { $process.Dispose() } catch { $null = $_ }
-                if ($exited) { return @{ Status = 'late'; Process = $null } }
-                return @{ Status = 'unconfirmed'; Process = $null }
-            }
-            try { $null = $process.StandardError.ReadToEndAsync() } catch { $null = $_ }
-            return @{ Status = 'started'; Process = $process }
-        }
-        if ($status -ceq 'late') { return @{ Status = 'late'; Process = $null } }
-        if ($status -ceq 'unconfirmed') { return @{ Status = 'unconfirmed'; Process = $null } }
-        return @{ Status = 'none'; Process = $null }
-    } catch {
-        if ($launched) { return @{ Status = 'unconfirmed'; Process = $null } }
-        return @{ Status = 'none'; Process = $null }
-    } finally {
-        if (-not $abandoned) {
-            if ($null -ne $shell) { try { $shell.Dispose() } catch { $null = $_ } }
-            if ($null -ne $runspace) { try { $runspace.Dispose() } catch { $null = $_ } }
-        }
-    }
-}
-
-function Start-GuestWorkers {
-    $setupLimit = [DateTime]::UtcNow.AddSeconds(30)
-    $budgetLimit = $script:Deadline.AddSeconds(-3)
-    if ($budgetLimit -lt $setupLimit) { $setupLimit = $budgetLimit }
-    $launchLimit = $setupLimit.AddMilliseconds(-500)
-    $workers = @{ Probe = $null; State = $null }
-    try {
-        $probeStart = Start-GuestWorker $launchLimit $setupLimit
-        $workers.Probe = $probeStart.Process
-        if ($probeStart.Status -ceq 'unconfirmed') { Stop-With 'UNCONFIRMED' 'start' }
-        if ($probeStart.Status -cne 'started' -or $null -eq $workers.Probe -or [DateTime]::UtcNow -gt $launchLimit) { Stop-With 'NATIVE_FAILED' 'start' }
-        if ((Wait-WorkerLine $workers.Probe $launchLimit).Line -cne 'ready' -or [DateTime]::UtcNow -gt $launchLimit) { Stop-With 'NATIVE_FAILED' 'start' }
-        $stateStart = Start-GuestWorker $launchLimit $setupLimit
-        $workers.State = $stateStart.Process
-        if ($stateStart.Status -ceq 'unconfirmed') { Stop-With 'UNCONFIRMED' 'start' }
-        if ($stateStart.Status -cne 'started' -or $null -eq $workers.State -or [DateTime]::UtcNow -gt $launchLimit) { Stop-With 'NATIVE_FAILED' 'start' }
-        if ((Wait-WorkerLine $workers.State $launchLimit).Line -cne 'ready' -or [DateTime]::UtcNow -gt $launchLimit) { Stop-With 'NATIVE_FAILED' 'start' }
-        return $workers
-    } catch {
-        $thrown = $_.TargetObject
-        $stopped = Stop-GuestWorkers $workers $setupLimit
-        if (-not $stopped -or ($thrown -is [hashtable] -and $thrown.ContainsKey('mcpCode') -and $thrown.mcpCode -ceq 'UNCONFIRMED')) {
-            Stop-With 'UNCONFIRMED' 'start'
-        }
-        throw
-    }
-}
-
-function Wait-WorkerLine($process, [DateTime] $limit) {
-    if ($null -eq $process) { return @{ TimedOut = $false; Line = $null } }
-    $remaining = $limit - [DateTime]::UtcNow
-    if ($remaining -le [TimeSpan]::Zero) { return @{ TimedOut = $true; Line = $null } }
-    $task = $null
-    try {
-        $task = $process.StandardOutput.ReadLineAsync()
-    } catch {
-        return @{ TimedOut = $false; Line = $null }
-    }
-    $timeoutMs = [int][Math]::Min([int]::MaxValue, [Math]::Floor($remaining.TotalMilliseconds))
-    $done = $false
-    $faulted = $false
-    try {
-        $done = $task.Wait($timeoutMs)
-    } catch {
-        $faulted = $true
-    }
-    if ($faulted) { return @{ TimedOut = $false; Line = $null } }
-    if (-not $done) { return @{ TimedOut = $true; Line = $null } }
-    if ([DateTime]::UtcNow -gt $limit) { return @{ TimedOut = $true; Line = $null } }
-    try {
-        return @{ TimedOut = $false; Line = $task.Result }
-    } catch {
-        return @{ TimedOut = $false; Line = $null }
-    }
-}
-
-function Stop-GuestWorkers($workers, [DateTime] $limit) {
-    if ($null -eq $workers) { return $true }
-    $list = @()
-    if ($null -ne $workers.Probe) { $list += $workers.Probe }
-    if ($null -ne $workers.State) { $list += $workers.State }
-    foreach ($process in $list) {
-        try { if (-not $process.HasExited) { $process.Kill() } } catch { $null = $_ }
-    }
-    $all = $true
-    foreach ($process in $list) {
-        if (-not (Wait-ProbeExit $process $limit)) { $all = $false }
-        try { $process.Dispose() } catch { $null = $_ }
-    }
-    return $all
-}
-
-function Get-GuestVmStartTime($stateWorker, $vm) {
-    $limit = [DateTime]::UtcNow.AddSeconds(2)
-    $budgetLimit = $script:Deadline.AddSeconds(-3)
-    if ($budgetLimit -lt $limit) { $limit = $budgetLimit }
-    if ([DateTime]::UtcNow -gt $limit) { Stop-With 'NATIVE_FAILED' 'start' }
-    try {
-        $null = $stateWorker.StandardInput.WriteLineAsync('uptime|' + ([guid]$vm.Id).ToString('D'))
-    } catch {
-        Stop-With 'NATIVE_FAILED' 'start'
-    }
-    $line = (Wait-WorkerLine $stateWorker $limit).Line
-    if ($null -eq $line) { Stop-With 'NATIVE_FAILED' 'start' }
-    $parts = $line.Split('|')
-    if ($parts.Length -ne 4 -or $parts[0] -cne 'uptime') { Stop-With 'NATIVE_FAILED' 'start' }
-    if ($parts[1] -cne 'Running') { return @{ Running = $false; Started = $null } }
-    $ms = 0.0
-    if (-not [double]::TryParse($parts[2], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$ms) -or $ms -le 0) {
-        Stop-With 'NATIVE_FAILED' 'start'
-    }
-    $observed = [DateTime]::MinValue
-    try {
-        $observed = [DateTime]::Parse($parts[3], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
-    } catch {
-        Stop-With 'NATIVE_FAILED' 'start'
-    }
-    if ($observed -gt $limit) { Stop-With 'NATIVE_FAILED' 'start' }
-    return @{ Running = $true; Started = $observed - [TimeSpan]::FromMilliseconds($ms) }
-}
-
-function Get-ProbeVmState($vm, [DateTime] $waitLimit, [DateTime] $hardLimit, $stateWorker) {
-    if ([DateTime]::UtcNow -gt $waitLimit) { Stop-With 'NATIVE_FAILED' 'probe' }
-    try {
-        $null = $stateWorker.StandardInput.WriteLineAsync('state|' + ([guid]$vm.Id).ToString('D'))
-    } catch {
+function Wait-GuestReady($vm, [string] $base, [DateTime] $started, [double] $startupTimeoutMs) {
+    $script:Step = 'probe'
+    $credential = Import-Clixml -LiteralPath (Join-Path $base $script:Names.Credential) -ErrorAction Stop
+    if ($credential -isnot [pscredential] -or $credential.UserName -cne $script:Account) {
         Stop-With 'NATIVE_FAILED' 'probe'
     }
-    $line = (Wait-WorkerLine $stateWorker $waitLimit).Line
-    if ($null -eq $line) { Stop-With 'NATIVE_FAILED' 'probe' }
-    if ([DateTime]::UtcNow -gt $hardLimit) { Stop-With 'NATIVE_FAILED' 'probe' }
-    if (-not $line.StartsWith('state|', [StringComparison]::Ordinal)) { Stop-With 'NATIVE_FAILED' 'probe' }
-    if ($line.Substring(6) -cne 'Running') { Stop-With 'NATIVE_FAILED' 'probe' }
-}
-
-function Invoke-GuestProbeAttempt($vm, [string] $credentialText, [DateTime] $attemptLimit, $probeWorker) {
-    $reserve = [TimeSpan]::FromMilliseconds(500)
-    $executionLimit = $attemptLimit - $reserve
-    if ([DateTime]::UtcNow -ge $executionLimit) { return 'timeout' }
-    $line = 'probe|' + $credentialText + '|' + ([guid]$vm.Id).ToString('D')
-    try {
-        $null = $probeWorker.StandardInput.WriteLineAsync($line)
-    } catch {
-        $null = $_
-        if ($probeWorker.HasExited) { return 'unconfirmed' }
-        try { $probeWorker.Kill() } catch { $null = $_ }
-        if (Wait-ProbeExit $probeWorker $attemptLimit) { return 'timeout' }
-        return 'unconfirmed'
-    }
-    $read = Wait-WorkerLine $probeWorker $executionLimit
-    if ($null -ne $read.Line) {
-        if ($read.Line -ceq 'probe|ready') { return 'ready' }
-        if ($read.Line -ceq 'probe|failed') { return 'failed' }
-        return 'unconfirmed'
-    }
-    if (-not $read.TimedOut) { return 'unconfirmed' }
-    if ($probeWorker.HasExited) { return 'unconfirmed' }
-    try { $probeWorker.Kill() } catch { $null = $_ }
-    if (Wait-ProbeExit $probeWorker $attemptLimit) { return 'timeout' }
-    return 'unconfirmed'
-}
-
-function Resolve-GuestProbeDeadline([DateTime] $started, [double] $startupTimeoutMs) {
-    $startupLimit = $started.AddMilliseconds($startupTimeoutMs)
-    $operationLimit = $script:Deadline.AddSeconds(-3)
-    if ($operationLimit -lt $startupLimit) { return @{ Limit = $operationLimit; Cutoff = $true } }
-    return @{ Limit = $startupLimit; Cutoff = $false }
-}
-
-function Invoke-GuestProbePhase($vm, [string] $base, [DateTime] $started, [double] $startupTimeoutMs, $workers) {
-    $script:Step = 'probe'
-    $probe = Resolve-GuestProbeDeadline $started $startupTimeoutMs
-    $state = $null
-    $stopped = $false
-    try {
-        $credential = Import-Clixml -LiteralPath (Join-Path $base $script:Names.Credential) -ErrorAction Stop
-        if ($credential -isnot [pscredential] -or $credential.UserName -cne $script:Account) {
-            Stop-With 'NATIVE_FAILED' 'probe'
+    $script:Secret = $credential.Password
+    $limit = $started.AddMilliseconds($startupTimeoutMs)
+    $operationLimit = $script:Deadline - $script:CleanupGrace
+    if ($operationLimit -lt $limit) { $limit = $operationLimit }
+    while ([DateTime]::UtcNow -lt $limit) {
+        if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -ne 'Running') { Stop-With 'NATIVE_FAILED' 'probe' }
+        if ([DateTime]::UtcNow -ge $limit) { break }
+        try {
+            $session = New-PSSession -VMId $vm.Id -Credential $credential -ErrorAction Stop
+            $opened = [DateTime]::UtcNow
+            Remove-PSSession -Session $session -ErrorAction Stop
+            if ($opened -lt $limit) { return 'ready' }
+        } catch {
+            $remaining = $limit - [DateTime]::UtcNow
+            if ($remaining -gt [TimeSpan]::Zero) {
+                $delay = [int][Math]::Min(5000, [Math]::Floor($remaining.TotalMilliseconds))
+                if ($delay -gt 0) { Start-Sleep -Milliseconds $delay }
+            }
         }
-        $script:Secret = $credential.Password
-        $state = Wait-GuestReady $vm $credential $startupTimeoutMs $probe $workers
-    } finally {
-        $stopped = Stop-GuestWorkers $workers $probe.Limit
     }
-    if (-not $stopped) { Stop-With 'NATIVE_FAILED' 'probe' }
-    return $state
-}
-
-function Wait-GuestReady($vm, $credential, [double] $startupTimeoutMs, $probe, $workers) {
-    $limit = $probe.Limit
-    $cutoff = $probe.Cutoff
-    $credentialText = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([Management.Automation.PSSerializer]::Serialize($credential, 2)))
-    $shutdownReserve = [TimeSpan]::FromMilliseconds(300)
-    $stateReserve = [TimeSpan]::FromMilliseconds(550)
-    $terminationReserve = [TimeSpan]::FromMilliseconds(500)
-    $stateWaitReserve = [TimeSpan]::FromMilliseconds(120)
-    $stateHardReserve = [TimeSpan]::FromMilliseconds(60)
-    $decisionLimit = $limit - $shutdownReserve
-    if ([DateTime]::UtcNow -gt $decisionLimit) { Stop-With 'NATIVE_FAILED' 'probe' }
-    $attemptLimit = $decisionLimit - $stateReserve
-    $executeDeadline = $attemptLimit - $terminationReserve
-    while ([DateTime]::UtcNow -lt $executeDeadline) {
-        $result = Invoke-GuestProbeAttempt $vm $credentialText $attemptLimit $workers.Probe
-        if ($result -eq 'unconfirmed') { Stop-With 'NATIVE_FAILED' 'probe' }
-        if ($result -eq 'ready') {
-            if ([DateTime]::UtcNow -le $limit) { return 'ready' }
-            break
-        }
-        if ($result -eq 'timeout') { break }
-        if ([DateTime]::UtcNow -ge $executeDeadline) { break }
-        Get-ProbeVmState $vm ($attemptLimit - [TimeSpan]::FromMilliseconds(100)) $attemptLimit $workers.State
-        $remaining = $executeDeadline - [DateTime]::UtcNow
-        if ($remaining -le [TimeSpan]::Zero) { break }
-        $delay = [int][Math]::Min(5000, [Math]::Max(1, [Math]::Floor($remaining.TotalMilliseconds)))
-        Start-Sleep -Milliseconds $delay
-    }
-    $wait = $attemptLimit - [DateTime]::UtcNow
-    if ($wait -gt [TimeSpan]::Zero) {
-        $waitMs = [int][Math]::Min([int]::MaxValue, [Math]::Ceiling($wait.TotalMilliseconds))
-        Start-Sleep -Milliseconds $waitMs
-    }
-    Get-ProbeVmState $vm ($decisionLimit - $stateWaitReserve) ($decisionLimit - $stateHardReserve) $workers.State
-    if ($cutoff) { Stop-With 'NATIVE_FAILED' 'probe' }
+    if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -ne 'Running') { Stop-With 'NATIVE_FAILED' 'probe' }
     return 'unknown'
 }
 
@@ -1558,6 +1212,7 @@ function Invoke-CreateGuest($request) {
             state   = 'pending'
             created = [DateTimeOffset]::UtcNow.ToString('o')
             name    = $name
+            vmId    = $null
             parent  = $parent
             disk    = 'disk.vhdx'
         }
@@ -1568,10 +1223,11 @@ function Invoke-CreateGuest($request) {
         $null = New-VHD -Differencing -ParentPath $parent -Path $disk -ErrorAction Stop
 
         $script:Step = 'vm'
-        $null = New-VM -Name $name -Generation 2 -MemoryStartupBytes 4GB -VHDPath $disk -Path $directory -ErrorAction Stop
-        $found = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ceq $name })
+        $found = @(New-VM -Name $name -Generation 2 -MemoryStartupBytes 4GB -VHDPath $disk -Path $directory -ErrorAction Stop)
         if ($found.Count -ne 1) { Stop-With 'NATIVE_FAILED' 'vm' }
         $vm = $found[0]
+        $record.vmId = $vm.Id.ToString()
+        Save-Record $directory 'guest.json' $id $record
 
         $script:Step = 'configure'
         Get-VMNetworkAdapter -VM $vm | Remove-VMNetworkAdapter -ErrorAction Stop
@@ -1580,31 +1236,16 @@ function Invoke-CreateGuest($request) {
         Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -CheckpointType Disabled -ErrorAction Stop
         Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftWindows -ErrorAction Stop
 
+        $script:Step = 'commit'
+        $record.state = 'created'
+        Save-Record $directory 'guest.json' $id $record
+
         $script:Step = 'start'
-        $workers = Start-GuestWorkers
-        try {
-            Start-VM -VM $vm -ErrorAction Stop
-            $observedStart = Get-GuestVmStartTime $workers.State $vm
-            if (-not $observedStart.Running) {
-                $script:Step = 'commit'
-                $record.state = 'created'
-                Save-Record $directory 'guest.json' $id $record
-                $script:Step = 'probe'
-                Stop-With 'NATIVE_FAILED' 'probe'
-            }
-            $started = $observedStart.Started
+        Start-VM -VM $vm -ErrorAction Stop
+        $started = [DateTime]::UtcNow
 
-            $script:Step = 'commit'
-            $record.state = 'created'
-            Save-Record $directory 'guest.json' $id $record
-
-            $phaseWorkers = $workers
-            $workers = $null
-            $state = Invoke-GuestProbePhase $vm $base $started ([double]$request.startupTimeoutMs) $phaseWorkers
-            $script:Response = @{ ok = $true; code = 'OK'; step = 'probe'; data = @{ state = $state } }
-        } finally {
-            if ($null -ne $workers -and -not (Stop-GuestWorkers $workers ($script:Deadline.AddSeconds(-3)))) { Stop-With 'UNCONFIRMED' 'start' }
-        }
+        $state = Wait-GuestReady $vm $base $started ([double]$request.startupTimeoutMs)
+        $script:Response = @{ ok = $true; code = 'OK'; step = 'probe'; data = @{ state = $state } }
     } finally {
         $lock.Dispose()
     }
@@ -1641,11 +1282,11 @@ function Get-GuestVms([string] $id) {
     return @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ceq $name })
 }
 
-function Get-OwnedGuestVm([string] $id) {
+function Get-OwnedGuestVm($record) {
     $script:Step = 'vm'
-    $found = @(Get-GuestVms $id)
-    if ($found.Count -ne 1) { Stop-With 'NOT_OWNED' 'vm' }
-    return $found[0]
+    $vm = Find-Vm ([guid]$record.vmId)
+    if ($null -eq $vm -or $vm.Name -cne $record.name) { Stop-With 'NOT_OWNED' 'vm' }
+    return $vm
 }
 
 function Invoke-StartGuest($request) {
@@ -1662,28 +1303,17 @@ function Invoke-StartGuest($request) {
         if (-not [IO.File]::Exists($record.parent) -or -not (Test-Credential $base)) {
             Stop-With 'BASE_REQUIRED' 'base'
         }
-        $vm = Get-OwnedGuestVm $request.id
+        $vm = Get-OwnedGuestVm $record
         $script:Step = 'start'
         if ($vm.State -ne 'Off' -and $vm.State -ne 'Running') {
             Stop-With 'NATIVE_FAILED' 'start'
         }
-        $workers = Start-GuestWorkers
-        try {
-            if ($vm.State -eq 'Off') {
-                Start-VM -VM $vm -ErrorAction Stop
-                $observedStart = Get-GuestVmStartTime $workers.State $vm
-                if (-not $observedStart.Running) { Stop-With 'NATIVE_FAILED' 'probe' }
-                $started = $observedStart.Started
-            } else {
-                $started = [DateTime]::UtcNow
-            }
-            $phaseWorkers = $workers
-            $workers = $null
-            $state = Invoke-GuestProbePhase $vm $base $started ([double]$request.startupTimeoutMs) $phaseWorkers
-            $script:Response = @{ ok = $true; code = 'OK'; step = 'probe'; data = @{ state = $state } }
-        } finally {
-            if ($null -ne $workers -and -not (Stop-GuestWorkers $workers ($script:Deadline.AddSeconds(-3)))) { Stop-With 'UNCONFIRMED' 'start' }
+        if ($vm.State -eq 'Off') {
+            Start-VM -VM $vm -ErrorAction Stop
         }
+        $started = [DateTime]::UtcNow
+        $state = Wait-GuestReady $vm $base $started ([double]$request.startupTimeoutMs)
+        $script:Response = @{ ok = $true; code = 'OK'; step = 'probe'; data = @{ state = $state } }
     } finally {
         $lock.Dispose()
     }
@@ -1697,38 +1327,10 @@ function Invoke-StopGuest($request) {
     $script:Step = 'lock'
     $lock = Open-GuestLock ([IO.Path]::GetDirectoryName($directory)) $request.id
     try {
-        $null = Get-OwnedGuestRecord $directory $request.id $true
-        $vm = Get-OwnedGuestVm $request.id
+        $record = Get-OwnedGuestRecord $directory $request.id $true
+        $vm = Get-OwnedGuestVm $record
         $script:Step = 'stop'
-        if ($vm.State -ne 'Off') {
-            $deadline = $script:Deadline.AddSeconds(-3)
-            $gracefulLimit = [DateTime]::UtcNow.AddSeconds(60)
-            if ($deadline -lt $gracefulLimit) { $gracefulLimit = $deadline }
-            $gracefulFailed = $false
-            try { $stopJob = Stop-VM -VM $vm -AsJob -ErrorAction Stop } catch { $gracefulFailed = $true }
-            $off = $false
-            if (-not $gracefulFailed) {
-                while ([DateTime]::UtcNow -lt $gracefulLimit) {
-                    if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -eq 'Off') { $off = $true; break }
-                    if ($stopJob.State -eq 'Failed' -or $stopJob.State -eq 'Stopped') { break }
-                    Start-Sleep -Seconds 1
-                }
-            }
-            if (-not $off) {
-                if ([DateTime]::UtcNow -ge $deadline) { Stop-With 'NATIVE_FAILED' 'stop' }
-                if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -eq 'Off') {
-                    $off = $true
-                } else {
-                    $forceJob = Stop-VM -VM $vm -TurnOff -Force -AsJob -ErrorAction Stop
-                    while ([DateTime]::UtcNow -lt $deadline) {
-                        if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -eq 'Off') { $off = $true; break }
-                        if ($forceJob.State -eq 'Failed' -or $forceJob.State -eq 'Stopped') { break }
-                        Start-Sleep -Seconds 1
-                    }
-                }
-            }
-            if (-not $off) { Stop-With 'NATIVE_FAILED' 'stop' }
-        }
+        if (-not (Stop-GuestVm $vm ($script:Deadline - $script:CleanupGrace))) { Stop-With 'NATIVE_FAILED' 'stop' }
         $script:Response = @{ ok = $true; code = 'OK'; step = 'stop'; data = @{} }
     } finally {
         $lock.Dispose()
@@ -1741,13 +1343,19 @@ function Invoke-GuestStatus($request) {
     $directory = Get-ExistingGuestDirectory $request
     $record = Get-OwnedGuestRecord $directory $request.id $false
     $script:Step = 'vm'
-    $found = @(Get-GuestVms $request.id)
-    if ($found.Count -gt 1) { Stop-With 'NOT_OWNED' 'vm' }
+    $vm = $null
+    if ($null -eq $record.vmId) {
+        $found = @(Get-GuestVms $request.id)
+        if ($found.Count -gt 1) { Stop-With 'NOT_OWNED' 'vm' }
+        if ($found.Count -eq 1) { $vm = $found[0] }
+    } else {
+        $vm = Find-Vm ([guid]$record.vmId)
+        if ($null -ne $vm -and $vm.Name -cne $record.name) { Stop-With 'NOT_OWNED' 'vm' }
+    }
     $script:Step = 'status'
     $state = 'absent'
     $heartbeat = $false
-    if ($found.Count -eq 1) {
-        $vm = $found[0]
+    if ($null -ne $vm) {
         $nativeState = ([string]$vm.State).ToLowerInvariant()
         $state = if (@('running', 'off', 'paused', 'saved', 'starting', 'stopping', 'reset') -ccontains $nativeState) {
             $nativeState
@@ -1774,8 +1382,8 @@ function Invoke-ConnectGuest($request) {
     $script:Step = 'lock'
     $lock = Open-GuestLock ([IO.Path]::GetDirectoryName($directory)) $request.id
     try {
-        $null = Get-OwnedGuestRecord $directory $request.id $true
-        $vm = Get-OwnedGuestVm $request.id
+        $record = Get-OwnedGuestRecord $directory $request.id $true
+        $vm = Get-OwnedGuestVm $record
         $script:Step = 'console'
         Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\vmconnect.exe') -ArgumentList @('localhost', '-G', $vm.Id.ToString()) -ErrorAction Stop
         $script:Response = @{ ok = $true; code = 'OK'; step = 'console'; data = @{ console = 'launched' } }
@@ -1803,51 +1411,44 @@ function Test-GuestEntries([string] $directory, [string] $id) {
     return $true
 }
 
-function Stop-GuestForCleanup($vm, [string] $name) {
-    $deadline = $script:Deadline.AddSeconds(-3)
-    $limit = [DateTime]::UtcNow.AddSeconds(60)
-    $forceLimit = $deadline.AddSeconds(-5)
-    if ($forceLimit -lt $limit) { $limit = $forceLimit }
+function Stop-GuestVm($vm, [DateTime] $limit) {
+    if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -eq 'Off') { return $true }
+    if ([DateTime]::UtcNow -ge $limit) { return $false }
+    $gracefulLimit = [DateTime]::UtcNow.AddSeconds(60)
+    if ($limit -lt $gracefulLimit) { $gracefulLimit = $limit }
     $failed = $false
     try { $job = Stop-VM -VM $vm -AsJob -ErrorAction Stop } catch { $failed = $true }
     if (-not $failed) {
-        while ([DateTime]::UtcNow -lt $limit) {
-            $current = Get-VM -Id $vm.Id -ErrorAction Stop
-            if ($current.Name -cne $name) { return $false }
-            if ($current.State -eq 'Off') { return $true }
+        while ([DateTime]::UtcNow -lt $gracefulLimit) {
+            if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -eq 'Off') { return $true }
             if ($job.State -eq 'Failed' -or $job.State -eq 'Stopped') { break }
             Start-Sleep -Seconds 1
         }
     }
-    if ([DateTime]::UtcNow -ge $deadline) { return $false }
-    $current = Get-VM -Id $vm.Id -ErrorAction Stop
-    if ($current.Name -cne $name) { return $false }
-    if ($current.State -eq 'Off') { return $true }
-    $job = Stop-VM -VM $current -TurnOff -Force -AsJob -ErrorAction Stop
-    while ([DateTime]::UtcNow -lt $deadline) {
-        $current = Get-VM -Id $vm.Id -ErrorAction Stop
-        if ($current.Name -cne $name) { return $false }
-        if ($current.State -eq 'Off') { return $true }
+    if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -eq 'Off') { return $true }
+    if ([DateTime]::UtcNow -ge $limit) { return $false }
+    $job = Stop-VM -VM $vm -TurnOff -Force -AsJob -ErrorAction Stop
+    while ([DateTime]::UtcNow -lt $limit) {
+        if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -eq 'Off') { return $true }
         if ($job.State -eq 'Failed' -or $job.State -eq 'Stopped') { return $false }
         Start-Sleep -Seconds 1
     }
     return $false
 }
 
-function Invoke-GuestCleanup([string] $directory, [string] $id) {
+function Invoke-GuestCleanup([string] $directory, [string] $id, $vmId) {
     try {
         $script:Step = 'inspect'
         if (-not (Test-GuestEntries $directory $id)) { return 'retained' }
 
         $script:Step = 'vm'
         $name = 'mcp-vm-' + $id
-        $found = @(Get-GuestVms $id)
-        if ($found.Count -gt 1) { return 'retained' }
-        if ($found.Count -eq 1) {
-            $vm = $found[0]
+        $vm = Resolve-Vm $vmId $name
+        if ($vm -is [string] -and $vm -ceq 'doubt') { return 'retained' }
+        if ($vm -isnot [string]) {
             if ($vm.State -ne 'Off') {
                 $script:Step = 'stop'
-                if (-not (Stop-GuestForCleanup $vm $name)) { return 'retained' }
+                if (-not (Stop-GuestVm $vm ($script:Deadline - $script:CleanupGrace))) { return 'retained' }
             }
             $script:Step = 'vm'
             $current = Find-Vm ([guid]$vm.Id)
@@ -1890,8 +1491,8 @@ function Invoke-DestroyGuest($request) {
     $script:Step = 'lock'
     $lock = Open-GuestLock ([IO.Path]::GetDirectoryName($directory)) $request.id
     try {
-        $null = Get-OwnedGuestRecord $directory $request.id $false
-        $outcome = Invoke-GuestCleanup $directory $request.id
+        $record = Get-OwnedGuestRecord $directory $request.id $false
+        $outcome = Invoke-GuestCleanup $directory $request.id $record.vmId
         if ($outcome -cne 'removed') { Stop-With 'NATIVE_FAILED' $script:Step @{ outcome = 'retained' } }
         $script:Response = @{ ok = $true; code = 'OK'; step = 'removed'; data = @{} }
     } finally {
@@ -1935,9 +1536,11 @@ function Invoke-ReconcileGuest($request) {
             $record = Read-Record $directory 'guest.json'
             if ($record.state -ceq 'ok' -and (Test-GuestRecord $record.value $directory $request.id)) {
                 if ($record.value.state -ceq 'created') {
-                    if (Test-GuestEntries $directory $request.id) { $outcome = 'committed' }
+                    $vm = Resolve-Vm $record.value.vmId $record.value.name
+                    if ($vm -isnot [string] -and [IO.File]::Exists((Join-Path $directory 'disk.vhdx')) -and
+                        (Test-GuestEntries $directory $request.id)) { $outcome = 'committed' }
                 } else {
-                    $outcome = Invoke-GuestCleanup $directory $request.id
+                    $outcome = Invoke-GuestCleanup $directory $request.id $record.value.vmId
                 }
             } elseif ($record.state -ceq 'absent') {
                 $tempName = Get-TempName 'guest.json' $request.id

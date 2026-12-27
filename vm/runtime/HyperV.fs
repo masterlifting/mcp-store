@@ -53,7 +53,7 @@ module HyperV =
 
     let private powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe")
     let private script () = Path.Combine(AppContext.BaseDirectory, "HyperV.ps1")
-    let private codes = set [ "OK"; "INVALID_INPUT"; "NOT_OWNED"; "NOT_RUNNING"; "UNSUPPORTED"; "PREREQUISITE_MISSING"; "NATIVE_FAILED"; "CONNECT_REQUIRED"; "BASE_REQUIRED"; "BUSY"; "UNCONFIRMED" ]
+    let private codes = set [ "OK"; "INVALID_INPUT"; "NOT_OWNED"; "NOT_RUNNING"; "UNSUPPORTED"; "PREREQUISITE_MISSING"; "NATIVE_FAILED"; "CONNECT_REQUIRED"; "BASE_REQUIRED"; "BUSY" ]
     let private states = set [ "absent"; "ready"; "incomplete"; "damaged" ]
     let private runStates = set [ "ready"; "unknown" ]
     let private vmStates = set [ "running"; "off"; "paused"; "saved"; "starting"; "stopping"; "reset"; "other"; "absent" ]
@@ -162,7 +162,6 @@ module HyperV =
                     | "NATIVE_FAILED", _ when guestNativeSteps.Contains step ->
                         keys = empty
                         || (operation = "destroy" && keys = set [ "outcome" ] && text data "outcome" = Some "retained")
-                    | "UNCONFIRMED", "start" when operation = "create" || operation = "start" -> keys = empty
                     | _ -> false
                 else
                     code = "OK" &&
@@ -306,8 +305,6 @@ module HyperV =
         | "BASE_REQUIRED" -> BaseRequired "the base directory is damaged; a clean base path is required"
         | "NOT_OWNED" -> NotOwned "guest is not owned"
         | "NATIVE_FAILED" when operation = "stop" && step = "stop" -> NativeFailed "guest stop was not confirmed"
-        | "UNCONFIRMED" when operation = "start" -> NativeFailed "hyper-v start failed at start; a native worker may still run; operator action: confirm that no powershell.exe child of the server still runs before retrying"
-        | "UNCONFIRMED" -> NativeFailed "hyper-v worker exit was not confirmed"
         | _ -> NativeFailed $"hyper-v operation failed at {step}"
     let preflight (path: string) token : Task<Result<HyperVStatus, VmError>> =
         task {
@@ -403,7 +400,7 @@ module HyperV =
                     let! recovery = reconcileGuest id
                     return
                         match recovery with
-                        | Settled ("committed", _) -> Error(NativeFailed $"{reason}; cleanup committed for guest {id}; the guest is usable; use status or connect")
+                        | Settled ("committed", _) -> Error(NativeFailed $"{reason}; cleanup committed for guest {id}; the VM and its disk exist, readiness is not confirmed; use status, start or connect")
                         | Settled ("removed", _) -> Error(NativeFailed $"{reason}; cleanup removed for guest {id}; run create again")
                         | RecoveryBusy -> Error(Busy $"another operation holds the guest; cleanup did not run for guest {id}")
                         | Settled (outcome, _) -> Error(NativeFailed $"{reason}; cleanup {outcome} for guest {id}; operator action: inspect the VM mcp-vm-{id} and the guest directory {directory} before running create again")
@@ -411,8 +408,6 @@ module HyperV =
                 }
             match result with
             | Replied reply when reply.Ok -> return Ok(id, field reply.Data "state" |> Option.defaultValue "unknown")
-            | Replied reply when reply.Code = "UNCONFIRMED" ->
-                return Error(NativeFailed $"hyper-v create failed at {reply.Step}; a native worker may still run; cleanup did not run for guest {id}; operator action: confirm that no powershell.exe child of the server still runs and inspect the VM mcp-vm-{id} and the guest directory {directory} before running create again")
             | Replied reply when reply.Code = "NATIVE_FAILED" -> return! withCleanup $"hyper-v create failed at {reply.Step}"
             | Replied reply -> return Error(failed "create" reply)
             | Missing message -> return Error(PrerequisiteMissing message)
