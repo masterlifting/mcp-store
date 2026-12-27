@@ -11,10 +11,22 @@ type HyperVBase =
       Created: string option
       Credential: bool }
 
+type HyperVGuestRecord =
+    { Id: string
+      State: string
+      Created: string }
+
+type HyperVGuestStatus =
+    { Record: string
+      State: string
+      Created: string
+      Heartbeat: bool }
+
 type HyperVStatus =
     { Available: bool
       Reason: string option
-      Base: HyperVBase }
+      Base: HyperVBase
+      Guests: HyperVGuestRecord list }
 
 module HyperV =
     type private Reply =
@@ -33,10 +45,19 @@ module HyperV =
     let defaultBasePath () =
         Path.Combine(Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData, "Mcp.Vm", "hyper-v", "base")
 
+    let defaultGuestRoot () =
+        Path.Combine(Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData, "Mcp.Vm", "hyper-v", "guests")
+
+    let guestDirectory (id: Guid) =
+        Path.Combine(defaultGuestRoot (), id.ToString "D")
+
     let private powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe")
     let private script () = Path.Combine(AppContext.BaseDirectory, "HyperV.ps1")
     let private codes = set [ "OK"; "INVALID_INPUT"; "NOT_OWNED"; "NOT_RUNNING"; "UNSUPPORTED"; "PREREQUISITE_MISSING"; "NATIVE_FAILED"; "CONNECT_REQUIRED"; "BASE_REQUIRED"; "BUSY" ]
     let private states = set [ "absent"; "ready"; "incomplete"; "damaged" ]
+    let private runStates = set [ "ready"; "unknown" ]
+    let private vmStates = set [ "running"; "off"; "paused"; "saved"; "starting"; "stopping"; "reset"; "other"; "absent" ]
+    let private recordStates = set [ "pending"; "created" ]
     let private reasons = set [ "module"; "service"; "host"; "membership" ]
     let private outcomes = set [ "committed"; "removed"; "retained" ]
 
@@ -48,6 +69,13 @@ module HyperV =
                 | "preflight" -> set [ "request"; "environment"; "path"; "inspect"; "preflight" ]
                 | "reconcile" -> set [ "request"; "path"; "inspect"; "lock"; "reconcile" ]
                 | "prepare" -> set [ "request"; "environment"; "path"; "iso-required"; "iso"; "work-required"; "work"; "inspect"; "lock"; "reconcile"; "reuse"; "space"; "journal"; "copy-iso"; "builder"; "tpm"; "answer"; "boot"; "install"; "verify"; "shutdown"; "seal"; "commit" ]
+                | "create" -> set [ "request"; "environment"; "base"; "directory"; "lock"; "record"; "disk"; "vm"; "configure"; "start"; "commit"; "probe" ]
+                | "start" -> set [ "request"; "environment"; "directory"; "lock"; "record"; "base"; "vm"; "start"; "probe" ]
+                | "stop" -> set [ "request"; "environment"; "directory"; "lock"; "record"; "vm"; "stop" ]
+                | "status" -> set [ "request"; "environment"; "directory"; "record"; "vm"; "status" ]
+                | "connect" -> set [ "request"; "environment"; "directory"; "lock"; "record"; "vm"; "console" ]
+                | "destroy" -> set [ "request"; "environment"; "directory"; "lock"; "record"; "inspect"; "vm"; "stop"; "files"; "removed" ]
+                | "reconcile-guest" -> set [ "request"; "directory"; "lock"; "reconcile" ]
                 | _ -> Set.empty
             let validLine = output.Length <= 16384 && output.EndsWith("\n") && output.IndexOf('\n') = output.Length - 1 && (output.IndexOf('\r') = -1 || output.IndexOf('\r') = output.Length - 2 && output.LastIndexOf('\r') = output.Length - 2)
             let text (obj: JsonObject) (name: string) =
@@ -96,16 +124,33 @@ module HyperV =
                         | "reconcile" -> set [ "request"; "path"; "inspect"; "lock"; "reconcile" ]
                         | "prepare" -> set [ "request"; "environment"; "path"; "iso"; "work"; "inspect"; "lock"; "reconcile"; "space"; "journal"; "copy-iso"; "builder"; "tpm"; "answer"; "boot"; "install"; "verify"; "shutdown"; "seal"; "commit" ]
                         | _ -> Set.empty
+                    let guestOperations = set [ "create"; "start"; "stop"; "status"; "connect"; "destroy"; "reconcile-guest" ]
+                    let guestNativeSteps =
+                        match operation with
+                        | "create" -> set [ "lock"; "record"; "disk"; "vm"; "configure"; "start"; "commit"; "probe" ]
+                        | "start" -> set [ "lock"; "vm"; "start"; "probe" ]
+                        | "stop" -> set [ "lock"; "vm"; "stop" ]
+                        | "status" -> set [ "vm" ]
+                        | "connect" -> set [ "lock"; "vm"; "console" ]
+                        | "destroy" -> set [ "lock"; "inspect"; "vm"; "stop"; "files" ]
+                        | _ -> Set.empty
                     match code, step with
                     | "INVALID_INPUT", "request" -> keys = empty
                     | "INVALID_INPUT", "path" -> keys = empty
+                    | "INVALID_INPUT", ("base" | "directory") when guestOperations.Contains operation -> keys = empty
                     | "INVALID_INPUT", ("iso-required" | "iso" | "work-required" | "work" | "inspect") when operation = "prepare" -> keys = empty
                     | "BUSY", "lock" when operation = "prepare" || operation = "reconcile" -> keys = empty
+                    | "BUSY", "lock" when guestOperations.Contains operation && operation <> "status" -> keys = empty
                     | "BASE_REQUIRED", "inspect" when operation = "prepare" -> keys = empty
+                    | "BASE_REQUIRED", "base" when operation = "create" || operation = "start" -> keys = empty
                     | "PREREQUISITE_MISSING", "environment" when operation = "prepare" ->
+                        keys = set [ "reason" ] && (text data "reason" |> Option.exists reasons.Contains)
+                    | "PREREQUISITE_MISSING", "environment" when guestOperations.Contains operation && operation <> "reconcile-guest" ->
                         keys = set [ "reason" ] && (text data "reason" |> Option.exists reasons.Contains)
                     | "PREREQUISITE_MISSING", "space" when operation = "prepare" ->
                         keys = set [ "requiredBytes"; "availableBytes" ] && optionalNumber "requiredBytes" && optionalNumber "availableBytes"
+                    | "NOT_OWNED", ("record" | "vm") when operation = "start" || operation = "stop" || operation = "status" || operation = "connect" -> keys = empty
+                    | "NOT_OWNED", "record" when operation = "destroy" -> keys = empty
                     | "NATIVE_FAILED", "reconcile" when operation = "prepare" ->
                         keys = empty
                         || ((keys = set [ "outcome"; "attemptId" ]
@@ -114,6 +159,9 @@ module HyperV =
                     | "NATIVE_FAILED", _ when nativeSteps.Contains step ->
                         keys = empty
                         || (timeoutSteps.Contains step && keys = set [ "timeout" ] && boolean data "timeout" = Some true)
+                    | "NATIVE_FAILED", _ when guestNativeSteps.Contains step ->
+                        keys = empty
+                        || (operation = "destroy" && keys = set [ "outcome" ] && text data "outcome" = Some "retained")
                     | _ -> false
                 else
                     code = "OK" &&
@@ -125,10 +173,35 @@ module HyperV =
                         step = "reconcile"
                         && (keys = set [ "outcome" ] || keys = set [ "outcome"; "attemptId" ])
                         && (text data "outcome" |> Option.exists outcomes.Contains)
+                    | "create" | "start" ->
+                        step = "probe" && keys = set [ "state" ]
+                        && (text data "state" |> Option.exists runStates.Contains)
+                    | "stop" -> step = "stop" && keys = Set.empty
+                    | "status" ->
+                        step = "status" && keys = set [ "record"; "state"; "created"; "heartbeat" ]
+                        && (text data "record" |> Option.exists recordStates.Contains)
+                        && (text data "state" |> Option.exists vmStates.Contains)
+                        && (text data "created" |> Option.exists (fun value -> value.Length <= 40 && fst (DateTimeOffset.TryParse value)))
+                        && (boolean data "heartbeat").IsSome
+                    | "connect" -> step = "console" && keys = set [ "console" ] && text data "console" = Some "launched"
+                    | "destroy" -> step = "removed" && keys = Set.empty
+                    | "reconcile-guest" ->
+                        step = "reconcile" && keys = set [ "outcome" ]
+                        && (text data "outcome" |> Option.exists outcomes.Contains)
                     | "preflight" when step = "preflight" ->
-                        match data["base"] with
-                        | :? JsonObject as baseData ->
-                            keys = set [ "available"; "reason"; "base" ]
+                        match data["base"], data["guests"] with
+                        | (:? JsonObject as baseData), (:? JsonArray as guests) ->
+                            let validGuest (guest: JsonNode) =
+                                match guest with
+                                | :? JsonObject as record ->
+                                    (record |> Seq.map (fun pair -> pair.Key) |> Set.ofSeq) = set [ "id"; "state"; "created" ]
+                                    && (text record "id" |> Option.exists (fun value -> fst (Guid.TryParseExact(value, "D"))))
+                                    && (text record "state" |> Option.exists (fun value -> value = "pending" || value = "created"))
+                                    && (text record "created" |> Option.exists (fun value -> value.Length <= 40 && fst (DateTimeOffset.TryParse value)))
+                                | _ -> false
+                            keys = set [ "available"; "reason"; "base"; "guests" ]
+                            && guests.Count <= 64
+                            && (guests |> Seq.forall validGuest)
                             && (baseData |> Seq.map (fun pair -> pair.Key) |> Set.ofSeq) = set [ "state"; "created"; "credential" ]
                             && (boolean data "available").IsSome
                             && data.ContainsKey "reason"
@@ -181,6 +254,9 @@ module HyperV =
             | _ -> None
         | _ -> None
 
+    let recordExists (id: Guid) : bool =
+        File.Exists(Path.Combine(guestDirectory id, "guest.json"))
+
     let private flag (data: JsonObject) (name: string) =
         match data[name] with
         | :? JsonValue as value ->
@@ -215,18 +291,24 @@ module HyperV =
             | "prepare", "work-required" -> InvalidInput "workPath is required to build a base"
             | "prepare", "work" -> InvalidInput "workPath is not a usable directory"
             | "prepare", "inspect" -> InvalidInput "the base directory contains entries that prepare does not own"
+            | _, "base" -> InvalidInput "base must be an absolute directory path without a trailing separator"
+            | _, "directory" -> InvalidInput "the guest directory is not usable"
             | _ -> InvalidInput $"hyper-v request was rejected at {step}"
         | "PREREQUISITE_MISSING" ->
             match field reply.Data "reason", number reply.Data "requiredBytes", number reply.Data "availableBytes" with
             | Some reason, _, _ when reasons.Contains reason -> PrerequisiteMissing $"hyper-v is unavailable ({reason})"
             | _, Some required, Some available -> PrerequisiteMissing $"the base or work volume needs {required} free bytes; {available} are available"
             | _ -> PrerequisiteMissing $"hyper-v prerequisite is missing at {step}"
+        | "BUSY" when operation <> "prepare" && operation <> "reconcile" -> Busy "another operation holds the guest"
         | "BUSY" -> Busy "another prepare holds the base directory"
+        | "BASE_REQUIRED" when operation = "create" || operation = "start" -> BaseRequired "the Hyper-V base is missing or not ready"
         | "BASE_REQUIRED" -> BaseRequired "the base directory is damaged; a clean base path is required"
+        | "NOT_OWNED" -> NotOwned "guest is not owned"
+        | "NATIVE_FAILED" when operation = "stop" && step = "stop" -> NativeFailed "guest stop was not confirmed"
         | _ -> NativeFailed $"hyper-v operation failed at {step}"
     let preflight (path: string) token : Task<Result<HyperVStatus, VmError>> =
         task {
-            let! result = call "preflight" (request [ "path", text path ]) (TimeSpan.FromSeconds 90.0) token
+            let! result = call "preflight" (request [ "path", text path; "guestRoot", text (defaultGuestRoot ()) ]) (TimeSpan.FromSeconds 90.0) token
             return
                 match result with
                 | Replied reply when reply.Ok ->
@@ -236,10 +318,24 @@ module HyperV =
                         field baseObject "created"
                         |> Option.filter (fun value -> value.Length <= 40 && fst (DateTimeOffset.TryParse value))
                     let reason = field reply.Data "reason" |> Option.filter reasons.Contains
+                    let guests =
+                        match reply.Data["guests"] with
+                        | :? JsonArray as values ->
+                            values
+                            |> Seq.choose (fun value ->
+                                match value with
+                                | :? JsonObject as record ->
+                                    match field record "id", field record "state", field record "created" with
+                                    | Some id, Some state, Some created -> Some { Id = id; State = state; Created = created }
+                                    | _ -> None
+                                | _ -> None)
+                            |> Seq.toList
+                        | _ -> []
                     Ok
                         { Available = flag reply.Data "available"
                           Reason = reason
-                          Base = { State = state; Created = created; Credential = flag baseObject "credential" } }
+                          Base = { State = state; Created = created; Credential = flag baseObject "credential" }
+                          Guests = guests }
                 | Replied reply -> Error(failed "preflight" reply)
                 | Missing message -> Error(PrerequisiteMissing message)
                 | Broken _ -> Error(NativeFailed "hyper-v preflight failed at response")
@@ -268,6 +364,112 @@ module HyperV =
                     | _ -> RecoveryUnknown
                 | Replied reply when reply.Code = "BUSY" -> RecoveryBusy
                 | _ -> RecoveryUnknown
+        }
+
+    let private guestFields (id: Guid) =
+        [ "id", text (id.ToString "D")
+          "directory", text (guestDirectory id) ]
+
+    let private reconcileGuest (id: Guid) =
+        task {
+            let fields = guestFields id @ [ "budgetSeconds", JsonValue.Create 60 :> JsonNode ]
+            let! result = call "reconcile-guest" (request fields) (TimeSpan.FromSeconds 60.0) CancellationToken.None
+            return
+                match result with
+                | Replied reply when reply.Ok ->
+                    match field reply.Data "outcome" with
+                    | Some outcome when outcomes.Contains outcome -> Settled (outcome, None)
+                    | _ -> RecoveryUnknown
+                | Replied reply when reply.Code = "BUSY" -> RecoveryBusy
+                | _ -> RecoveryUnknown
+        }
+
+    let create (basePath: string) (startup: TimeSpan) token : Task<Result<Guid * string, VmError>> =
+        task {
+            let id = Guid.NewGuid()
+            let directory = guestDirectory id
+            let budget = startup + TimeSpan.FromSeconds 120.0
+            let fields =
+                guestFields id
+                @ [ "base", text basePath
+                    "startupTimeoutMs", JsonValue.Create(int startup.TotalMilliseconds) :> JsonNode
+                    "budgetSeconds", JsonValue.Create(int (Math.Ceiling budget.TotalSeconds)) :> JsonNode ]
+            let! result = call "create" (request fields) budget token
+            let withCleanup reason =
+                task {
+                    let! recovery = reconcileGuest id
+                    return
+                        match recovery with
+                        | Settled ("committed", _) -> Error(NativeFailed $"{reason}; cleanup committed for guest {id}; the VM and its disk exist, readiness is not confirmed; use status, start or connect")
+                        | Settled ("removed", _) -> Error(NativeFailed $"{reason}; cleanup removed for guest {id}; run create again")
+                        | RecoveryBusy -> Error(Busy $"another operation holds the guest; cleanup did not run for guest {id}")
+                        | Settled (outcome, _) -> Error(NativeFailed $"{reason}; cleanup {outcome} for guest {id}; operator action: inspect the VM mcp-vm-{id} and the guest directory {directory} before running create again")
+                        | RecoveryUnknown -> Error(NativeFailed $"{reason}; cleanup unknown for guest {id}; operator action: inspect the VM mcp-vm-{id} and the guest directory {directory} before running create again")
+                }
+            match result with
+            | Replied reply when reply.Ok -> return Ok(id, field reply.Data "state" |> Option.defaultValue "unknown")
+            | Replied reply when reply.Code = "NATIVE_FAILED" -> return! withCleanup $"hyper-v create failed at {reply.Step}"
+            | Replied reply -> return Error(failed "create" reply)
+            | Missing message -> return Error(PrerequisiteMissing message)
+            | Broken _ -> return! withCleanup "hyper-v create failed at response"
+            | Interrupted -> return! withCleanup "hyper-v create was interrupted"
+            | Unconfirmed ->
+                return Error(NativeFailed $"hyper-v create was interrupted; exit was not confirmed; a native process may still run; cleanup did not run for guest {id}; operator action: confirm that no powershell.exe child of the server still runs and inspect the VM mcp-vm-{id} and the guest directory {directory} before running create again")
+        }
+
+    let private guestCall operation fields budget token value =
+        task {
+            let! result = call operation (request fields) budget token
+            return
+                match result with
+                | Replied reply when reply.Ok -> Ok(value reply.Data)
+                | Replied reply -> Error(failed operation reply)
+                | Missing message -> Error(PrerequisiteMissing message)
+                | Broken _ -> Error(NativeFailed $"hyper-v {operation} failed at response")
+                | Interrupted -> Error(NativeFailed $"hyper-v {operation} timed out")
+                | Unconfirmed -> Error(NativeFailed $"hyper-v {operation} exit was not confirmed")
+        }
+
+    let start (id: Guid) (startup: TimeSpan) token : Task<Result<string, VmError>> =
+        let budget = startup + TimeSpan.FromSeconds 60.0
+        let fields =
+            guestFields id
+            @ [ "startupTimeoutMs", JsonValue.Create(int startup.TotalMilliseconds) :> JsonNode
+                "budgetSeconds", JsonValue.Create(int (Math.Ceiling budget.TotalSeconds)) :> JsonNode ]
+        guestCall "start" fields budget token (fun data -> field data "state" |> Option.defaultValue "unknown")
+
+    let stop (id: Guid) token : Task<Result<unit, VmError>> =
+        let fields = guestFields id @ [ "budgetSeconds", JsonValue.Create 120 :> JsonNode ]
+        guestCall "stop" fields (TimeSpan.FromSeconds 120.0) token (fun _ -> ())
+
+    let status (id: Guid) token : Task<Result<HyperVGuestStatus, VmError>> =
+        guestCall "status" (guestFields id) (TimeSpan.FromSeconds 90.0) token (fun data ->
+            { Record = field data "record" |> Option.defaultValue ""
+              State = field data "state" |> Option.defaultValue ""
+              Created = field data "created" |> Option.defaultValue ""
+              Heartbeat = flag data "heartbeat" })
+
+    let connect (id: Guid) token : Task<Result<unit, VmError>> =
+        guestCall "connect" (guestFields id) (TimeSpan.FromSeconds 60.0) token (fun _ -> ())
+
+    let destroy (id: Guid) token : Task<Result<unit, VmError>> =
+        task {
+            let directory = guestDirectory id
+            let fields = guestFields id @ [ "budgetSeconds", JsonValue.Create 180 :> JsonNode ]
+            let! result = call "destroy" (request fields) (TimeSpan.FromSeconds 180.0) token
+            return
+                match result with
+                | Replied reply when reply.Ok -> Ok ()
+                | Replied reply when reply.Code = "NATIVE_FAILED" ->
+                    Error(NativeFailed $"hyper-v destroy failed at {reply.Step}; guest {id} retained; operator action: inspect the VM mcp-vm-{id} and the guest directory {directory}")
+                | Replied reply -> Error(failed "destroy" reply)
+                | Missing message -> Error(PrerequisiteMissing message)
+                | Broken _ ->
+                    Error(NativeFailed $"hyper-v destroy failed at response; guest {id} retained; operator action: inspect the VM mcp-vm-{id} and the guest directory {directory}")
+                | Interrupted ->
+                    Error(NativeFailed $"hyper-v destroy timed out; guest {id} retained; operator action: inspect the VM mcp-vm-{id} and the guest directory {directory}")
+                | Unconfirmed ->
+                    Error(NativeFailed $"hyper-v destroy exit was not confirmed; a native process may still run; guest {id} retained; operator action: confirm that no powershell.exe child of the server still runs and inspect the VM mcp-vm-{id} and the guest directory {directory}")
         }
 
     // Ok true: an existing base was reused; Ok false: a new base was built.

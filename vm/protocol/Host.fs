@@ -11,6 +11,7 @@ type PreflightArguments = { Provider: string option }
 
 type CreateArguments =
     { Provider: string option
+      Base: string option
       StartupTimeoutMs: int option }
 
 type StartArguments =
@@ -40,7 +41,7 @@ module Schemas =
         """{"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["sandbox","hyper-v"]}}}"""
 
     let create =
-        """{"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["sandbox","hyper-v"]},"startupTimeoutMs":{"type":"integer","minimum":10000,"maximum":600000,"default":120000}}}"""
+        """{"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["sandbox","hyper-v"]},"base":{"type":"string","minLength":1,"maxLength":160},"startupTimeoutMs":{"type":"integer","minimum":10000,"maximum":600000,"default":120000}}}"""
 
     let start =
         """{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","pattern":"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"},"startupTimeoutMs":{"type":"integer","minimum":10000,"maximum":600000,"default":120000}}}"""
@@ -72,13 +73,39 @@ module private Host =
         let message = if message.Length > 1024 then message.Substring(0, 1024) else message
         McpAdapter.result true (payload [ "ok", node false; "error", payload [ "code", node code; "message", node message ] ])
 
+    type Owned =
+        | SandboxGuest of Guest
+        | HyperVGuest of Guid
+
     let owned text =
         match Guid.TryParseExact(text, "D") with
         | false, _ -> Error(InvalidInput "id must be a GUID")
         | true, id ->
-            match Sandbox.readRecord id with
-            | None -> Error(NotOwned "guest is not owned")
-            | Some guest -> Ok guest
+            match Sandbox.recordExists id, HyperV.recordExists id with
+            | true, true -> Error(NativeFailed "guest record is ambiguous")
+            | true, false ->
+                match Sandbox.readRecord id with
+                | Some guest -> Ok(SandboxGuest guest)
+                | None -> Error(NotOwned "guest is not owned")
+            | false, true -> Ok(HyperVGuest id)
+            | false, false -> Error(NotOwned "guest is not owned")
+
+    let rooted (limit: int) (value: string) =
+        try
+            not (isNull value)
+            && value.Length <= limit
+            && value.IndexOfAny(Path.GetInvalidPathChars()) < 0
+            && value.Length >= 3
+            && Char.IsAsciiLetter value[0] && value[1] = ':' && value[2] = '\\'
+            && Path.IsPathFullyQualified value
+            && Path.GetFullPath value = value
+        with _ ->
+            false
+
+    let startupTimeout value =
+        match value with
+        | Some value when value < 10000 || value > 600000 -> Error(InvalidInput "startupTimeoutMs is out of range")
+        | _ -> Ok(TimeSpan.FromMilliseconds(float (Option.defaultValue 120000 value)))
 
     let recordFields (guest: Guest) =
         [ "id", node (string guest.Id)
@@ -113,17 +140,18 @@ module private Host =
             | _ -> return Error(NativeFailed "guest stop was not confirmed")
         }
 
-    let handleId action args token =
+    let handleId sandboxAction hyperVAction args token =
         task {
             match args with
             | Error message -> return failure (InvalidInput message)
             | Ok (args: IdArguments) ->
                 match owned args.Id with
                 | Error error -> return failure error
-                | Ok guest ->
+                | Ok (HyperVGuest id) -> return! hyperVAction id token
+                | Ok (SandboxGuest guest) ->
                     match guest.Provider with
                     | HyperV -> return failure (Unsupported "hyper-v is not supported")
-                    | Sandbox -> return! action guest token
+                    | Sandbox -> return! sandboxAction guest token
         }
 
     let status (guest: Guest) token =
@@ -153,14 +181,45 @@ module private Host =
                     return success [ "id", node (string guest.Id); "running", node false; "outputsRetained", node true ]
         }
 
-    let start args _ =
+    let hyperVStatus id token =
+        task {
+            let! result = HyperV.status id token
+            return
+                match result with
+                | Error error -> failure error
+                | Ok status ->
+                    success [ "id", node (string id); "provider", node "hyper-v"; "created", node status.Created
+                              "record", node status.Record; "state", node status.State; "heartbeat", node status.Heartbeat ]
+        }
+
+    let hyperVStopOrDestroy destroy id token =
+        task {
+            let! result = if destroy then HyperV.destroy id token else HyperV.stop id token
+            return
+                match result with
+                | Error error -> failure error
+                | Ok () ->
+                    if destroy then success [ "id", node (string id); "removed", node true ]
+                    else success [ "id", node (string id); "running", node false ]
+        }
+
+    let start args token =
         task {
             match args with
             | Error message -> return failure (InvalidInput message)
             | Ok (args: StartArguments) ->
                 match owned args.Id with
                 | Error error -> return failure error
-                | Ok guest ->
+                | Ok (HyperVGuest id) ->
+                    match startupTimeout args.StartupTimeoutMs with
+                    | Error error -> return failure error
+                    | Ok timeout ->
+                        let! result = HyperV.start id timeout token
+                        return
+                            match result with
+                            | Error error -> failure error
+                            | Ok state -> success [ "id", node (string id); "state", node state ]
+                | Ok (SandboxGuest guest) ->
                     match guest.Provider with
                     | HyperV -> return failure (Unsupported "hyper-v is not supported")
                     | Sandbox ->
@@ -192,7 +251,13 @@ module private Host =
                             match status.Reason with
                             | Some reason when not status.Available -> [ "available", node false; "reason", node reason ]
                             | _ -> [ "available", node status.Available ]
-                        return success [ "providers", payload [ "hyper-v", payload (provider @ [ "base", baseState ]) ]; "owned", JsonArray() ]
+                        let guests =
+                            status.Guests
+                            |> List.map (fun guest ->
+                                payload [ "id", node guest.Id; "state", node guest.State; "created", node guest.Created ] :> JsonNode)
+                            |> Array.ofList
+                            |> JsonArray
+                        return success [ "providers", payload [ "hyper-v", payload (provider @ [ "base", baseState ]) ]; "owned", guests ]
                 | Ok Sandbox ->
                     let! version = Sandbox.version (TimeSpan.FromSeconds 30.0) token
                     let available, text, reason =
@@ -209,10 +274,6 @@ module private Host =
         }
 
     let created = Collections.Concurrent.ConcurrentDictionary<Guid, unit>()
-    let startupTimeout value =
-        match value with
-        | Some value when value < 10000 || value > 600000 -> Error(InvalidInput "startupTimeoutMs is out of range")
-        | _ -> Ok(TimeSpan.FromMilliseconds(float (Option.defaultValue 120000 value)))
 
     let create args token =
         task {
@@ -222,7 +283,16 @@ module private Host =
                 match Vm.provider args.Provider, startupTimeout args.StartupTimeoutMs with
                 | Error error, _
                 | _, Error error -> return failure error
-                | Ok HyperV, _ -> return failure (Unsupported "hyper-v is not supported")
+                | Ok HyperV, Ok timeout ->
+                    let basePath = Option.defaultWith HyperV.defaultBasePath args.Base
+                    if not (rooted 160 basePath) || basePath.EndsWith "\\" || File.Exists basePath then
+                        return failure (InvalidInput "base must be an absolute directory path without a trailing separator")
+                    else
+                        let! result = HyperV.create basePath timeout token
+                        return
+                            match result with
+                            | Error error -> failure error
+                            | Ok (id, state) -> success [ "id", node (string id); "state", node state ]
                 | Ok Sandbox, Ok timeout ->
                     try
                         let guest = { Provider = Sandbox; Id = Guid.NewGuid(); Created = DateTimeOffset.UtcNow; Connected = false }
@@ -276,7 +346,13 @@ module private Host =
             | Ok (args: StartArguments) ->
                 match owned args.Id with
                 | Error error -> return failure error
-                | Ok guest ->
+                | Ok (HyperVGuest id) ->
+                  let! result = HyperV.connect id token
+                  return
+                      match result with
+                      | Error error -> failure error
+                      | Ok () -> success [ "id", node (string id); "console", node "launched" ]
+                | Ok (SandboxGuest guest) ->
                   match guest.Provider, startupTimeout args.StartupTimeoutMs with
                   | HyperV, _ -> return failure (Unsupported "hyper-v is not supported")
                   | Sandbox, Error error -> return failure error
@@ -313,7 +389,8 @@ module private Host =
             | Ok (args: ExecuteArguments) ->
                 match owned args.Id with
                 | Error error -> return failure error
-                | Ok guest ->
+                | Ok (HyperVGuest _) -> return failure (Unsupported "hyper-v is not supported")
+                | Ok (SandboxGuest guest) ->
                   match guest.Provider with
                   | HyperV -> return failure (Unsupported "hyper-v is not supported")
                   | Sandbox ->
@@ -462,17 +539,6 @@ module private Host =
             | Ok (args: PrepareArguments) ->
                 let path = Option.defaultWith HyperV.defaultBasePath args.Path
                 let timeoutMs = Option.defaultValue 3600000 args.TimeoutMs
-                let rooted (limit: int) (value: string) =
-                    try
-                        not (isNull value)
-                        && value.Length <= limit
-                        && value.IndexOfAny(Path.GetInvalidPathChars()) < 0
-                        && value.Length >= 3
-                        && Char.IsAsciiLetter value[0] && value[1] = ':' && value[2] = '\\'
-                        && Path.IsPathFullyQualified value
-                        && Path.GetFullPath value = value
-                    with _ ->
-                        false
                 if timeoutMs < 600000 || timeoutMs > 10800000 then
                     return failure (InvalidInput "timeoutMs is out of range")
                 elif args.Iso |> Option.exists (fun iso -> not (rooted 400 iso) || not (iso.EndsWith(".iso", StringComparison.OrdinalIgnoreCase))) then
@@ -506,13 +572,13 @@ module private Host =
     let tools =
         [ McpAdapter.tool<PreflightArguments> "preflight" "Check provider availability and list owned guests." Schemas.preflight (guarded preflight)
           McpAdapter.tool<PrepareArguments> "prepare" "Build or reuse the Hyper-V base disk." Schemas.prepare (guarded prepare)
-          McpAdapter.tool<CreateArguments> "create" "Create a sandbox." Schemas.create (guarded create)
+          McpAdapter.tool<CreateArguments> "create" "Create a guest." Schemas.create (guarded create)
           McpAdapter.tool<StartArguments> "start" "Start an owned guest." Schemas.start (guarded start)
           McpAdapter.tool<ExecuteArguments> "execute" "Run a command in an owned guest." Schemas.execute (guarded execute)
-          McpAdapter.tool<IdArguments> "status" "Read an owned guest's status." Schemas.id (guarded (handleId status))
+          McpAdapter.tool<IdArguments> "status" "Read an owned guest's status." Schemas.id (guarded (handleId status hyperVStatus))
           McpAdapter.tool<StartArguments> "connect" "Connect to an owned guest." Schemas.start (guarded connect)
-          McpAdapter.tool<IdArguments> "stop" "Stop an owned guest." Schemas.id (guarded (handleId (stopOrDestroy false)))
-          McpAdapter.tool<IdArguments> "destroy" "Stop and remove an owned guest." Schemas.id (guarded (handleId (stopOrDestroy true))) ]
+          McpAdapter.tool<IdArguments> "stop" "Stop an owned guest." Schemas.id (guarded (handleId (stopOrDestroy false) (hyperVStopOrDestroy false)))
+          McpAdapter.tool<IdArguments> "destroy" "Stop and remove an owned guest." Schemas.id (guarded (handleId (stopOrDestroy true) (hyperVStopOrDestroy true))) ]
 
     let cleanup () =
         task {

@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('preflight', 'prepare', 'reconcile')]
+    [ValidateSet('preflight', 'prepare', 'reconcile', 'create', 'start', 'stop', 'status', 'connect', 'destroy', 'reconcile-guest')]
     [string] $Operation
 )
 
@@ -19,6 +19,7 @@ $script:Step = 'request'
 $script:Secret = $null
 $script:Response = $null
 $script:Deadline = [DateTime]::MaxValue
+$script:CleanupGrace = [TimeSpan]::FromSeconds(20)
 $script:Dir = $null
 $script:Journal = $null
 
@@ -176,6 +177,43 @@ function Assert-Request($request, [string[]] $names) {
     }
 }
 
+function Assert-GuestRequest($request, [string[]] $names) {
+    if (-not (Test-Shape $request $names)) { Stop-With 'INVALID_INPUT' 'request' }
+    foreach ($name in $names) {
+        $value = $request.$name
+        switch -CaseSensitive ($name) {
+            'id' {
+                if (-not (Test-Guid $value)) { Stop-With 'INVALID_INPUT' 'request' }
+            }
+            'budgetSeconds' {
+                if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 30 -or $value -gt 36000) {
+                    Stop-With 'INVALID_INPUT' 'request'
+                }
+            }
+            'startupTimeoutMs' {
+                if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 10000 -or $value -gt 600000) {
+                    Stop-With 'INVALID_INPUT' 'request'
+                }
+            }
+            default {
+                if ($value -isnot [string]) { Stop-With 'INVALID_INPUT' 'request' }
+            }
+        }
+    }
+}
+
+function Assert-GuestDirectory($value, [string] $id) {
+    try {
+        if ($value -isnot [string] -or $value -notmatch '^[A-Za-z]:\\' -or
+            $value.EndsWith('\') -or $value.Length -gt 200 -or
+            [IO.Path]::GetFullPath($value) -cne $value -or
+            [IO.Path]::GetFileName($value) -cne $id) {
+            Stop-With 'INVALID_INPUT' 'directory'
+        }
+    } catch { Stop-With 'INVALID_INPUT' 'directory' }
+    return $value
+}
+
 function Test-Inside([string] $root, [string] $path) {
     $trimmed = $root.TrimEnd('\')
     return $path.Equals($trimmed, [StringComparison]::OrdinalIgnoreCase) -or
@@ -309,6 +347,43 @@ function Test-BaseRecord($value) {
         ($value.iso.size -is [int] -or $value.iso.size -is [long]) -and ($value.iso.size -ge 0)
 }
 
+function Test-GuestRecord($value, [string] $directory, [string] $id) {
+    if (-not (Test-Shape $value @('kind', 'id', 'state', 'created', 'name', 'vmId', 'parent', 'disk'))) { return $false }
+    if (-not (Test-Guid $id) -or $value.kind -isnot [string] -or $value.kind -cne 'mcp-vm-guest' -or
+        $value.id -isnot [string] -or $value.id -cne $id -or
+        $value.state -isnot [string] -or @('pending', 'created') -cnotcontains $value.state -or
+        $value.name -isnot [string] -or $value.name -cne ('mcp-vm-' + $id) -or
+        $value.disk -isnot [string] -or $value.disk -cne 'disk.vhdx' -or
+        $value.parent -isnot [string] -or $value.created -isnot [string]) { return $false }
+    if (($value.state -ceq 'created' -or $null -ne $value.vmId) -and -not (Test-Guid $value.vmId)) { return $false }
+    $created = [DateTimeOffset]::MinValue
+    if (-not [DateTimeOffset]::TryParseExact($value.created, 'o', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref] $created) -or
+        $created.Offset -ne [TimeSpan]::Zero) { return $false }
+    try {
+        $parentDirectory = [IO.Path]::GetDirectoryName($value.parent)
+        if ([IO.Path]::GetFileName($value.parent) -cne $script:Names.Disk) { return $false }
+        $null = Assert-DirectoryPath $parentDirectory $true
+        if ((Join-Path $parentDirectory $script:Names.Disk) -cne $value.parent) { return $false }
+        if ((Test-Inside $directory $parentDirectory) -or (Test-Inside $parentDirectory $directory)) { return $false }
+    } catch { return $false }
+    return $true
+}
+
+function Get-GuestRecords([string] $root) {
+    if (-not [IO.Directory]::Exists($root)) { return }
+    $records = @(foreach ($directory in [IO.Directory]::GetDirectories($root)) {
+        try {
+            $id = [IO.Path]::GetFileName($directory)
+            if (-not (Test-Guid $id) -or $directory.Length -gt 200) { continue }
+            $record = Read-Record $directory 'guest.json'
+            if ($record.state -eq 'ok' -and (Test-GuestRecord $record.value $directory $id)) {
+                @{ id = $id; state = $record.value.state; created = $record.value.created }
+            }
+        } catch { continue }
+    })
+    $records | Sort-Object -Property { $_.created } -Descending | Select-Object -First 64
+}
+
 function Test-Credential([string] $directory) {
     if (-not [IO.File]::Exists((Join-Path $directory $script:Names.Credential))) { return $false }
     try {
@@ -375,6 +450,22 @@ function Open-Lock([string] $directory) {
     return $stream
 }
 
+function Open-GuestLock([string] $root, [string] $id) {
+    $path = Join-Path $root ($id + '.lock')
+    try {
+        return (New-Object IO.FileStream($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite,
+            [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose))
+    } catch {
+        $failure = $_.Exception
+        while ($null -ne $failure.InnerException) { $failure = $failure.InnerException }
+        if ($failure -is [IO.IOException]) {
+            $code = $failure.HResult -band 0xFFFF
+            if ($code -eq 32 -or $code -eq 33) { Stop-With 'BUSY' 'lock' }
+        }
+        Stop-With 'NATIVE_FAILED' 'lock'
+    }
+}
+
 function Remove-EmptyTree([string] $path) {
     foreach ($entry in @([IO.Directory]::GetDirectories($path))) {
         $attributes = Get-Attributes $entry
@@ -384,7 +475,7 @@ function Remove-EmptyTree([string] $path) {
     }
 }
 
-# Removes only empty Hyper-V folders under the builder's own configuration directory; true when that directory is gone.
+# Removes only empty Hyper-V folders under a VM's own configuration directory; true when that directory is gone.
 function Remove-BuilderDirectory([string] $root) {
     $attributes = Get-Attributes $root
     if ($null -eq $attributes) { return $true }
@@ -418,20 +509,20 @@ function Test-BuilderVm($vm, $journal) {
     return $vm.Name -ceq $journal.builderName
 }
 
-# Returns the validated builder VM, 'none' when it is confirmed absent, or 'doubt' when ownership or absence is not proven.
-function Resolve-BuilderVm($journal) {
+# Returns the named VM, 'none' when confirmed absent, or 'doubt' when ownership or absence is not proven.
+function Resolve-Vm($vmId, [string] $name) {
     try {
         $vm = $null
-        if ($null -ne $journal.vmId) {
-            $vm = Find-Vm ([guid]$journal.vmId)
+        if ($null -ne $vmId) {
+            $vm = Find-Vm ([guid]$vmId)
             if ($null -eq $vm) { return 'none' }
         } else {
-            $found = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ceq $journal.builderName })
+            $found = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ceq $name })
             if ($found.Count -eq 0) { return 'none' }
             if ($found.Count -gt 1) { return 'doubt' }
             $vm = $found[0]
         }
-        if (-not (Test-BuilderVm $vm $journal)) { return 'doubt' }
+        if ($vm.Name -cne $name) { return 'doubt' }
         return $vm
     } catch {
         return 'doubt'
@@ -439,7 +530,7 @@ function Resolve-BuilderVm($journal) {
 }
 
 function Remove-BuilderVm($journal) {
-    $vm = Resolve-BuilderVm $journal
+    $vm = Resolve-Vm $journal.vmId $journal.builderName
     if ($vm -is [string]) { return $vm -ceq 'none' }
     $id = $vm.Id
     if ($vm.State -ne 'Off') {
@@ -850,9 +941,24 @@ function Get-OutcomeData([string] $outcome, [string] $attempt) {
 }
 
 function Invoke-Preflight($request) {
-    Assert-Request $request @('path')
+    Assert-Request $request @('path', 'guestRoot')
     $script:Step = 'path'
     $directory = Assert-DirectoryPath $request.path
+    $guestRoot = $request.guestRoot
+    try {
+        if ($guestRoot -notmatch '^[A-Za-z]:\\' -or $guestRoot.EndsWith('\') -or
+            $guestRoot.Length -gt 163 -or [IO.Path]::GetFullPath($guestRoot) -cne $guestRoot) {
+            Stop-With 'INVALID_INPUT' 'path'
+        }
+        $current = $guestRoot
+        while (-not [string]::IsNullOrEmpty($current)) {
+            $attributes = Get-Attributes $current
+            if ($null -ne $attributes -and ($attributes -band [IO.FileAttributes]::Directory) -eq 0) {
+                Stop-With 'INVALID_INPUT' 'path'
+            }
+            $current = [IO.Path]::GetDirectoryName($current)
+        }
+    } catch { Stop-With 'INVALID_INPUT' 'path' }
     $script:Step = 'environment'
     $reason = Get-HyperVStatus
     $state = @{ state = 'absent'; created = $null; credential = $false }
@@ -862,7 +968,8 @@ function Invoke-Preflight($request) {
         $baseState = if ($found.state -eq 'unknown') { 'damaged' } else { $found.state }
         $state = @{ state = $baseState; created = $found.created; credential = $found.credential }
     }
-    $script:Response = @{ ok = $true; code = 'OK'; step = 'preflight'; data = @{ available = ($null -eq $reason); reason = $reason; base = $state } }
+    $guests = @(Get-GuestRecords $guestRoot)
+    $script:Response = @{ ok = $true; code = 'OK'; step = 'preflight'; data = @{ available = ($null -eq $reason); reason = $reason; base = $state; guests = $guests } }
 }
 
 # The lock file is created only in a directory this module owns or that holds nothing; any other directory stays unmodified.
@@ -1035,6 +1142,433 @@ function Invoke-ReconcileOperation($request) {
         $lock.Dispose()
     }
 }
+
+function Wait-GuestReady($vm, [string] $base, [DateTime] $started, [double] $startupTimeoutMs) {
+    $script:Step = 'probe'
+    $credential = Import-Clixml -LiteralPath (Join-Path $base $script:Names.Credential) -ErrorAction Stop
+    if ($credential -isnot [pscredential] -or $credential.UserName -cne $script:Account) {
+        Stop-With 'NATIVE_FAILED' 'probe'
+    }
+    $script:Secret = $credential.Password
+    $limit = $started.AddMilliseconds($startupTimeoutMs)
+    $operationLimit = $script:Deadline - $script:CleanupGrace
+    if ($operationLimit -lt $limit) { $limit = $operationLimit }
+    while ([DateTime]::UtcNow -lt $limit) {
+        if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -ne 'Running') { Stop-With 'NATIVE_FAILED' 'probe' }
+        if ([DateTime]::UtcNow -ge $limit) { break }
+        try {
+            $session = New-PSSession -VMId $vm.Id -Credential $credential -ErrorAction Stop
+            $opened = [DateTime]::UtcNow
+            Remove-PSSession -Session $session -ErrorAction Stop
+            if ($opened -lt $limit) { return 'ready' }
+        } catch {
+            $remaining = $limit - [DateTime]::UtcNow
+            if ($remaining -gt [TimeSpan]::Zero) {
+                $delay = [int][Math]::Min(5000, [Math]::Floor($remaining.TotalMilliseconds))
+                if ($delay -gt 0) { Start-Sleep -Milliseconds $delay }
+            }
+        }
+    }
+    if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -ne 'Running') { Stop-With 'NATIVE_FAILED' 'probe' }
+    return 'unknown'
+}
+
+function Invoke-CreateGuest($request) {
+    Assert-GuestRequest $request @('id', 'directory', 'base', 'startupTimeoutMs', 'budgetSeconds')
+    $script:Deadline = [DateTime]::UtcNow.AddSeconds([double]$request.budgetSeconds)
+    $id = $request.id
+    $name = 'mcp-vm-' + $id
+
+    $script:Step = 'environment'
+    $reason = Get-HyperVStatus
+    if ($null -ne $reason) { Stop-With 'PREREQUISITE_MISSING' 'environment' @{ reason = $reason } }
+
+    $script:Step = 'base'
+    try { $base = Assert-DirectoryPath $request.base } catch { Stop-With 'INVALID_INPUT' 'base' }
+    if ((Get-BaseState $base).state -cne 'ready' -or -not (Test-Credential $base)) {
+        Stop-With 'BASE_REQUIRED' 'base'
+    }
+
+    $script:Step = 'directory'
+    $directory = Assert-GuestDirectory $request.directory $id
+    if ((Test-Inside $base $directory) -or (Test-Inside $directory $base) -or
+        $null -ne (Get-Attributes $directory)) {
+        Stop-With 'INVALID_INPUT' 'directory'
+    }
+    $root = [IO.Path]::GetDirectoryName($directory)
+
+    $script:Step = 'lock'
+    [void][IO.Directory]::CreateDirectory($root)
+    $lock = Open-GuestLock $root $id
+    try {
+        $script:Step = 'record'
+        if ($null -ne (Get-Attributes $directory)) { Stop-With 'INVALID_INPUT' 'directory' }
+        [void][IO.Directory]::CreateDirectory($directory)
+        $parent = Join-Path $base $script:Names.Disk
+        $disk = Join-Path $directory 'disk.vhdx'
+        $record = [ordered]@{
+            kind    = 'mcp-vm-guest'
+            id      = $id
+            state   = 'pending'
+            created = [DateTimeOffset]::UtcNow.ToString('o')
+            name    = $name
+            vmId    = $null
+            parent  = $parent
+            disk    = 'disk.vhdx'
+        }
+        Save-Record $directory 'guest.json' $id $record
+
+        $script:Step = 'disk'
+        if ($null -ne (Get-Attributes $disk)) { Stop-With 'NATIVE_FAILED' 'disk' }
+        $null = New-VHD -Differencing -ParentPath $parent -Path $disk -ErrorAction Stop
+
+        $script:Step = 'vm'
+        $found = @(New-VM -Name $name -Generation 2 -MemoryStartupBytes 4GB -VHDPath $disk -Path $directory -ErrorAction Stop)
+        if ($found.Count -ne 1) { Stop-With 'NATIVE_FAILED' 'vm' }
+        $vm = $found[0]
+        $record.vmId = $vm.Id.ToString()
+        Save-Record $directory 'guest.json' $id $record
+
+        $script:Step = 'configure'
+        Get-VMNetworkAdapter -VM $vm | Remove-VMNetworkAdapter -ErrorAction Stop
+        Set-VMProcessor -VM $vm -Count 2 -ErrorAction Stop
+        Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -ErrorAction Stop
+        Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -CheckpointType Disabled -ErrorAction Stop
+        Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftWindows -ErrorAction Stop
+
+        $script:Step = 'commit'
+        $record.state = 'created'
+        Save-Record $directory 'guest.json' $id $record
+
+        $script:Step = 'start'
+        Start-VM -VM $vm -ErrorAction Stop
+        $started = [DateTime]::UtcNow
+
+        $state = Wait-GuestReady $vm $base $started ([double]$request.startupTimeoutMs)
+        $script:Response = @{ ok = $true; code = 'OK'; step = 'probe'; data = @{ state = $state } }
+    } finally {
+        $lock.Dispose()
+    }
+}
+
+function Assert-GuestEnvironment {
+    $script:Step = 'environment'
+    $reason = Get-HyperVStatus
+    if ($null -ne $reason) { Stop-With 'PREREQUISITE_MISSING' 'environment' @{ reason = $reason } }
+}
+
+function Get-ExistingGuestDirectory($request) {
+    $script:Step = 'directory'
+    $directory = Assert-GuestDirectory $request.directory $request.id
+    $attributes = Get-Attributes $directory
+    if ($null -eq $attributes -or ($attributes -band [IO.FileAttributes]::Directory) -eq 0) {
+        Stop-With 'NOT_OWNED' 'record'
+    }
+    return $directory
+}
+
+function Get-OwnedGuestRecord([string] $directory, [string] $id, [bool] $createdOnly) {
+    $script:Step = 'record'
+    $record = Read-Record $directory 'guest.json'
+    if ($record.state -cne 'ok' -or -not (Test-GuestRecord $record.value $directory $id) -or
+        ($createdOnly -and $record.value.state -cne 'created')) {
+        Stop-With 'NOT_OWNED' 'record'
+    }
+    return $record.value
+}
+
+function Get-GuestVms([string] $id) {
+    $name = 'mcp-vm-' + $id
+    return @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ceq $name })
+}
+
+function Get-OwnedGuestVm($record) {
+    $script:Step = 'vm'
+    $vm = Find-Vm ([guid]$record.vmId)
+    if ($null -eq $vm -or $vm.Name -cne $record.name) { Stop-With 'NOT_OWNED' 'vm' }
+    return $vm
+}
+
+function Invoke-StartGuest($request) {
+    Assert-GuestRequest $request @('id', 'directory', 'startupTimeoutMs', 'budgetSeconds')
+    $script:Deadline = [DateTime]::UtcNow.AddSeconds([double]$request.budgetSeconds)
+    Assert-GuestEnvironment
+    $directory = Get-ExistingGuestDirectory $request
+    $script:Step = 'lock'
+    $lock = Open-GuestLock ([IO.Path]::GetDirectoryName($directory)) $request.id
+    try {
+        $record = Get-OwnedGuestRecord $directory $request.id $true
+        $script:Step = 'base'
+        $base = [IO.Path]::GetDirectoryName($record.parent)
+        if (-not [IO.File]::Exists($record.parent) -or -not (Test-Credential $base)) {
+            Stop-With 'BASE_REQUIRED' 'base'
+        }
+        $vm = Get-OwnedGuestVm $record
+        $script:Step = 'start'
+        if ($vm.State -ne 'Off' -and $vm.State -ne 'Running') {
+            Stop-With 'NATIVE_FAILED' 'start'
+        }
+        if ($vm.State -eq 'Off') {
+            Start-VM -VM $vm -ErrorAction Stop
+        }
+        $started = [DateTime]::UtcNow
+        $state = Wait-GuestReady $vm $base $started ([double]$request.startupTimeoutMs)
+        $script:Response = @{ ok = $true; code = 'OK'; step = 'probe'; data = @{ state = $state } }
+    } finally {
+        $lock.Dispose()
+    }
+}
+
+function Invoke-StopGuest($request) {
+    Assert-GuestRequest $request @('id', 'directory', 'budgetSeconds')
+    $script:Deadline = [DateTime]::UtcNow.AddSeconds([double]$request.budgetSeconds)
+    Assert-GuestEnvironment
+    $directory = Get-ExistingGuestDirectory $request
+    $script:Step = 'lock'
+    $lock = Open-GuestLock ([IO.Path]::GetDirectoryName($directory)) $request.id
+    try {
+        $record = Get-OwnedGuestRecord $directory $request.id $true
+        $vm = Get-OwnedGuestVm $record
+        $script:Step = 'stop'
+        if (-not (Stop-GuestVm $vm ($script:Deadline - $script:CleanupGrace))) { Stop-With 'NATIVE_FAILED' 'stop' }
+        $script:Response = @{ ok = $true; code = 'OK'; step = 'stop'; data = @{} }
+    } finally {
+        $lock.Dispose()
+    }
+}
+
+function Invoke-GuestStatus($request) {
+    Assert-GuestRequest $request @('id', 'directory')
+    Assert-GuestEnvironment
+    $directory = Get-ExistingGuestDirectory $request
+    $record = Get-OwnedGuestRecord $directory $request.id $false
+    $script:Step = 'vm'
+    $vm = $null
+    if ($null -eq $record.vmId) {
+        $found = @(Get-GuestVms $request.id)
+        if ($found.Count -gt 1) { Stop-With 'NOT_OWNED' 'vm' }
+        if ($found.Count -eq 1) { $vm = $found[0] }
+    } else {
+        $vm = Find-Vm ([guid]$record.vmId)
+        if ($null -ne $vm -and $vm.Name -cne $record.name) { Stop-With 'NOT_OWNED' 'vm' }
+    }
+    $script:Step = 'status'
+    $state = 'absent'
+    $heartbeat = $false
+    if ($null -ne $vm) {
+        $nativeState = ([string]$vm.State).ToLowerInvariant()
+        $state = if (@('running', 'off', 'paused', 'saved', 'starting', 'stopping', 'reset') -ccontains $nativeState) {
+            $nativeState
+        } else {
+            'other'
+        }
+        if ($state -ceq 'running') {
+            try {
+                $service = @(Get-VMIntegrationService -VM $vm -Name 'Heartbeat' -ErrorAction Stop)
+                $heartbeat = $service.Count -eq 1 -and $service[0].PrimaryStatusDescription -ceq 'OK'
+            } catch { $heartbeat = $false }
+        }
+    }
+    $script:Response = @{
+        ok = $true; code = 'OK'; step = 'status'
+        data = @{ record = $record.state; state = $state; created = $record.created; heartbeat = $heartbeat }
+    }
+}
+
+function Invoke-ConnectGuest($request) {
+    Assert-GuestRequest $request @('id', 'directory')
+    Assert-GuestEnvironment
+    $directory = Get-ExistingGuestDirectory $request
+    $script:Step = 'lock'
+    $lock = Open-GuestLock ([IO.Path]::GetDirectoryName($directory)) $request.id
+    try {
+        $record = Get-OwnedGuestRecord $directory $request.id $true
+        $vm = Get-OwnedGuestVm $record
+        $script:Step = 'console'
+        Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\vmconnect.exe') -ArgumentList @('localhost', '-G', $vm.Id.ToString()) -ErrorAction Stop
+        $script:Response = @{ ok = $true; code = 'OK'; step = 'console'; data = @{ console = 'launched' } }
+    } finally {
+        $lock.Dispose()
+    }
+}
+
+function Test-GuestEntries([string] $directory, [string] $id) {
+    $files = @('guest.json', (Get-TempName 'guest.json' $id), 'disk.vhdx')
+    $folder = 'mcp-vm-' + $id
+    foreach ($entry in [IO.Directory]::GetFileSystemEntries($directory)) {
+        $name = [IO.Path]::GetFileName($entry)
+        $attributes = Get-Attributes $entry
+        if ($null -eq $attributes) { return $false }
+        $isDirectory = ($attributes -band [IO.FileAttributes]::Directory) -ne 0
+        if ($name -ceq $folder) {
+            if (-not $isDirectory) { return $false }
+        } elseif ($files -ccontains $name) {
+            if ($isDirectory) { return $false }
+        } else {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Stop-GuestVm($vm, [DateTime] $limit) {
+    if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -eq 'Off') { return $true }
+    if ([DateTime]::UtcNow -ge $limit) { return $false }
+    $gracefulLimit = [DateTime]::UtcNow.AddSeconds(60)
+    if ($limit -lt $gracefulLimit) { $gracefulLimit = $limit }
+    $failed = $false
+    try { $job = Stop-VM -VM $vm -AsJob -ErrorAction Stop } catch { $failed = $true }
+    if (-not $failed) {
+        while ([DateTime]::UtcNow -lt $gracefulLimit) {
+            if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -eq 'Off') { return $true }
+            if ($job.State -eq 'Failed' -or $job.State -eq 'Stopped') { break }
+            Start-Sleep -Seconds 1
+        }
+    }
+    if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -eq 'Off') { return $true }
+    if ([DateTime]::UtcNow -ge $limit) { return $false }
+    $job = Stop-VM -VM $vm -TurnOff -Force -AsJob -ErrorAction Stop
+    while ([DateTime]::UtcNow -lt $limit) {
+        if ((Get-VM -Id $vm.Id -ErrorAction Stop).State -eq 'Off') { return $true }
+        if ($job.State -eq 'Failed' -or $job.State -eq 'Stopped') { return $false }
+        Start-Sleep -Seconds 1
+    }
+    return $false
+}
+
+function Invoke-GuestCleanup([string] $directory, [string] $id, $vmId) {
+    try {
+        $script:Step = 'inspect'
+        if (-not (Test-GuestEntries $directory $id)) { return 'retained' }
+
+        $script:Step = 'vm'
+        $name = 'mcp-vm-' + $id
+        $vm = Resolve-Vm $vmId $name
+        if ($vm -is [string] -and $vm -ceq 'doubt') { return 'retained' }
+        if ($vm -isnot [string]) {
+            if ($vm.State -ne 'Off') {
+                $script:Step = 'stop'
+                if (-not (Stop-GuestVm $vm ($script:Deadline - $script:CleanupGrace))) { return 'retained' }
+            }
+            $script:Step = 'vm'
+            $current = Find-Vm ([guid]$vm.Id)
+            if ($null -ne $current) {
+                if ($current.Name -cne $name -or $current.State -ne 'Off') { return 'retained' }
+                $current | Remove-VM -Force -ErrorAction Stop
+                if ($null -ne (Find-Vm ([guid]$vm.Id))) { return 'retained' }
+            }
+        }
+
+        $script:Step = 'files'
+        $disk = Join-Path $directory 'disk.vhdx'
+        $attributes = Get-Attributes $disk
+        if ($null -ne $attributes) {
+            if (($attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+                [IO.File]::SetAttributes($disk, ($attributes -band (-bnot [IO.FileAttributes]::ReadOnly)))
+            }
+            [IO.File]::Delete($disk)
+        }
+        [IO.File]::Delete((Join-Path $directory (Get-TempName 'guest.json' $id)))
+        if (-not (Remove-BuilderDirectory (Join-Path $directory $name))) { return 'retained' }
+        $remaining = @([IO.Directory]::GetFileSystemEntries($directory))
+        if ($remaining.Count -ne 1 -or [IO.Path]::GetFileName($remaining[0]) -cne 'guest.json') {
+            return 'retained'
+        }
+        [IO.File]::Delete((Join-Path $directory 'guest.json'))
+        [IO.Directory]::Delete($directory)
+        if ($null -ne (Get-Attributes $directory)) { return 'retained' }
+        return 'removed'
+    } catch {
+        return 'retained'
+    }
+}
+
+function Invoke-DestroyGuest($request) {
+    Assert-GuestRequest $request @('id', 'directory', 'budgetSeconds')
+    $script:Deadline = [DateTime]::UtcNow.AddSeconds([double]$request.budgetSeconds)
+    Assert-GuestEnvironment
+    $directory = Get-ExistingGuestDirectory $request
+    $script:Step = 'lock'
+    $lock = Open-GuestLock ([IO.Path]::GetDirectoryName($directory)) $request.id
+    try {
+        $record = Get-OwnedGuestRecord $directory $request.id $false
+        $outcome = Invoke-GuestCleanup $directory $request.id $record.vmId
+        if ($outcome -cne 'removed') { Stop-With 'NATIVE_FAILED' $script:Step @{ outcome = 'retained' } }
+        $script:Response = @{ ok = $true; code = 'OK'; step = 'removed'; data = @{} }
+    } finally {
+        $lock.Dispose()
+    }
+}
+
+function Invoke-ReconcileGuest($request) {
+    Assert-GuestRequest $request @('id', 'directory', 'budgetSeconds')
+    $script:Deadline = [DateTime]::UtcNow.AddSeconds([double]$request.budgetSeconds)
+    $script:Step = 'directory'
+    $directory = Assert-GuestDirectory $request.directory $request.id
+    $outcome = 'retained'
+    try { $attributes = Get-Attributes $directory } catch {
+        $script:Response = @{ ok = $true; code = 'OK'; step = 'reconcile'; data = @{ outcome = $outcome } }
+        return
+    }
+    if ($null -eq $attributes) {
+        try {
+            if (@(Get-GuestVms $request.id).Count -eq 0) { $outcome = 'removed' }
+        } catch { $null = $_ }
+        $script:Response = @{ ok = $true; code = 'OK'; step = 'reconcile'; data = @{ outcome = $outcome } }
+        return
+    }
+    if (($attributes -band [IO.FileAttributes]::Directory) -eq 0) {
+        $script:Response = @{ ok = $true; code = 'OK'; step = 'reconcile'; data = @{ outcome = $outcome } }
+        return
+    }
+    $script:Step = 'lock'
+    try {
+        $lock = Open-GuestLock ([IO.Path]::GetDirectoryName($directory)) $request.id
+    } catch {
+        $thrown = $_.TargetObject
+        if ($thrown -is [hashtable] -and $thrown.ContainsKey('mcpCode') -and $thrown.mcpCode -ceq 'BUSY') { throw }
+        $script:Response = @{ ok = $true; code = 'OK'; step = 'reconcile'; data = @{ outcome = $outcome } }
+        return
+    }
+    try {
+        $script:Step = 'reconcile'
+        try {
+            $record = Read-Record $directory 'guest.json'
+            if ($record.state -ceq 'ok' -and (Test-GuestRecord $record.value $directory $request.id)) {
+                if ($record.value.state -ceq 'created') {
+                    $vm = Resolve-Vm $record.value.vmId $record.value.name
+                    if ($vm -isnot [string] -and [IO.File]::Exists((Join-Path $directory 'disk.vhdx')) -and
+                        (Test-GuestEntries $directory $request.id)) { $outcome = 'committed' }
+                } else {
+                    $outcome = Invoke-GuestCleanup $directory $request.id $record.value.vmId
+                }
+            } elseif ($record.state -ceq 'absent') {
+                $tempName = Get-TempName 'guest.json' $request.id
+                $entries = @([IO.Directory]::GetFileSystemEntries($directory))
+                $allowed = $true
+                foreach ($entry in $entries) {
+                    $entryAttributes = Get-Attributes $entry
+                    if ([IO.Path]::GetFileName($entry) -cne $tempName -or $null -eq $entryAttributes -or
+                        ($entryAttributes -band [IO.FileAttributes]::Directory) -ne 0) {
+                        $allowed = $false
+                        break
+                    }
+                }
+                if ($allowed -and @(Get-GuestVms $request.id).Count -eq 0) {
+                    [IO.File]::Delete((Join-Path $directory $tempName))
+                    [IO.Directory]::Delete($directory)
+                    if ($null -eq (Get-Attributes $directory)) { $outcome = 'removed' }
+                }
+            }
+        } catch { $outcome = 'retained' }
+        $script:Response = @{ ok = $true; code = 'OK'; step = 'reconcile'; data = @{ outcome = $outcome } }
+    } finally {
+        try { $lock.Dispose() } catch {
+            $script:Response = @{ ok = $true; code = 'OK'; step = 'reconcile'; data = @{ outcome = 'retained' } }
+        }
+    }
+}
+
 function Invoke-Main {
     try {
         $request = Read-Request
@@ -1042,6 +1576,13 @@ function Invoke-Main {
             'preflight' { Invoke-Preflight $request }
             'prepare' { Invoke-Prepare $request }
             'reconcile' { Invoke-ReconcileOperation $request }
+            'create' { Invoke-CreateGuest $request }
+            'start' { Invoke-StartGuest $request }
+            'stop' { Invoke-StopGuest $request }
+            'status' { Invoke-GuestStatus $request }
+            'connect' { Invoke-ConnectGuest $request }
+            'destroy' { Invoke-DestroyGuest $request }
+            'reconcile-guest' { Invoke-ReconcileGuest $request }
         }
     } catch {
         $thrown = $_.TargetObject

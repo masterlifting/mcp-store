@@ -1,25 +1,31 @@
 # Mcp.Vm producer
 
 `vm/` owns the stdio MCP producer for owned virtual-machine guests and its
-distribution. Windows Sandbox is the supported guest provider. Hyper-V supports
-`preflight` and `prepare` only.
+distribution. It supports Windows Sandbox and Hyper-V guests.
 
 ## Tools
 
 `preflight` lists owned Sandbox guests and provider availability. `create`, `start`,
 `execute`, `status`, `connect`, `stop`, and `destroy` manage owned Sandbox guests.
-Only `create` among guest lifecycle tools accepts a provider selector; `create` with provider `hyper-v` returns
-`UNSUPPORTED`. The other guest tools take no provider.
-Windows Sandbox guests cannot restart after stopping.
+Hyper-V supports `preflight`, `prepare`, `create`, `start`, `status`, `connect`,
+`stop`, and `destroy`. Hyper-V `execute` returns `UNSUPPORTED`. Only `create`
+among guest lifecycle tools accepts a provider selector; the other guest tools
+route by guest ID. Windows Sandbox guests cannot restart after stopping.
 
 `preflight` without a provider reports Sandbox only. With provider `hyper-v` it
 reports whether the Hyper-V module, the `vmms` service and `Get-VMHost` work for
 the current user (reason `module`, `service`, `host` or `membership`), and the
 default base state (`absent`, `ready`, `incomplete`, `damaged`), its created date
-and credential presence. It never returns values. When `Get-VMHost` fails and the
+and credential presence. Its `owned` array contains up to 64 valid guest records
+as `{id, state, created}`, newest first. The list is read from disk even when
+Hyper-V is unavailable; invalid records and other entries are excluded.
+It never returns credential values. When `Get-VMHost` fails and the
 user is not in Hyper-V Administrators, it reports `membership`; the server never elevates.
+The Hyper-V result has `providers.hyper-v` with `available`, optional `reason`
+and `base` (`state`, `created`, `credential`, `path`), plus the `owned` array.
 
-`prepare` builds a Windows 11 Pro base or reuses a ready base (`reused: true`).
+`prepare` builds a Windows 11 Pro base or reuses a ready base. Its result is
+`{base, reused, durationMs}`; `reused: true` identifies a ready base.
 `path` is the base directory (default `%LOCALAPPDATA%\Mcp.Vm\hyper-v\base`).
 `iso` is an optional drive-letter absolute `.iso` path and `workPath` is an
 optional work directory for attempt files; both are required to build a base.
@@ -67,15 +73,97 @@ file stays. Otherwise cleanup removes only the attempt files and fixed base file
 recorded by the procedure, and removes the journal last. An earlier attempt's
 work directory is recorded in its journal.
 
+## Hyper-V guests
+
+Guests live under `%LOCALAPPDATA%\Mcp.Vm\hyper-v\guests\<id>` (a GUID). The
+directory contains `guest.json`, `disk.vhdx`, configuration folder `mcp-vm-<id>`
+and transient `guest.json.<id>.tmp`. The writer holds `<guest root>\<id>.lock`
+outside the directory with exclusive access and delete-on-close.
+
+`guest.json` holds identity, state, base path and `vmId`. The id is null until
+the VM exists and required when created; a missing key is not owned. Tools
+never return the generated credential.
+
+`create` accepts `provider: hyper-v`, optional `base` (default
+`%LOCALAPPDATA%\Mcp.Vm\hyper-v\base`) and `startupTimeoutMs` from 10000 to
+600000 (default 120000). Base must be a normalized drive-letter absolute
+directory path, at most 160 characters, without a trailing separator or overlap
+with the guest directory. It must be ready with a usable credential, or
+`create` returns `BASE_REQUIRED`.
+
+Create writes a pending record, creates the disk and VM, saves `vmId` immediately,
+configures the VM, commits `created`, starts it and probes readiness.
+The Generation 2 VM has 4 GB static memory, 2 vCPUs, no network or vTPM,
+disabled checkpoints and Secure Boot with the `MicrosoftWindows` template.
+`created` means VM and disk exist and are configured, irrespective of running
+state or readiness. Create returns `{id, state: ready|unknown}`.
+
+The create and start probe checks VM state by id and tries PowerShell Direct
+with the base credential in the child. The limit is the earlier of start time
+plus `startupTimeoutMs` and the operation deadline minus 20 seconds of cleanup
+grace. Session success before the limit gives `ready`; Running at the limit
+gives `unknown`.
+Leaving Running first gives `NATIVE_FAILED` at `probe`. Each child has one
+absolute deadline; the host kills its process tree if a native call blocks past it.
+
+- `start` starts Off or probes Running; other states fail. A missing parent disk
+  or unusable credential gives `BASE_REQUIRED`. It accepts the same timeout
+  range and returns `{id, state: ready|unknown}`.
+- `stop` waits up to 60 seconds for graceful shutdown, then uses `TurnOff`,
+  within the 120-second budget minus cleanup grace. It succeeds only when Off
+  is confirmed, retains the disk and record, and returns `{id, running: false}`.
+- `status` returns `{id, provider: "hyper-v", created, record, state, heartbeat}`.
+  State is `running`, `off`, `paused`, `saved`, `starting`, `stopping`, `reset`,
+  `other` or `absent`. Heartbeat is true only when Running and the Heartbeat
+  integration service reports `OK`.
+- `connect` launches `vmconnect.exe localhost -G <vmId>` and returns
+  `{id, console: "launched"}`. It neither proves login nor changes the record;
+  `startupTimeoutMs` is ignored.
+- `destroy` accepts pending or created records, returning `{id, removed: true}`;
+  a missing parent disk does not block destruction.
+
+Start, stop and connect require a created record and its VM id with exact name
+`mcp-vm-<id>`; a missing VM or different name is `NOT_OWNED`. Status also accepts
+pending: a missing recorded VM is `absent`; with null id, exact-name lookup
+returns `absent` for none or `NOT_OWNED` for several. Listing failure is
+`NATIVE_FAILED`. Unowned VMs are never changed. Path checks are lexical, without
+VM configuration path or disk-set checks. Routing uses the provider with the
+record; records in both roots give `NATIVE_FAILED`, `guest record is ambiguous`.
+Guests are not stopped at server exit.
+
+Destroy and pending cleanup check fixed
+entries, resolve by id and exact name (or unique exact name for null id), stop
+using the same routine, remove and confirm the VM gone by id before file changes.
+An absent VM is allowed; doubt retains everything. Remove fixed files and empty
+configuration folders, `guest.json` last, then the empty directory.
+
+After a native create failure, invalid response or interruption, the server
+runs `reconcile-guest` after confirmed child exit, within 60 seconds. `committed`
+means the created record, matching VM and disk exist with only fixed entries,
+not readiness; use status,
+start or connect. `removed` means cleanup succeeded; for `retained`, inspect VM
+`mcp-vm-<id>` and the directory. Recovery can be busy or unknown. If exit cannot
+be confirmed after killing the child process tree, no recovery runs; the error
+gives the guest id and operator action. Validation errors and a held guest lock
+return without reconciliation.
+
+`BASE_REQUIRED`: `the Hyper-V base is missing or not ready`; lock `BUSY`:
+`another operation holds the guest`; `NOT_OWNED`: `guest is not owned`;
+stop failure: `guest stop was not confirmed`. Destroy failures report guest id,
+retained disposition and operator action. Raw native errors and credentials are not returned.
+
 ## Limitations
 
-Hyper-V `create`, `start`, `execute`, `status`, `connect`, `stop` and `destroy` are
-not supported yet. `prepare` is not release-qualified. Its build flow has not
-been exercised on a host, including the `LabConfig` bypass used when no virtual
-TPM is available. Guest
-networking is disabled. The server stops guests it created at session end;
-if the server is hard-killed, those guests can remain running until stopped or
-destroyed. `preflight` lists owned IDs. Guest output uses the guest code page.
+Hyper-V `execute` is unsupported. Hyper-V `prepare` and guest lifecycle
+operations require manual qualification on a Hyper-V host, including the
+`LabConfig` bypass used when no virtual TPM is available. No release
+qualification is claimed. Console connect does not establish a login.
+Deletion is not forensic erasure.
+
+Sandbox guest networking is disabled. The server stops Sandbox guests it created
+at session end; if the server is hard-killed, those guests can remain running
+until stopped or destroyed. Sandbox `preflight` lists owned IDs. Guest output
+uses the guest code page.
 Input files are read with the producer's user rights without secret filtering.
 If `wsb start` returns an unreadable or different ID, a guest started under
 another ID is not owned and can remain running until the operator runs `wsb stop`.

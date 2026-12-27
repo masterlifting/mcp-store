@@ -29,6 +29,8 @@ module Sandbox =
         let record = {| Provider = Vm.providerName guest.Provider; Id = guest.Id; Created = guest.Created; Connected = guest.Connected |}
         File.WriteAllText(recordPath guest.Id, JsonSerializer.Serialize(record, jsonOptions))
 
+    let recordExists id = File.Exists(recordPath id)
+
     let readRecord id =
         try
             let text = File.ReadAllText(recordPath id)
