@@ -5,6 +5,7 @@ open System.IO
 open System.Runtime.InteropServices
 open System.Security.Cryptography
 open System.Text
+open System.Text.Encodings.Web
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Text.RegularExpressions
@@ -2798,9 +2799,8 @@ module private Dto =
         writer.WriteEndArray()
         writer.WriteEndObject()
 
-    let toJson (dto: TaskDto) =
+    let private writeJson (options: JsonWriterOptions) (dto: TaskDto) =
         use stream = new MemoryStream()
-        let options = JsonWriterOptions(Indented = true)
         use writer = new Utf8JsonWriter(stream, options)
         writer.WriteStartObject()
         writeString writer "id" dto.Id
@@ -3003,6 +3003,12 @@ module private Dto =
         writer.WriteEndObject()
         writer.Flush()
         Encoding.UTF8.GetString(stream.ToArray())
+
+    let toCanonicalJson dto =
+        writeJson (JsonWriterOptions(Indented = true)) dto
+
+    let toJson dto =
+        writeJson (JsonWriterOptions(Indented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping)) dto
 
     let private properties (element: JsonElement) =
         let values = element.EnumerateObject() |> Seq.toList
@@ -7561,7 +7567,7 @@ let private trustedBinding
     (target: DecisionTarget)
     (additions: Guard list)
     =
-    let snapshot (model: TaskModel) = model |> Dto.fromDomain |> Dto.toJson
+    let snapshot (model: TaskModel) = model |> Dto.fromDomain |> Dto.toCanonicalJson
 
     let profileParts =
         profiles
@@ -7721,7 +7727,7 @@ let resolveWorkItemOwner (task: TaskModel) (workItemIdText: string) : Result<Wor
                     $"WorkItem '{workItemIdText}' has no effective owner; assign or inherit an owner before projecting an Assignment"
             )
 
-let serialize task = task |> Dto.fromDomain |> Dto.toJson
+let serialize task = task |> Dto.fromDomain |> Dto.toCanonicalJson
 
 // Pure deserialization validates against the built-in general profile only.
 let deserialize json =
