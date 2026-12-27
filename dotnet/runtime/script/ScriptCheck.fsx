@@ -1,7 +1,7 @@
 // role: entrypoint/command
 // JSON v1: version, target, outcome, reason, closure, diagnostics; diagnostic fields are severity, code, file, range, message, messageTruncated.
 // Inconclusive reasons: invalid-input, outside-workspace, missing-file, invalid-file, reparse-point, source-limit, graph-limit,
-// load-cycle, unsupported-load, reference-directive, include-directive, unsupported-directive, editing-conditional,
+// load-cycle, repeated-load, unsupported-load, reference-directive, include-directive, unsupported-directive, editing-conditional,
 // sdk-reference, invalid-options, diagnostic-limit, module-name-conflict, io-error; checked results have null reason.
 // Bounds: 128 files, depth 32, 256 load edges, 1 MiB per file, 4 MiB total, 4096 diagnostics, 4096 message characters,
 // 16 MiB serialized result; a larger checked result becomes inconclusive diagnostic-limit.
@@ -38,9 +38,12 @@ let contained (root: string) (path: string) =
 let relative root path = Path.GetRelativePath(root, path).Replace('\\', '/')
 
 let discoverClosure (checker: FSharpChecker) (workspace: string) (target: string) = async {
-    let visited = HashSet<string>(comparer)
+    let unique = HashSet<string>(comparer)
+    let emitted = HashSet<string>(comparer)
     let active = HashSet<string>(comparer)
     let ordered = ResizeArray<string>()
+    let mutable seen = HashSet<string>(comparer)
+    let mutable registered = HashSet<string>(comparer)
     let mutable bytes = 0L
     let mutable edges = 0
     let parsing, _ = checker.GetParsingOptionsFromCommandLineArgs([ "--define:INTERACTIVE" ], isInteractive = true)
@@ -79,8 +82,9 @@ let discoverClosure (checker: FSharpChecker) (workspace: string) (target: string
 
     let rec visit depth file = async {
         if active.Contains file then return Error "load-cycle"
-        elif visited.Contains file then return Ok ()
-        elif depth > maxDepth || visited.Count + active.Count >= maxFiles then return Error "graph-limit"
+        elif seen.Contains file then return Ok ()
+        elif emitted.Contains file then return Error "repeated-load"
+        elif depth > maxDepth || (not (unique.Contains file) && unique.Count >= maxFiles) then return Error "graph-limit"
         else
             match validatePath file with
             | Error reason -> return Error reason
@@ -89,6 +93,8 @@ let discoverClosure (checker: FSharpChecker) (workspace: string) (target: string
                 if length > maxFileBytes || bytes + length > maxTotalBytes then return Error "source-limit"
                 else
                     bytes <- bytes + length
+                    unique.Add file |> ignore
+                    seen.Add file |> ignore
                     active.Add file |> ignore
                     let source = File.ReadAllText file
                     let! parsed = checker.ParseFile(file, SourceText.ofString source, { parsing with SourceFiles = [| file |] })
@@ -107,11 +113,13 @@ let discoverClosure (checker: FSharpChecker) (workspace: string) (target: string
                         else
                             found <- [ for SynModuleOrNamespace(decls = declarations) in modules do yield! directives declarations ]
                     | _ -> problem <- Some "invalid-file"
+                    let loads = ResizeArray<string list>()
                     for name, args in found do
                         if problem.IsNone then
                             match name with
                             | "load" ->
                                 if List.isEmpty args then problem <- Some "unsupported-load"
+                                let paths = ResizeArray<string>()
                                 for arg in args do
                                     if problem.IsNone then
                                         match arg with
@@ -120,18 +128,37 @@ let discoverClosure (checker: FSharpChecker) (workspace: string) (target: string
                                             if edges > maxEdges then problem <- Some "graph-limit"
                                             else
                                                 let child = Path.GetFullPath(Path.Combine(Path.GetDirectoryName file, path))
-                                                let! result = visit (depth + 1) child
-                                                match result with Error reason -> problem <- Some reason | Ok () -> ()
+                                                paths.Add child
                                         | _ -> problem <- Some "unsupported-load"
+                                loads.Add(List.ofSeq paths)
                             | "nowarn" | "warnon" -> ()
                             | "r" | "reference" -> problem <- Some "reference-directive"
                             | "I" -> problem <- Some "include-directive"
                             | _ -> problem <- Some "unsupported-directive"
+                    if file = target then
+                        for paths in loads do
+                            if problem.IsNone then
+                                seen <- HashSet<string>(comparer)
+                                registered <- HashSet<string>(comparer)
+                                for child in paths do
+                                    if problem.IsNone then
+                                        let! result = visit (depth + 1) child
+                                        match result with Error reason -> problem <- Some reason | Ok () -> ()
+                                if problem.IsNone then
+                                    for item in seen do emitted.Add item |> ignore
+                    else
+                        let children = ResizeArray<string>()
+                        for paths in loads do
+                            for child in paths do
+                                if registered.Add child then children.Add child
+                        for child in children do
+                            if problem.IsNone then
+                                let! result = visit (depth + 1) child
+                                match result with Error reason -> problem <- Some reason | Ok () -> ()
                     active.Remove file |> ignore
                     match problem with
                     | Some reason -> return Error reason
                     | None ->
-                        visited.Add file |> ignore
                         ordered.Add file
                         return Ok ()
     }

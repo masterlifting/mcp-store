@@ -362,7 +362,7 @@ module private McpHost =
                       }))
           McpAdapter.tool<AnalyzeArguments>
               "analyze"
-              "Run a fresh non-incremental dotnet build of a project, solution or .cs file-based app and return structured compiler and analyzer diagnostics with coverage and a verdict. An .fsx target is type-checked with its in-workspace #load closure by the SDK F# compiler service, without building or executing it. With checks [\"format\"] it reports formatting violations without writing sources: dotnet format for C#/VB and Fantomas for F# sources."
+              "Run a fresh non-incremental dotnet build of a project, solution or .cs file-based app and return structured compiler and analyzer diagnostics with coverage and a verdict. An .fsx target is type-checked with its in-workspace #load closure by the SDK F# compiler service, without building or executing it; loaded files are checked in F# Interactive #load order, a file evaluated in more than one #load submission gives inconclusive, and the target's declarations are checked after all loaded files. With checks [\"format\"] it reports formatting violations without writing sources: dotnet format for C#/VB and Fantomas for F# sources."
               analyzeSchema
               (fun arguments cancellationToken ->
                   guarded (fun () ->

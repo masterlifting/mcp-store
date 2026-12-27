@@ -155,6 +155,11 @@ The closure is bounded to 128 files, load depth 32, 256 load edges, 1 MiB per
 file, and 4 MiB total source. The result is bounded to 4096 diagnostics and
 16 MiB.
 
+Each target `#load` directive forms a submission containing all its path
+arguments. Loaded files are checked in submission order, with dependencies
+ordered within each submission, followed by the target. A file that F#
+Interactive would evaluate in more than one submission yields `inconclusive`.
+
 Coverage has one entry per closure file, with the entry script first and
 `targetFramework` null; checked files are `observed`. A valid worker-reported
 inconclusive result has one `unknown` entry for the target; worker failure,
@@ -165,10 +170,11 @@ file and location.
 
 FCS checks the closure as one compilation, so closure files or modules with the
 same name yield `inconclusive`, even in different directories. F# Interactive
-stops at the first failing interaction, whereas analyze reports all of them. A
-script that declares a top-level `module` can check without errors although F#
-Interactive cannot execute it, so a checked verdict does not mean the script
-runs.
+stops at the first failing interaction, whereas analyze reports all of them. The
+target's declarations are checked after all loaded files, not interleaved with
+its `#load` directives. A script that declares a top-level `module` can check
+without errors although F# Interactive cannot execute it, so a checked verdict
+does not mean the script runs.
 
 Inconclusive script reasons are:
 
@@ -182,6 +188,7 @@ Inconclusive script reasons are:
 | `script source limit exceeded` |
 | `script dependency graph limit exceeded` |
 | `script dependency cycle detected` |
+| `script file is evaluated in more than one submission` |
 | `script load directive is unsupported` |
 | `script reference directive is unsupported` |
 | `script include directive is unsupported` |
