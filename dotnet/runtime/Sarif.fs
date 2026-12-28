@@ -58,9 +58,9 @@ module Sarif =
         let startColumn = number "startColumn"
         let severity =
             match property "level" entry |> Option.map text with
-            | None | Some "warning" -> WarningDiagnostic
+            | Some "warning" -> WarningDiagnostic
             | Some "error" -> ErrorDiagnostic
-            | Some _ -> UnclassifiedDiagnostic
+            | _ -> UnclassifiedDiagnostic
         { Checker = FindingChecker.Analyzers
           Severity = severity
           Code = Some(entry.GetProperty("ruleId") |> text)
@@ -102,12 +102,16 @@ module Sarif =
                         | Some value when value.ValueKind <> JsonValueKind.Array -> raise (FormatException())
                         | _ -> ()
                 let successful =
-                    runs |> List.tryHead
-                    |> Option.bind (property "invocations")
-                    |> Option.bind first
-                    |> Option.bind (property "executionSuccessful")
-                    |> Option.map (fun value -> value.GetBoolean())
-                    |> Option.defaultValue true
+                    [ for run in runs do
+                        match property "invocations" run with
+                        | Some invocations ->
+                            for invocation in invocations.EnumerateArray() do
+                                yield
+                                    property "executionSuccessful" invocation
+                                    |> Option.map (fun value -> value.GetBoolean())
+                                    |> Option.defaultValue true
+                        | None -> () ]
+                    |> List.forall id
                 let findings =
                     [ for run in runs do
                         match property "results" run with

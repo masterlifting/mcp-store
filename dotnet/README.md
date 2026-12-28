@@ -226,11 +226,15 @@ including the workspace root, contains any of `* ? [ ] { }` is rejected with
 The CLI performs a design-time build and may restore packages. Analyzers execute
 as code from the workspace. The CLI loads only `*Analyzer*.dll` files and silently
 skips unloadable DLLs. Containment validates the analyzer directory and its
-ancestors, not each DLL. Multi-target projects are rejected when the project file
-itself declares a non-empty `TargetFrameworks`; values from imports are not detected.
+ancestors, not each DLL. A project is rejected when the project file itself
+declares a non-empty `TargetFrameworks`. `Directory.Build.props`, imported props
+and conditions are not evaluated, so an effectively multi-target project can pass
+and its findings have no per-framework attribution.
 The SARIF report is limited to 16 MiB. Coverage has one project entry, observed
-only for a valid complete report. Findings include `analyzers` checker and may
-have `unclassified` severity; error and warning counts exclude that severity.
+only for a valid complete report. Findings include the `analyzers` checker.
+SARIF level `error` maps to error and `warning` maps to warning; an absent level
+or any other value maps to `unclassified`. Error and warning counts exclude
+unclassified findings.
 
 Inconclusive reasons include:
 
