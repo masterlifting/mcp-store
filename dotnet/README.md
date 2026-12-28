@@ -158,7 +158,12 @@ file, and 4 MiB total source. The result is bounded to 4096 diagnostics and
 Each target `#load` directive forms a submission containing all its path
 arguments. Loaded files are checked in submission order, with dependencies
 ordered within each submission, followed by the target. A file that F#
-Interactive would evaluate in more than one submission yields `inconclusive`.
+Interactive would evaluate in more than one submission yields `inconclusive`
+and identifies the repeated workspace-relative file. When reusable scripts
+share a transitive dependency, load them in one directive in dependency order,
+for example `#load "Producer.fsx" "Consumer.fsx"`. Keep each reusable script's
+own direct `#load` dependencies; separate entrypoint directives can create
+incompatible type identities.
 
 Coverage has one entry per closure file, with the entry script first and
 `targetFramework` null; checked files are `observed`. A valid worker-reported
@@ -188,7 +193,7 @@ Inconclusive script reasons are:
 | `script source limit exceeded` |
 | `script dependency graph limit exceeded` |
 | `script dependency cycle detected` |
-| `script file is evaluated in more than one submission` |
+| `script file is evaluated in more than one submission: <file>` |
 | `script load directive is unsupported` |
 | `script reference directive is unsupported` |
 | `script include directive is unsupported` |
