@@ -226,7 +226,15 @@ module Invocation =
                     Ok()
             let! authorized =
                 if isFormat then PathAuthorization.authorizeFormat workspaceRoot options.Target
-                else PathAuthorization.authorize VerificationOperation.Analyze workspaceRoot options.Target
+                else
+                    let authorization = PathAuthorization.authorize VerificationOperation.Analyze workspaceRoot options.Target
+                    match authorization, isAnalyzers, options.Target with
+                    | Error(UnauthorizedPath "target file does not exist"), true, Some target ->
+                        match PathAuthorization.validateWorkspace workspaceRoot with
+                        | Ok root when PathAuthorization.validateWorkspaceDirectory root target ->
+                            Error(InvalidInput "analyzers requires one .fsproj target")
+                        | _ -> authorization
+                    | _ -> authorization
             do!
                 match isAnalyzers, authorized.Target with
                 | true, Some target -> validateAnalyzerProject target

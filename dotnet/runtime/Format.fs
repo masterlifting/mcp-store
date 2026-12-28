@@ -192,7 +192,7 @@ module Format =
         | :? IOException
         | :? UnauthorizedAccessException -> false
 
-    // dotnet tool run never downloads; it resolves only from a manifest, so the manifest decides whether a launch is meaningful.
+    // The producer never installs or restores tools and launches only commands declared in the workspace manifest; an undeclared command is inconclusive.
     let toolDeclared (root: string) commandName =
         [ ".config/dotnet-tools.json"; "dotnet-tools.json" ] |> List.exists (declares root commandName)
 

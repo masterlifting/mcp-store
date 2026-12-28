@@ -94,6 +94,13 @@ module Sarif =
                 let rootElement = document.RootElement
                 if (rootElement.GetProperty("version") |> text) <> "2.1.0" then raise (FormatException())
                 let runs = rootElement.GetProperty("runs").EnumerateArray() |> Seq.toList
+                if runs.IsEmpty then raise (FormatException())
+                for run in runs do
+                    run.GetProperty("tool").GetProperty("driver").GetProperty("name") |> text |> ignore
+                    for name in [ "results"; "invocations" ] do
+                        match property name run with
+                        | Some value when value.ValueKind <> JsonValueKind.Array -> raise (FormatException())
+                        | _ -> ()
                 let successful =
                     runs |> List.tryHead
                     |> Option.bind (property "invocations")

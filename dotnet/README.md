@@ -218,6 +218,7 @@ when supplied. The equivalent command, run from the workspace root, is:
 dotnet tool run fsharp-analyzers --project <abs .fsproj> --analyzers-path <abs dir> --fail-on-type-errors --report <file.sarif> [--configuration <c>]
 ```
 
+`dotnet tool run` may restore the declared tool package from configured NuGet feeds on first use.
 The CLI performs a design-time build and may restore packages. Analyzers execute
 as code from the workspace. The CLI loads only `*Analyzer*.dll` files and silently
 skips unloadable DLLs. Containment validates the analyzer directory and its
