@@ -350,7 +350,8 @@ Review Evidence is ordinary Evidence: it is added, verified, superseded and
 attached like any other Evidence. Evidence guards constrain it through the
 stated `kind`, `minimumCount`, `producerRole` and `independent` fields. The
 separate [change tracking](#change-tracking) inventory records reviewed Git
-identities; it neither certifies Evidence nor gates completion.
+identities; it does not certify Evidence, and its
+[completion coverage](#change-tracking) can block guarded completion.
 For inventory replies, review scopes are `review`, `guardian`, `validator`, and
 evidence kinds ending in `-review`.
 
