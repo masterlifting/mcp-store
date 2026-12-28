@@ -766,6 +766,7 @@ type DotnetService(
                                         return result
                                 | Ok invocation when options.Checks = Some [ "analyzers" ] ->
                                     let project = (AuthorizedInvocation.target invocation).Value
+                                    let isAnalyzerScript = String.Equals(Path.GetExtension project, ".fsx", StringComparison.OrdinalIgnoreCase)
                                     let projectKey = PathAuthorization.relativePath root project
                                     let entry state = [{ Project = projectKey; TargetFramework = None; State = state }]
                                     let evidence findings state reason =
@@ -793,12 +794,12 @@ type DotnetService(
                                         return Error(ArtifactFailure "analyzers report path is not fresh")
                                     else
                                         let arguments =
-                                            [ yield! [ "tool"; "run"; "fsharp-analyzers"; "--project"; project
+                                            [ yield! [ "tool"; "run"; "fsharp-analyzers"; (if isAnalyzerScript then "--script" else "--project"); project
                                                        "--analyzers-path"; (AuthorizedInvocation.analyzersPath invocation).Value
                                                        "--fail-on-type-errors"; "--report"; report ]
-                                              match options.Configuration with
-                                              | Some configuration -> yield! [ "--configuration"; configuration ]
-                                              | None -> () ]
+                                              match isAnalyzerScript, options.Configuration with
+                                              | false, Some configuration -> yield! [ "--configuration"; configuration ]
+                                              | _ -> () ]
                                         let launch = AuthorizedInvocation.withArguments arguments invocation
                                         match AuthorizedInvocation.revalidate launch with
                                         | Error error -> return Error error
@@ -830,9 +831,9 @@ type DotnetService(
                                                                 | -1 -> "no analyzer DLLs found"
                                                                 | -3 -> "analyzer assemblies could not be loaded"
                                                                 | 18 -> "analyzer FSharp.Core version mismatch"
-                                                                | -5 -> "project type check failed"
+                                                                | -5 -> if isAnalyzerScript then "script type check failed" else "project type check failed"
                                                                 | -4 -> "analysis aborted"
-                                                                | 10 -> "project could not be loaded"
+                                                                | 10 -> if isAnalyzerScript then "script could not be loaded" else "project could not be loaded"
                                                                 | _ -> $"fsharp-analyzers exited with code {code}"
                                                             [], CoverageState.Unknown, Some reason
                                                 let analysis = evidence findings state reason

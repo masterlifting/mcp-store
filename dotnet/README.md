@@ -207,31 +207,40 @@ Inconclusive script reasons are:
 
 ### F# analyzers
 
-`checks: ["analyzers"]` opts in to checking one workspace-relative `.fsproj`.
+`checks: ["analyzers"]` opts in to checking one workspace-relative `.fsproj` or `.fsx`.
 Supply `analyzersPath` as an existing workspace-relative directory; it is rejected
 for other checks. The workspace tool manifest supplies the `fsharp-analyzers` CLI
-pin, and the workspace supplies the analyzer DLLs. The tool is not installed or
-restored by the server. `noRestore` is rejected; `configuration` is passed only
-when supplied. The equivalent command, run from the workspace root, is:
+pin, and the workspace supplies the analyzer DLLs. The server does not install
+tools; `dotnet tool run` may restore the declared tool from configured feeds.
+`noRestore` is rejected; `configuration` is rejected for scripts and passed for
+projects only when supplied. The equivalent commands, run from the workspace root, are:
 
 ```text
 dotnet tool run fsharp-analyzers --project <abs .fsproj> --analyzers-path <abs dir> --fail-on-type-errors --report <file.sarif> [--configuration <c>]
+dotnet tool run fsharp-analyzers --script <abs .fsx> --analyzers-path <abs dir> --fail-on-type-errors --report <file.sarif>
 ```
 
-The CLI treats `--project` paths as glob patterns. A target whose absolute path,
+The CLI treats `--project` and `--script` paths as glob patterns. A target whose absolute path,
 including the workspace root, contains any of `* ? [ ] { }` is rejected with
 `InvalidInput`. `--analyzers-path` is a literal directory and is not affected.
 
-`dotnet tool run` may restore the declared tool package from configured NuGet feeds on first use.
-The CLI performs a design-time build and may restore packages. Analyzers execute
-as code from the workspace. The CLI loads only `*Analyzer*.dll` files and silently
+The CLI performs a design-time build for projects and may restore packages. Scripts
+are compiled by the CLI, not design-time built. The default diagnostics script
+closure policy does not apply to the analyzers route. The F# dependency manager
+resolves `#r "nuget: ..."` using user-profile caches (`~/.packagemanagement` and
+NuGet packages) and may restore from configured feeds on a cache miss. The CLI
+also analyzes the generated dependency-manager `.fsx` in that cache; findings
+there have `file: null`. Analyzer DLLs execute as code from the workspace.
+The CLI loads only `*Analyzer*.dll` files and silently
 skips unloadable DLLs. Containment validates the analyzer directory and its
 ancestors, not each DLL. A project is rejected when the project file itself
 declares a non-empty `TargetFrameworks`. `Directory.Build.props`, imported props
 and conditions are not evaluated, so an effectively multi-target project can pass
 and its findings have no per-framework attribution.
-The SARIF report is limited to 16 MiB. Coverage has one project entry, observed
-only for a valid complete report. Findings include the `analyzers` checker.
+The SARIF report is limited to 16 MiB. Coverage has one entry keyed to the project
+or entry script, observed only for one valid complete CLI report. Findings from
+loaded files are retained; absolute, invalid or escaping location URIs have
+`file: null`. Findings include the `analyzers` checker.
 SARIF level `error` maps to error and `warning` maps to warning; an absent level
 or any other value maps to `unclassified`. Error and warning counts exclude
 unclassified findings.
@@ -244,12 +253,13 @@ Inconclusive reasons include:
 - `analysis incomplete`, `fsharp-analyzers exit code and report disagree`
 - `no analyzer DLLs found`, `analyzer assemblies could not be loaded`,
   `analyzer FSharp.Core version mismatch`, `project type check failed`,
-  `analysis aborted`, `project could not be loaded`
+  `script type check failed`, `analysis aborted`, `project could not be loaded`,
+  `script could not be loaded`
 - `fsharp-analyzers exited with code <n>`, `fsharp-analyzers timed out`,
   `fsharp-analyzers was cancelled`, and the shared analysis budget reason.
 
 Omit the opt-in and `analyzersPath` to use the default compiler diagnostics.
-To roll back this capability, revert the change; compiler diagnostics remain available.
+To roll back script support, revert the script-support change; project analyzers and compiler diagnostics remain available.
 
 ### Format
 
