@@ -75,6 +75,28 @@ let execute profilesDirectory operation : Async<Result<TaskModel, RuntimeError>>
 let executeGet (request: GetOperation) =
     getTaskWithChecklistStatus request.Root request.TaskId (Some (WorkflowGit.observer request.Root))
 
+// The caller token reaches only this post-persistence read, never the apply.
+let internal executeReviewInventory (request: ApplyOperation) (task: TaskModel) (cancellationToken: CancellationToken) =
+    async {
+        let scope =
+            match request.Command with
+            | AddEvidence evidence when isReviewScope evidence.Kind -> Some evidence.Kind
+            | RecordReview submission -> Some submission.ReviewScope
+            | _ -> None
+
+        match task.ChangeTracking, scope with
+        | Some tracking, Some kind ->
+            try
+                let scopes = reviewScopes task kind
+                let observe = (WorkflowGit.observer request.Root).ObserveChanges tracking.Baseline
+                let! observed = Async.AwaitTask(Async.StartAsTask(observe, cancellationToken = cancellationToken))
+                return Some(observed |> Result.map (reviewInventoryProjection tracking scopes))
+            with
+            | ex when not (ex :? System.OperationCanceledException) ->
+                return Some(Error(InternalFailure "review inventory observation failed"))
+        | _ -> return None
+    }
+
 let private unsupportedShape (trusted: TrustedDecisionRequest) =
     InvalidTransition $"native User confirmation cannot describe operation '{trusted.Operation}' or its required target; refresh the task and update the confirmation producer if the problem persists"
 

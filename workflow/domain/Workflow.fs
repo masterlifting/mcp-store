@@ -930,6 +930,10 @@ let internal evidenceKindToString (kind: EvidenceKind) =
     let (EvidenceKind.EvidenceKind value) = kind
     value
 
+let internal isReviewScope kind =
+    let value = evidenceKindToString kind
+    value = "review" || value = "guardian" || value = "validator" || value.EndsWith("-review", StringComparison.Ordinal)
+
 let parseEvidenceKind (value: string) : Result<EvidenceKind, RuntimeError> =
     let validLength = not (isNull value) && value.Length >= 1 && value.Length <= 64
 
@@ -9117,6 +9121,46 @@ let private changeRelations (change: ObservedChange) =
       if change.Staged then "staged"
       if change.Unstaged then "unstaged" ]
 
+let private changeCounts (summary: Domain.ChangeSummary) =
+    let entries = summary.Entries
+    let count predicate = entries |> List.filter predicate |> List.length
+    count (fun entry -> entry.Review = Domain.ReviewNew),
+    count (fun entry -> entry.Review = Domain.ReviewStale),
+    summary.Removed.Length,
+    count (fun entry -> entry.Divergent),
+    count (fun entry -> entry.Review = Domain.ReviewCurrent)
+
+let internal reviewScopes (task: TaskModel) commandScope =
+    commandScope
+    :: (task.Guards
+        |> List.choose (fun guard ->
+            match guard.Disposition, guard.Requirement with
+            | GuardDisposition.Applicable, EvidenceRequired requirement -> Some requirement.Kind
+            | GuardDisposition.Applicable, ChecklistRequired mandate -> Some mandate
+            | _ -> None)
+        |> List.filter isReviewScope)
+    |> List.distinct
+    |> List.sortWith (fun left right -> StringComparer.Ordinal.Compare(evidenceKindToString left, evidenceKindToString right))
+
+let private reviewCountMembers (summary: Domain.ChangeSummary) =
+    let newCount, changed, removed, divergent, reviewed = changeCounts summary
+    [ "total", projectionNode summary.Entries.Length
+      "reviewed", projectionNode reviewed
+      "new", projectionNode newCount
+      "changed", projectionNode changed
+      "removed", projectionNode removed
+      "remaining", projectionNode (summary.Entries |> List.filter Domain.isRemaining |> List.length) ], divergent
+
+let internal reviewInventoryProjection (tracking: ChangeTracking) scopes observation =
+    let items =
+        scopes
+        |> List.map (fun scope ->
+            let summary = Domain.classifyChanges tracking scope observation
+            let counts, _ = reviewCountMembers summary
+            jsonObject (("scope", projectionNode (evidenceKindToString scope)) :: counts))
+    jsonObject
+        [ "scopes", JsonArray(items |> List.toArray) :> JsonNode ]
+
 let private changesProjection
     (task: TaskModel)
     (tracking: ChangeTracking)
@@ -9130,18 +9174,15 @@ let private changesProjection
 
     let count (predicate: Domain.ClassifiedChange -> bool) = entries |> List.filter predicate |> List.length
 
+    let reviewCounts, divergent = reviewCountMembers summary
+
     let counts =
         jsonObject
-            [ "total", projectionNode entries.Length
-              "reviewed", projectionNode (count (fun entry -> entry.Review = Domain.ReviewCurrent))
-              "new", projectionNode (count (fun entry -> entry.Review = Domain.ReviewNew))
-              "changed", projectionNode (count (fun entry -> entry.Review = Domain.ReviewStale))
-              "removed", projectionNode summary.Removed.Length
-              "remaining", projectionNode (count Domain.isRemaining)
-              "dirtyAtBaseline", projectionNode (count (fun entry -> entry.DirtyAtBaseline))
-              "unchangedSinceBaseline", projectionNode (count (fun entry -> entry.UnchangedSinceBaseline))
-              "divergent", projectionNode (count (fun entry -> entry.Divergent))
-              "excluded", projectionNode summary.Excluded.Length ]
+            (reviewCounts
+             @ [ "dirtyAtBaseline", projectionNode (count (fun entry -> entry.DirtyAtBaseline))
+                 "unchangedSinceBaseline", projectionNode (count (fun entry -> entry.UnchangedSinceBaseline))
+                 "divergent", projectionNode divergent
+                 "excluded", projectionNode summary.Excluded.Length ])
 
     let itemNode (entry: Domain.ClassifiedChange) =
         jsonObject
