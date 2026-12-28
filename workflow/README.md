@@ -457,9 +457,10 @@ Git filters disabled, so they describe the bytes Workflow read.
 Change tracking gives a reviewer an incremental inventory of the Git changes a
 task made. Git remains the source of the inventory: Workflow persists only the
 facts Git cannot express, namely the captured baseline and the latest identity a
-reviewer recorded per evidence-kind scope and path. It is a review aid, not a
-completion gate, and it proves nothing about code correctness. It exposes the
-read-only `task_changes` tool and two `task_apply` commands. Operator procedure:
+reviewer recorded per evidence-kind scope and path. Review coverage gates guarded
+completion but proves nothing about code correctness; identities are
+caller-asserted. It exposes the read-only `task_changes` tool and two
+`task_apply` commands. Operator procedure:
 [Verification.md](docs/Verification.md#change-tracking-disposable-only).
 
 - `establish-change-baseline {baseRef?, includes?}` captures the baseline once
@@ -531,12 +532,25 @@ read-only `task_changes` tool and two `task_apply` commands. Operator procedure:
   If it fails, the apply still succeeds and `reviewInventory` contains `error`
   (`code`, `message`) instead. Caller cancellation stops only this observation;
   the persisted command stays applied. Without a baseline it is omitted.
+- Completion coverage applies when a baseline exists: `complete-work` checks
+  applicable WorkItem-target `beforeComplete` review-scope guards for that
+  WorkItem, and `complete-task` checks applicable task-target `beforeComplete`
+  review-scope guards. Review scopes are `review`, `guardian`, `validator` and
+  kinds ending in `-review`; waived and not-applicable guards are skipped. Each
+  scope must have the current identity recorded for every inventory path. New or
+  changed paths block with `CHANGES_UNREVIEWED`, listing at most 20 scope:path
+  items in ordinal order and a count of any remaining items. Record-review for
+  each scope or waive the guard. Removed paths and divergence alone never block,
+  although a divergent path that is new or changed does. A racing repository edit
+  fails with `CHANGES_STALE`; an unavailable observation fails closed. Without a
+  baseline completion behavior is unchanged and changes are not observed.
+  `add-evidence` is never blocked by coverage.
 - Delivery readiness. `remaining` lists every path that is not `reviewed`
   **or** is `divergent`, so a reviewed path stays listed while `divergent` is
   true. Review and `divergent` describe the working tree and the index; they do
-  not describe a commit that has not been made. Workflow does not decide
-  readiness and is a review aid, not a delivery gate: an empty `remaining` view
-  (`counts.remaining` of 0) means that every inventory path has its current
+  not describe a commit that has not been made. Completion coverage does not
+  certify delivery readiness: an empty `remaining` view (`counts.remaining` of
+  0) means that every inventory path has its current
   working-tree identity reviewed and, for tracked paths, equal to the staged
   identity. Any change to an index or `HEAD` identity changes
   `inventoryFingerprint` even when the working tree and the relation flags do

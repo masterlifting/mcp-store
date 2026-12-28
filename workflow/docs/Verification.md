@@ -404,6 +404,24 @@ and textconv are neutralised), so repository-configured clean filters and
 attributes are part of the trusted repository-config model; the concurrency
 fixture in item 8 relies on that.
 
+Guarded completion coverage. In disposable tasks with satisfied evidence and
+otherwise valid completion requirements, establish a baseline and create an
+inventory change. Configure applicable review-scope `beforeComplete` guards
+targeting a WorkItem and the task, with multiple scopes. Verify `complete-work`
+checks only that WorkItem's guards and `complete-task` checks only task-target
+guards; each applicable scope blocks new paths with `CHANGES_UNREVIEWED` until
+its identities are recorded. Verify waived and not-applicable guards are skipped
+and `add-evidence` succeeds without coverage. Change a recorded identity and
+verify completion blocks as `changed` until recorded again. Verify ordinal
+scope/path ordering and the 20-item bound and remainder count. Restore a reviewed
+path out of the inventory and verify `removed` alone does not block; separately
+review a divergent working-tree identity and verify divergence alone does not
+block, while a new or changed divergent identity does. Force observation failure
+and verify completion fails closed; arrange a racing edit between observations
+and verify `CHANGES_STALE`. Repeat completion on a task without a baseline and
+verify its existing behavior without a change observation. For each rejection
+verify `stateRevision` and `runtime.json` bytes remain unchanged.
+
 1. Initial baseline. Create a task, commit, then leave one file modified, one
    staged and one untracked. Apply `{"type":"establish-change-baseline"}`.
    Verify `task_get` shows `changeTracking` with the `HEAD` commit as `base`,
