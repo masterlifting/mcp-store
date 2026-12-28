@@ -240,6 +240,11 @@ module Invocation =
                 | true, Some target -> validateAnalyzerProject target
                 | true, None -> Error(InvalidInput "analyzers requires one .fsproj target")
                 | false, _ -> Ok()
+            do!
+                match isAnalyzers, authorized.Target with
+                | true, Some target when target.IndexOfAny([| '*'; '?'; '['; ']'; '{'; '}' |]) >= 0 ->
+                    Error(InvalidInput "analyzers target path must not contain glob characters (* ? [ ] { })")
+                | _ -> Ok()
             let! executable = AuthorizedInvocation.validateInjectedHost authorized.WorkspaceRoot dotnetHost
             let hasExtension extension =
                 authorized.Target
