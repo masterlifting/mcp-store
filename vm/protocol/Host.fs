@@ -73,6 +73,19 @@ module private Host =
         let message = if message.Length > 1024 then message.Substring(0, 1024) else message
         McpAdapter.result true (payload [ "ok", node false; "error", payload [ "code", node code; "message", node message ] ])
 
+    let executing = Collections.Concurrent.ConcurrentDictionary<Guid, unit>()
+
+    let withHyperVGate id action =
+        task {
+            if not (executing.TryAdd(id, ())) then
+                return failure (Busy "another operation holds the guest")
+            else
+                try
+                    return! action ()
+                finally
+                    executing.TryRemove id |> ignore
+        }
+
     type Owned =
         | SandboxGuest of Guest
         | HyperVGuest of Guid
@@ -123,6 +136,7 @@ module private Host =
                 | Exited(_, _, error) -> Error(NativeFailed error)
                 | TimedOut -> Error(NativeFailed "wsb list timed out")
                 | Cancelled
+                | CancelledBeforeLaunch
                 | ExitUnconfirmed -> Error(NativeFailed "wsb list was cancelled")
         }
 
@@ -193,7 +207,7 @@ module private Host =
         }
 
     let hyperVStopOrDestroy destroy id token =
-        task {
+        withHyperVGate id (fun () -> task {
             let! result = if destroy then HyperV.destroy id token else HyperV.stop id token
             return
                 match result with
@@ -201,7 +215,7 @@ module private Host =
                 | Ok () ->
                     if destroy then success [ "id", node (string id); "removed", node true ]
                     else success [ "id", node (string id); "running", node false ]
-        }
+        })
 
     let start args token =
         task {
@@ -214,11 +228,13 @@ module private Host =
                     match startupTimeout args.StartupTimeoutMs with
                     | Error error -> return failure error
                     | Ok timeout ->
-                        let! result = HyperV.start id timeout token
-                        return
-                            match result with
-                            | Error error -> failure error
-                            | Ok state -> success [ "id", node (string id); "state", node state ]
+                        return! withHyperVGate id (fun () -> task {
+                            let! result = HyperV.start id timeout token
+                            return
+                                match result with
+                                | Error error -> failure error
+                                | Ok state -> success [ "id", node (string id); "state", node state ]
+                        })
                 | Ok (SandboxGuest guest) ->
                     match guest.Provider with
                     | HyperV -> return failure (Unsupported "hyper-v is not supported")
@@ -347,11 +363,13 @@ module private Host =
                 match owned args.Id with
                 | Error error -> return failure error
                 | Ok (HyperVGuest id) ->
-                  let! result = HyperV.connect id token
-                  return
-                      match result with
-                      | Error error -> failure error
-                      | Ok () -> success [ "id", node (string id); "console", node "launched" ]
+                  return! withHyperVGate id (fun () -> task {
+                      let! result = HyperV.connect id token
+                      return
+                          match result with
+                          | Error error -> failure error
+                          | Ok () -> success [ "id", node (string id); "console", node "launched" ]
+                  })
                 | Ok (SandboxGuest guest) ->
                   match guest.Provider, startupTimeout args.StartupTimeoutMs with
                   | HyperV, _ -> return failure (Unsupported "hyper-v is not supported")
@@ -382,6 +400,139 @@ module private Host =
                         | _ -> return failure (NativeFailed "wsb connect failed")
         }
 
+    let checkHyperVInput (total: int64 ref) (source: string) =
+        let entries = Stack<IEnumerator<string>>()
+        let mutable next = Some source
+        let mutable error = None
+        try
+            while error.IsNone && (next.IsSome || entries.Count > 0) do
+                match next with
+                | Some path ->
+                    next <- None
+                    let attributes = File.GetAttributes path
+                    if attributes.HasFlag FileAttributes.ReparsePoint then
+                        error <- Some(InvalidInput $"input is a reparse point: {path}")
+                    elif attributes.HasFlag FileAttributes.Directory then
+                        entries.Push((Directory.EnumerateFileSystemEntries path).GetEnumerator())
+                    else
+                        use file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+                        if file.Length > 256L * 1024L * 1024L - total.Value then
+                            error <- Some(InvalidInput $"input exceeds total size limit: {path}")
+                        else
+                            total.Value <- total.Value + file.Length
+                | None ->
+                    let current = entries.Peek()
+                    if current.MoveNext() then
+                        next <- Some current.Current
+                    else
+                        entries.Pop().Dispose()
+            match error with Some e -> Error e | None -> Ok ()
+        finally
+            while entries.Count > 0 do
+                entries.Pop().Dispose()
+
+    let hyperVExecute id (args: ExecuteArguments) token =
+        task {
+            let inputs = Option.defaultValue [] args.Inputs
+            let timeout = Option.defaultValue 900000 args.TimeoutMs
+            if isNull args.Command || args.Command.Length < 1 || args.Command.Length > 8000 then
+                return failure (InvalidInput "command must have 1 to 8000 characters")
+            elif timeout < 1000 || timeout > 43200000 then
+                return failure (InvalidInput "timeoutMs is out of range")
+            elif inputs.Length > 32 || inputs |> List.exists (fun path -> isNull path || path.Length > 1024) then
+                return failure (InvalidInput "inputs are invalid")
+            elif args.RunAs.IsSome then
+                return failure (Unsupported "runAs is not supported for hyper-v")
+            else
+                let names = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                let total = ref 0L
+                let mutable checkedInputs = []
+                let mutable inputError = None
+                for source in inputs do
+                    if inputError.IsNone then
+                        try
+                            let full = Path.GetFullPath source
+                            let leaf = Path.GetFileName(Path.TrimEndingDirectorySeparator full)
+                            let originalLeaf = Path.GetFileName(Path.TrimEndingDirectorySeparator source)
+                            if String.IsNullOrWhiteSpace originalLeaf || originalLeaf = "." || originalLeaf = ".."
+                               || String.IsNullOrWhiteSpace leaf || leaf = "." || leaf = ".." || not (names.Add leaf) then
+                                inputError <- Some(InvalidInput $"invalid or duplicate input: {source}")
+                            else
+                                match checkHyperVInput total full with
+                                | Error error -> inputError <- Some error
+                                | Ok () -> checkedInputs <- (source, full, leaf) :: checkedInputs
+                        with
+                        | :? IOException as error -> inputError <- Some(InvalidInput $"input {source}: {error.Message}")
+                        | :? UnauthorizedAccessException as error -> inputError <- Some(InvalidInput $"input {source}: {error.Message}")
+                        | :? ArgumentException as error -> inputError <- Some(InvalidInput $"input {source}: {error.Message}")
+                        | :? NotSupportedException as error -> inputError <- Some(InvalidInput $"input {source}: {error.Message}")
+                match inputError with
+                | Some error -> return failure error
+                | None when not (executing.TryAdd(id, ())) -> return failure (Busy "another operation holds the guest")
+                | None ->
+                    try
+                        let checkedInputs = List.rev checkedInputs
+                        let name = Guid.NewGuid().ToString("N")
+                        let budget = max 30 ((timeout + 999) / 1000 + 20)
+                        let nativeInputs = checkedInputs |> List.map (fun (_, full, leaf) -> full, leaf)
+                        let! outcome = HyperV.execute id name (Vm.commandArguments name args.Command) nativeInputs timeout budget token
+                        let shouldStop =
+                            match outcome with
+                            | HyperVExecuteOutcome.Success result -> result.Status = "timedOut" && result.Staged
+                            | HyperVExecuteOutcome.Failure(_, true)
+                            | HyperVExecuteOutcome.InvalidResponse
+                            | HyperVExecuteOutcome.Interrupted(_, true) -> true
+                            | _ -> false
+                        let! stopped =
+                            task {
+                                if shouldStop then
+                                    let! result = HyperV.stop id CancellationToken.None
+                                    return Some(Result.isOk result)
+                                else return None
+                            }
+                        let appendStop error =
+                            let suffix = if stopped = Some true then "; the guest was stopped" else "; the guest stop was not confirmed; stop the guest"
+                            match error with
+                            | InvalidInput m -> InvalidInput(m + suffix)
+                            | NotOwned m -> NotOwned(m + suffix)
+                            | NotRunning m -> NotRunning(m + suffix)
+                            | Unsupported m -> Unsupported(m + suffix)
+                            | PrerequisiteMissing m -> PrerequisiteMissing(m + suffix)
+                            | NativeFailed m -> NativeFailed(m + suffix)
+                            | ConnectRequired m -> ConnectRequired(m + suffix)
+                            | BaseRequired m -> BaseRequired(m + suffix)
+                            | Busy m -> Busy(m + suffix)
+                        let result status staged exitCode stdout stderr =
+                            let values =
+                                (if staged then checkedInputs else [])
+                                |> List.map (fun (host, _, leaf) -> payload [ "host", node host; "guest", node (Vm.guestInPath + @"\" + name + @"\" + leaf) ] :> JsonNode)
+                                |> Array.ofList |> JsonArray
+                            let fields =
+                                [ "status", node status
+                                  "guest", node (match stopped with Some true -> "stopped" | Some false -> "stopUnconfirmed" | None -> "running")
+                                  "stdout", node stdout.Text; "stdoutBytes", node stdout.Bytes; "stdoutTruncated", node stdout.Truncated
+                                  "stderr", node stderr.Text; "stderrBytes", node stderr.Bytes; "stderrTruncated", node stderr.Truncated
+                                  "inputs", values; "outputPath", node (Vm.guestOutPath + @"\" + name) ]
+                            success (fields @ (exitCode |> Option.map (fun value -> [ "exitCode", node value ]) |> Option.defaultValue []))
+                        return
+                            match outcome with
+                            | HyperVExecuteOutcome.Success execution ->
+                                result execution.Status execution.Staged execution.ExitCode
+                                    (Sandbox.decodeOutput execution.StdoutBytes execution.Stdout execution.Stdout.Length)
+                                    (Sandbox.decodeOutput execution.StderrBytes execution.Stderr execution.Stderr.Length)
+                            | HyperVExecuteOutcome.Interrupted(cancelled, _) ->
+                                let empty = Sandbox.decodeOutput 0L [||] 0
+                                result (if cancelled then "cancelled" else "timedOut") false None empty empty
+                            | HyperVExecuteOutcome.ExitUnconfirmed ->
+                                failure (NativeFailed "confirm that no powershell.exe child of the server runs, then stop the guest")
+                            | HyperVExecuteOutcome.InvalidResponse ->
+                                failure (appendStop (NativeFailed "hyper-v execute failed at response"))
+                            | HyperVExecuteOutcome.Failure(error, _) -> failure (if shouldStop then appendStop error else error)
+                            | HyperVExecuteOutcome.StartFailed error -> failure error
+                    finally
+                        executing.TryRemove id |> ignore
+        }
+
     let execute args token =
         task {
             match args with
@@ -389,7 +540,7 @@ module private Host =
             | Ok (args: ExecuteArguments) ->
                 match owned args.Id with
                 | Error error -> return failure error
-                | Ok (HyperVGuest _) -> return failure (Unsupported "hyper-v is not supported")
+                | Ok (HyperVGuest id) -> return! hyperVExecute id args token
                 | Ok (SandboxGuest guest) ->
                   match guest.Provider with
                   | HyperV -> return failure (Unsupported "hyper-v is not supported")
@@ -463,6 +614,7 @@ module private Host =
                                     | StartFailed message -> stagingError <- Some(PrerequisiteMissing message)
                                     | TimedOut -> result <- TimedOut
                                     | ExitUnconfirmed
+                                    | CancelledBeforeLaunch
                                     | Cancelled -> result <- if token.IsCancellationRequested then Cancelled else TimedOut
                             with
                             | :? OperationCanceledException -> result <- if token.IsCancellationRequested then Cancelled else TimedOut
@@ -502,6 +654,7 @@ module private Host =
                                              | Error problem -> problem)
                                 | TimedOut
                                 | ExitUnconfirmed
+                                | CancelledBeforeLaunch
                                 | Cancelled -> ()
                                 match executionError with
                                 | Some error -> return failure error

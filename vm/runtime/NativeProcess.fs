@@ -12,6 +12,7 @@ type NativeResult =
     | Exited of exitCode: int * stdout: string * stderr: string
     | TimedOut
     | Cancelled
+    | CancelledBeforeLaunch
     | StartFailed of string
     | ExitUnconfirmed
 
@@ -125,6 +126,6 @@ module NativeProcess =
         }
 
     let run (command: NativeCommand) (cancellationToken: CancellationToken) =
-        if cancellationToken.IsCancellationRequested then Task.FromResult Cancelled
+        if cancellationToken.IsCancellationRequested then Task.FromResult CancelledBeforeLaunch
         elif command.Timeout <= TimeSpan.Zero then Task.FromResult TimedOut
         else launch command cancellationToken

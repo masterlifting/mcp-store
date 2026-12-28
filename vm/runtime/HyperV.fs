@@ -28,6 +28,24 @@ type HyperVStatus =
       Base: HyperVBase
       Guests: HyperVGuestRecord list }
 
+type HyperVExecution =
+    { Status: string
+      Staged: bool
+      ExitCode: int option
+      Stdout: byte array
+      StdoutBytes: int64
+      Stderr: byte array
+      StderrBytes: int64 }
+
+[<RequireQualifiedAccess>]
+type HyperVExecuteOutcome =
+    | Success of HyperVExecution
+    | Failure of error: VmError * mayHaveStarted: bool
+    | InvalidResponse
+    | Interrupted of cancelled: bool * launched: bool
+    | ExitUnconfirmed
+    | StartFailed of VmError
+
 module HyperV =
     type private Reply =
         { Ok: bool
@@ -38,7 +56,7 @@ module HyperV =
     type private Call =
         | Replied of Reply
         | Broken of string
-        | Interrupted
+        | Interrupted of cancelled: bool * launched: bool
         | Unconfirmed
         | Missing of string
 
@@ -76,8 +94,9 @@ module HyperV =
                 | "connect" -> set [ "request"; "environment"; "directory"; "lock"; "record"; "vm"; "console" ]
                 | "destroy" -> set [ "request"; "environment"; "directory"; "lock"; "record"; "inspect"; "vm"; "stop"; "files"; "removed" ]
                 | "reconcile-guest" -> set [ "request"; "directory"; "lock"; "reconcile" ]
+                | "execute" -> set [ "request"; "environment"; "directory"; "lock"; "record"; "base"; "vm"; "session"; "inputs"; "run"; "output" ]
                 | _ -> Set.empty
-            let validLine = output.Length <= 16384 && output.EndsWith("\n") && output.IndexOf('\n') = output.Length - 1 && (output.IndexOf('\r') = -1 || output.IndexOf('\r') = output.Length - 2 && output.LastIndexOf('\r') = output.Length - 2)
+            let validLine = output.Length <= (if operation = "execute" then 65536 else 16384) && output.EndsWith("\n") && output.IndexOf('\n') = output.Length - 1 && (output.IndexOf('\r') = -1 || output.IndexOf('\r') = output.Length - 2 && output.LastIndexOf('\r') = output.Length - 2)
             let text (obj: JsonObject) (name: string) =
                 match obj[name] with
                 | :? JsonValue as value ->
@@ -124,7 +143,7 @@ module HyperV =
                         | "reconcile" -> set [ "request"; "path"; "inspect"; "lock"; "reconcile" ]
                         | "prepare" -> set [ "request"; "environment"; "path"; "iso"; "work"; "inspect"; "lock"; "reconcile"; "space"; "journal"; "copy-iso"; "builder"; "tpm"; "answer"; "boot"; "install"; "verify"; "shutdown"; "seal"; "commit" ]
                         | _ -> Set.empty
-                    let guestOperations = set [ "create"; "start"; "stop"; "status"; "connect"; "destroy"; "reconcile-guest" ]
+                    let guestOperations = set [ "create"; "start"; "stop"; "status"; "connect"; "destroy"; "reconcile-guest"; "execute" ]
                     let guestNativeSteps =
                         match operation with
                         | "create" -> set [ "lock"; "record"; "disk"; "vm"; "configure"; "start"; "commit"; "probe" ]
@@ -133,6 +152,7 @@ module HyperV =
                         | "status" -> set [ "vm" ]
                         | "connect" -> set [ "lock"; "vm"; "console" ]
                         | "destroy" -> set [ "lock"; "inspect"; "vm"; "stop"; "files" ]
+                        | "execute" -> set [ "lock"; "vm"; "session"; "inputs"; "run"; "output" ]
                         | _ -> Set.empty
                     match code, step with
                     | "INVALID_INPUT", "request" -> keys = empty
@@ -142,14 +162,15 @@ module HyperV =
                     | "BUSY", "lock" when operation = "prepare" || operation = "reconcile" -> keys = empty
                     | "BUSY", "lock" when guestOperations.Contains operation && operation <> "status" -> keys = empty
                     | "BASE_REQUIRED", "inspect" when operation = "prepare" -> keys = empty
-                    | "BASE_REQUIRED", "base" when operation = "create" || operation = "start" -> keys = empty
+                    | "BASE_REQUIRED", "base" when operation = "create" || operation = "start" || operation = "execute" -> keys = empty
+                    | "NOT_RUNNING", "vm" when operation = "execute" -> keys = empty
                     | "PREREQUISITE_MISSING", "environment" when operation = "prepare" ->
                         keys = set [ "reason" ] && (text data "reason" |> Option.exists reasons.Contains)
                     | "PREREQUISITE_MISSING", "environment" when guestOperations.Contains operation && operation <> "reconcile-guest" ->
                         keys = set [ "reason" ] && (text data "reason" |> Option.exists reasons.Contains)
                     | "PREREQUISITE_MISSING", "space" when operation = "prepare" ->
                         keys = set [ "requiredBytes"; "availableBytes" ] && optionalNumber "requiredBytes" && optionalNumber "availableBytes"
-                    | "NOT_OWNED", ("record" | "vm") when operation = "start" || operation = "stop" || operation = "status" || operation = "connect" -> keys = empty
+                    | "NOT_OWNED", ("record" | "vm") when operation = "start" || operation = "stop" || operation = "status" || operation = "connect" || operation = "execute" -> keys = empty
                     | "NOT_OWNED", "record" when operation = "destroy" -> keys = empty
                     | "NATIVE_FAILED", "reconcile" when operation = "prepare" ->
                         keys = empty
@@ -185,6 +206,30 @@ module HyperV =
                         && (boolean data "heartbeat").IsSome
                     | "connect" -> step = "console" && keys = set [ "console" ] && text data "console" = Some "launched"
                     | "destroy" -> step = "removed" && keys = Set.empty
+                    | "execute" ->
+                        let snapshot name =
+                            match text data name, data[name + "Bytes"] with
+                            | Some encoded, (:? JsonValue as count) ->
+                                match count.TryGetValue<int64>() with
+                                | true, length when length >= 0L ->
+                                    try
+                                        let bytes = Convert.FromBase64String encoded
+                                        bytes.Length <= 16385 && int64 bytes.Length <= length
+                                    with :? FormatException -> false
+                                | _ -> false
+                            | _ -> false
+                        let status = text data "status"
+                        let exitValid =
+                            if status = Some "exited" then
+                                match data["exitCode"] with
+                                | :? JsonValue as value -> fst (value.TryGetValue<int>())
+                                | _ -> false
+                            else isNull data["exitCode"]
+                        step = "output" && keys = set [ "status"; "staged"; "exitCode"; "stdout"; "stdoutBytes"; "stderr"; "stderrBytes" ]
+                        && (status = Some "exited" || status = Some "timedOut")
+                        && (boolean data "staged").IsSome
+                        && (status <> Some "exited" || boolean data "staged" = Some true)
+                        && exitValid && snapshot "stdout" && snapshot "stderr"
                     | "reconcile-guest" ->
                         step = "reconcile" && keys = set [ "outcome" ]
                         && (text data "outcome" |> Option.exists outcomes.Contains)
@@ -230,7 +275,7 @@ module HyperV =
                 { FileName = powershell
                   Arguments = [ "-NoProfile"; "-NonInteractive"; "-ExecutionPolicy"; "Bypass"; "-File"; script (); "-Operation"; operation ]
                   Stdin = Some(request.ToJsonString() + "\n")
-                  MaxOutputChars = 16385
+                  MaxOutputChars = if operation = "execute" then 65537 else 16385
                   Timeout = timeout }
             let! result = NativeProcess.run command token
             return
@@ -241,8 +286,9 @@ module HyperV =
                     | None -> Broken "no valid response"
                 | Exited _ -> Broken "native host exited abnormally"
                 | StartFailed _ -> Missing "powershell.exe could not be started"
-                | TimedOut
-                | Cancelled -> Interrupted
+                | TimedOut -> Interrupted(false, true)
+                | Cancelled -> Interrupted(true, true)
+                | CancelledBeforeLaunch -> Interrupted(true, false)
                 | ExitUnconfirmed -> Unconfirmed
         }
 
@@ -301,9 +347,11 @@ module HyperV =
             | _ -> PrerequisiteMissing $"hyper-v prerequisite is missing at {step}"
         | "BUSY" when operation <> "prepare" && operation <> "reconcile" -> Busy "another operation holds the guest"
         | "BUSY" -> Busy "another prepare holds the base directory"
-        | "BASE_REQUIRED" when operation = "create" || operation = "start" -> BaseRequired "the Hyper-V base is missing or not ready"
+        | "BASE_REQUIRED" when operation = "create" || operation = "start" || operation = "execute" -> BaseRequired "the Hyper-V base is missing or not ready"
         | "BASE_REQUIRED" -> BaseRequired "the base directory is damaged; a clean base path is required"
         | "NOT_OWNED" -> NotOwned "guest is not owned"
+        | "NOT_RUNNING" -> NotRunning "guest is not running"
+        | "NATIVE_FAILED" when operation = "execute" && step = "session" -> NativeFailed "guest is not ready for PowerShell Direct; run start and retry"
         | "NATIVE_FAILED" when operation = "stop" && step = "stop" -> NativeFailed "guest stop was not confirmed"
         | _ -> NativeFailed $"hyper-v operation failed at {step}"
     let preflight (path: string) token : Task<Result<HyperVStatus, VmError>> =
@@ -339,7 +387,7 @@ module HyperV =
                 | Replied reply -> Error(failed "preflight" reply)
                 | Missing message -> Error(PrerequisiteMissing message)
                 | Broken _ -> Error(NativeFailed "hyper-v preflight failed at response")
-                | Interrupted -> Error(NativeFailed "hyper-v preflight timed out")
+                | Interrupted _ -> Error(NativeFailed "hyper-v preflight timed out")
                 | Unconfirmed -> Error(NativeFailed "hyper-v preflight exit was not confirmed")
         }
 
@@ -412,7 +460,7 @@ module HyperV =
             | Replied reply -> return Error(failed "create" reply)
             | Missing message -> return Error(PrerequisiteMissing message)
             | Broken _ -> return! withCleanup "hyper-v create failed at response"
-            | Interrupted -> return! withCleanup "hyper-v create was interrupted"
+            | Interrupted _ -> return! withCleanup "hyper-v create was interrupted"
             | Unconfirmed ->
                 return Error(NativeFailed $"hyper-v create was interrupted; exit was not confirmed; a native process may still run; cleanup did not run for guest {id}; operator action: confirm that no powershell.exe child of the server still runs and inspect the VM mcp-vm-{id} and the guest directory {directory} before running create again")
         }
@@ -426,8 +474,44 @@ module HyperV =
                 | Replied reply -> Error(failed operation reply)
                 | Missing message -> Error(PrerequisiteMissing message)
                 | Broken _ -> Error(NativeFailed $"hyper-v {operation} failed at response")
-                | Interrupted -> Error(NativeFailed $"hyper-v {operation} timed out")
+                | Interrupted _ -> Error(NativeFailed $"hyper-v {operation} timed out")
                 | Unconfirmed -> Error(NativeFailed $"hyper-v {operation} exit was not confirmed")
+        }
+
+    let execute (id: Guid) (name: string) (command: string) (inputs: (string * string) list) (timeoutMs: int) (budgetSeconds: int) (token: CancellationToken) : Task<HyperVExecuteOutcome> =
+        task {
+            let inputArray = JsonArray()
+            for host, leaf in inputs do
+                inputArray.Add(request [ "host", text host; "leaf", text leaf ])
+            let fields =
+                guestFields id
+                @ [ "name", text name
+                    "command", text command
+                    "inputs", inputArray :> JsonNode
+                    "timeoutMs", JsonValue.Create timeoutMs :> JsonNode
+                    "budgetSeconds", JsonValue.Create budgetSeconds :> JsonNode ]
+            let! result = call "execute" (request fields) (TimeSpan.FromSeconds(float budgetSeconds)) token
+            return
+                match result with
+                | Replied reply when reply.Ok ->
+                    let data = reply.Data
+                    let exitCode =
+                        match data["exitCode"] with
+                        | :? JsonValue as value -> Some(value.GetValue<int>())
+                        | _ -> None
+                    HyperVExecuteOutcome.Success
+                        { Status = field data "status" |> Option.get
+                          Staged = flag data "staged"
+                          ExitCode = exitCode
+                          Stdout = Convert.FromBase64String(field data "stdout" |> Option.get)
+                          StdoutBytes = number data "stdoutBytes" |> Option.get
+                          Stderr = Convert.FromBase64String(field data "stderr" |> Option.get)
+                          StderrBytes = number data "stderrBytes" |> Option.get }
+                | Replied reply -> HyperVExecuteOutcome.Failure(failed "execute" reply, reply.Step = "run" || reply.Step = "output")
+                | Broken _ -> HyperVExecuteOutcome.InvalidResponse
+                | Interrupted(cancelled, launched) -> HyperVExecuteOutcome.Interrupted(cancelled, launched)
+                | Unconfirmed -> HyperVExecuteOutcome.ExitUnconfirmed
+                | Missing message -> HyperVExecuteOutcome.StartFailed(PrerequisiteMissing message)
         }
 
     let start (id: Guid) (startup: TimeSpan) token : Task<Result<string, VmError>> =
@@ -466,7 +550,7 @@ module HyperV =
                 | Missing message -> Error(PrerequisiteMissing message)
                 | Broken _ ->
                     Error(NativeFailed $"hyper-v destroy failed at response; guest {id} retained; operator action: inspect the VM mcp-vm-{id} and the guest directory {directory}")
-                | Interrupted ->
+                | Interrupted _ ->
                     Error(NativeFailed $"hyper-v destroy timed out; guest {id} retained; operator action: inspect the VM mcp-vm-{id} and the guest directory {directory}")
                 | Unconfirmed ->
                     Error(NativeFailed $"hyper-v destroy exit was not confirmed; a native process may still run; guest {id} retained; operator action: confirm that no powershell.exe child of the server still runs and inspect the VM mcp-vm-{id} and the guest directory {directory}")
@@ -518,6 +602,6 @@ module HyperV =
             | Replied reply -> return Error(failed "prepare" reply)
             | Missing message -> return Error(PrerequisiteMissing message)
             | Broken _ -> return! withCleanup "hyper-v prepare failed at response"
-            | Interrupted -> return! withCleanup "hyper-v prepare was interrupted"
+            | Interrupted _ -> return! withCleanup "hyper-v prepare was interrupted"
             | Unconfirmed -> return Error(NativeFailed $"hyper-v prepare was interrupted; exit was not confirmed; a native process may still run; cleanup did not run for attempt {attempt}; operator action: confirm that no powershell.exe child of the server still runs and inspect the builder VM mcp-vm-base-{attempt}, the base directory {path} and {workDirectory} before running prepare again")
         }
