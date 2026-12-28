@@ -522,14 +522,14 @@ read-only `task_changes` tool and two `task_apply` commands. Operator procedure:
   two scopes, and a third scope that reviews the full inventory is refused.
 - After successful `record-review`, and after `add-evidence` with a review scope,
   a task with a baseline receives `reviewInventory` next to `task`. It contains
-  `scope`, the classified task's `stateRevision`, `inventoryFingerprint`,
-  `counts` (`new`, `changed`, `removed`, `divergent`, `reviewed`), up to 20
-  `new` or `changed` `paths` (`path`, `contentId`, `state`), including divergent
-  paths, and `truncated` when more eligible paths exist. Removed and reviewed
-  paths are not listed. Use `task_changes` to page the inventory. The fresh
+  `scopes`, an ordinally sorted array of distinct applicable guard review kinds
+  (excluding waived and not-applicable guards) and the command's scope. Each
+  entry has `scope`, `total`, `reviewed`, `new`, `changed`, `removed` and
+  `remaining`, using the same count semantics as `task_changes`. Use
+  `task_changes` to page the inventory. The fresh
   observation follows persistence and is point-in-time, not a cross-call snapshot.
-  If it fails, the apply still succeeds and `reviewInventory` contains `scope`
-  and `error` (`code`, `message`) instead. Without a baseline it is omitted.
+  If it fails, the apply still succeeds and `reviewInventory` contains `error`
+  (`code`, `message`) instead. Without a baseline it is omitted.
 - Delivery readiness. `remaining` lists every path that is not `reviewed`
   **or** is `divergent`, so a reviewed path stays listed while `divergent` is
   true. Review and `divergent` describe the working tree and the index; they do
@@ -652,7 +652,8 @@ listings add `2 * ceil(N/200)`). A review round over N paths takes
 `2 + ceil(N/100) + ceil(N/200)` consumer tool calls. A `record-review` response
 carries the whole task, including the reviewed list, so its size grows with the
 retained identities. Each eligible reply performs one additional Git observation;
-the `reviewInventory` member is bounded. Measured figures are in the verification record.
+the counts-only `reviewInventory` member scales with the number of review scopes,
+not inventory paths. Measured figures are in the verification record.
 
 **Limitations.** Only a repository whose top level is the project root is
 supported, and only tasks that establish a baseline use Git; an ordinary task,

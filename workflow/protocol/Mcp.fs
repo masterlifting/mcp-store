@@ -928,7 +928,7 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
                             let! inventory = executeReviewInventory apply task
                             match inventory with
                             | None -> return succeed "task" (JsonNode.Parse(serialize task))
-                            | Some (scope, projected) ->
+                            | Some projected ->
                                 let payload = JsonObject()
                                 payload["ok"] <- node true
                                 payload["task"] <- JsonNode.Parse(serialize task)
@@ -939,7 +939,6 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
                                     detail["code"] <- node (errorCode error)
                                     detail["message"] <- node (renderError error)
                                     let value = JsonObject()
-                                    value["scope"] <- node (evidenceKindToString scope)
                                     value["error"] <- detail
                                     payload["reviewInventory"] <- value
                                 return McpAdapter.result false payload
