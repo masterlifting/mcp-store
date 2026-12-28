@@ -14,7 +14,7 @@ Validation <command> [--repo-root <path>]
 | `validate` | Run every check (default when no command is supplied). |
 | `inventory` | Print the discovered scripts and their declared roles. |
 | `graph` | Print each script, its role, and its declared `#load` edges. |
-| `typecheck` | FCS typecheck every reusable and test-helper root. |
+| `typecheck` | FCS typecheck reusable and test-helper roots without package references in their load closures. |
 
 Flags:
 
@@ -46,15 +46,16 @@ public surface:
 - `FSharpChecker.ParseAndCheckProject` for the typecheck pass on reusable
   and test-helper roots.
 
-No private field is mutated and no script is evaluated; reusable roots are
+No private field is mutated and no script is evaluated; eligible reusable roots are
 typechecked standalone with framework reference assemblies drawn from the
 local SDK ref pack
 (`<dotnet>/packs/Microsoft.NETCore.App.Ref/<ver>/ref/net11.0/`). The SDK
 root is discovered from the analyzer's own assembly location, so no
 `ProgramFiles` path, package id, or environment variable is hard-coded.
-Static scanning rejects direct `#r` and `#I` directives, including those
-transitively loaded from project `.fs` files, before FCS typechecking; no
-package resolution is performed. `#load` targets are rejected when any path
+Static scanning accepts only exact-pinned `#r "nuget: PackageId, version"`
+references in owned scripts; other `#r` forms and all `#I` directives are
+rejected. Both directives remain forbidden in transitively loaded project `.fs`
+files. The analyzer never resolves packages. `#load` targets are rejected when any path
 component is a reparse point.
 
 ## Role header authority
@@ -131,12 +132,15 @@ The analyzer keeps static, typecheck, and integration concerns separate:
   reusable-closure checks. `inventory` and `graph` subcommands exercise
   this lane.
 - **Typecheck lane** (FCS no-evaluation `ParseAndCheckProject`):
-  reusable and test-helper roots only. The `typecheck` subcommand
-  exercises this lane.
+  reusable and test-helper roots whose own source and `#load` closure contain
+  no package reference. Roots with a package reference in the closure are
+  skipped; `infrastructure/release/Typecheck.ps1` owns their typechecking.
+  The `typecheck` subcommand exercises this lane.
 - **Integration lane** (downstream): out of scope for this project.
 
 The `validate` subcommand composes every static check followed by the
-typecheck lane.
+typecheck lane. `validate` and `typecheck` print each skipped root in sorted
+order with the reason and the owner of its typechecking.
 
 ## Verification
 

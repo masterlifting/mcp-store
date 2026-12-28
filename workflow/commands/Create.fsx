@@ -1,8 +1,5 @@
 // role: entrypoint/command
-#load "../domain/Computation.fs"
-#load "../domain/Workflow.fs"
-#load "../protocol/Git.fs"
-#load "../protocol/Adapter.fs"
+#load "Load.fsx"
 
 open System
 open Workflow

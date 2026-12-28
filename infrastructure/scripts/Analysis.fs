@@ -1,11 +1,12 @@
 // Discovers owned .fsx scripts under dynamic roots and validates role, closure, and graph contracts.
-// Reusable and test-helper roots typecheck through FCS public surface only; scripts are never evaluated.
+// Eligible reusable and test-helper roots typecheck through FCS public surface only; scripts are never evaluated.
 // `#load` discovery walks the FCS tokenizer with state carried across lines so multi-line strings or comments bracket correctly.
 module Validation.Analysis
 
 open System
 open System.IO
 open System.Text
+open System.Text.RegularExpressions
 open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.Diagnostics
 open FSharp.Compiler.Text
@@ -40,7 +41,8 @@ type Script =
     { RepositoryPath: string
       AbsolutePath: string
       Role: Role
-      Loads: string list }
+      Loads: string list
+      HasPackageReference: bool }
 
 type DiscoveryRoot =
     { Name: string
@@ -204,7 +206,8 @@ let private inventoryFiles (canonicalRepoRoot: string) (roots: DiscoveryRoot lis
             { RepositoryPath = relative
               AbsolutePath = absolute
               Role = ReusableModule
-              Loads = [] })
+              Loads = []
+              HasPackageReference = false })
 
     scripts, discoveryIssues |> Seq.toList
 
@@ -305,6 +308,13 @@ type private DirectiveScan =
       Includes: string list
       Unsupported: string list }
 
+let private isExactPackageReference (value: string) =
+    Regex.IsMatch(
+        value,
+        @"^nuget:\s*[A-Za-z0-9][A-Za-z0-9_.-]*\s*,\s*[0-9]+(?:\.[0-9]+){0,3}(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?\s*$",
+        RegexOptions.IgnoreCase ||| RegexOptions.CultureInvariant
+    )
+
 let private findDirectives (source: string) : DirectiveScan =
     let checker = FSharpChecker.Create()
     let lines = source.Split('\n')
@@ -370,6 +380,10 @@ let private findDirectives (source: string) : DirectiveScan =
                                     includes.Add path
                             | LoadDirective.Unsupported detail when String.Equals(ident, "load", StringComparison.Ordinal) ->
                                 unsupported.Add detail
+                            | LoadDirective.Unsupported detail when String.Equals(ident, "r", StringComparison.Ordinal) ->
+                                references.Add("unsupported #r form: " + detail)
+                            | LoadDirective.Unsupported detail when String.Equals(ident, "I", StringComparison.Ordinal) ->
+                                includes.Add("unsupported #I form: " + detail)
                             | LoadDirective.Unsupported detail ->
                                 unsupported.Add(ident + ": " + detail)
                             | _ -> ()
@@ -601,13 +615,13 @@ let parseScripts (repoRoot: string) (inventory: Inventory) : Async<Result<Invent
                           Detail = detail }
                     )
 
-                // External-resolution directive forms (`#r` / `#I`) must be rejected before FCS follows them at typecheck time; the static scan never invokes package resolution.
-                for _ in scan.References do
-                    issues.Add(
-                        { Code = "EXTERNAL_REFERENCE"
-                          Script = script.RepositoryPath
-                          Detail = "#r external reference is forbidden; the analyzer does not call package resolution" }
-                    )
+                for reference in scan.References do
+                    if not (isExactPackageReference reference) then
+                        issues.Add(
+                            { Code = "EXTERNAL_REFERENCE"
+                              Script = script.RepositoryPath
+                              Detail = "#r must specify a NuGet package and exact version (paths, missing versions, floating and range versions are forbidden): " + reference }
+                        )
 
                 for _ in scan.Includes do
                     issues.Add(
@@ -688,7 +702,8 @@ let parseScripts (repoRoot: string) (inventory: Inventory) : Async<Result<Invent
                 scripts.Add(
                     { script with
                         Role = role
-                        Loads = loads |> Seq.sort |> Seq.toList }
+                        Loads = loads |> Seq.sort |> Seq.toList
+                        HasPackageReference = not scan.References.IsEmpty }
                 )
 
         let combined =
@@ -885,7 +900,7 @@ let private typecheckRoot (script: Script) : Async<Result<unit>> =
                         Detail = first.Message } ]
     }
 
-let typecheckReusableRoots (scripts: Script list) : Async<Result<unit>> =
+let typecheckReusableRoots (scripts: Script list) : Async<Result<unit> * string list> =
     async {
         let reusableRoots =
             scripts
@@ -893,39 +908,49 @@ let typecheckReusableRoots (scripts: Script list) : Async<Result<unit>> =
             |> List.sortBy _.RepositoryPath
 
         let issues = ResizeArray<Issue>()
+        let skippedRoots = ResizeArray<string>()
+        let packageReferences =
+            scripts
+            |> List.filter _.HasPackageReference
+            |> List.map _.RepositoryPath
+            |> Set.ofList
 
         for script in reusableRoots do
-            let! result = typecheckRoot script
+            if Set.intersect (closure scripts [ script.RepositoryPath ]) packageReferences |> Set.isEmpty then
+                let! result = typecheckRoot script
 
-            match result with
-            | Ok() -> ()
-            | Errors errorList ->
-                for issue in errorList do
-                    issues.Add issue
+                match result with
+                | Ok() -> ()
+                | Errors errorList ->
+                    for issue in errorList do
+                        issues.Add issue
+            else
+                skippedRoots.Add script.RepositoryPath
 
-        return if issues.Count = 0 then Ok() else Errors(issues |> Seq.toList)
+        let result = if issues.Count = 0 then Ok() else Errors(issues |> Seq.toList)
+        return result, List.ofSeq skippedRoots
     }
 
-let validate (repoRoot: string) (roots: DiscoveryRoot list) : Async<Result<Inventory>> =
+let validate (repoRoot: string) (roots: DiscoveryRoot list) : Async<Result<Inventory> * string list> =
     async {
         let inventory = discoverScripts repoRoot roots
 
         let! parsedResult = parseScripts repoRoot inventory
 
         match parsedResult with
-        | Errors issues -> return Errors issues
+        | Errors issues -> return Errors issues, []
         | Ok parsed ->
             match detectCycles parsed.Scripts with
-            | Errors issues -> return Errors issues
+            | Errors issues -> return Errors issues, []
             | Ok() ->
                 match validateReusableClosures parsed.Scripts with
-                | Errors issues -> return Errors issues
+                | Errors issues -> return Errors issues, []
                 | Ok() ->
-                    let! typecheckResult = typecheckReusableRoots parsed.Scripts
+                    let! typecheckResult, skippedRoots = typecheckReusableRoots parsed.Scripts
 
                     match typecheckResult with
-                    | Errors issues -> return Errors issues
-                    | Ok() -> return Ok parsed
+                    | Errors issues -> return Errors issues, skippedRoots
+                    | Ok() -> return Ok parsed, skippedRoots
     }
 
 let renderGraph (inventory: Inventory) : string =

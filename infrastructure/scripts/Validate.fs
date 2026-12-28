@@ -71,7 +71,7 @@ let printUsage () =
     eprintfn "commands:"
     eprintfn "  inventory   print the discovered scripts and their declared roles"
     eprintfn "  graph       print each script, its role, and its declared #load edges"
-    eprintfn "  typecheck   FCS typecheck every reusable and test-helper root"
+    eprintfn "  typecheck   FCS typecheck eligible reusable and test-helper roots; skip package-referencing closures"
     eprintfn "  validate    run every check (default)"
     eprintfn ""
     eprintfn "By default the repository root is derived from the entry assembly location;"
@@ -106,6 +106,10 @@ let parseArgs (args: string[]) : string option * string =
     let root = match repoRoot with Some value -> value | None -> defaultRepoRoot ()
     command, root
 
+let private printSkippedRoots skippedRoots =
+    for root in skippedRoots do
+        printfn "SKIP %s: package reference in #load closure; typechecking owned by infrastructure/release/Typecheck.ps1" root
+
 let run (args: string[]) : Async<int> =
     async {
         let command, repoRoot = parseArgs args
@@ -113,11 +117,12 @@ let run (args: string[]) : Async<int> =
 
         match command with
         | None ->
-            let! result = validate repoRoot roots
+            let! result, skippedRoots = validate repoRoot roots
+            printSkippedRoots skippedRoots
 
             match result with
             | Ok inventory ->
-                printfn "OK %d scripts validated" inventory.Scripts.Length
+                printfn "OK %d scripts passed validation checks" inventory.Scripts.Length
                 return 0
             | Errors issues ->
                 for issue in issues do
@@ -163,11 +168,12 @@ let run (args: string[]) : Async<int> =
 
                     return 3
                 | Ok parsedInventory ->
-                    let! typecheckResult = typecheckReusableRoots parsedInventory.Scripts
+                    let! typecheckResult, skippedRoots = typecheckReusableRoots parsedInventory.Scripts
+                    printSkippedRoots skippedRoots
 
                     match typecheckResult with
                     | Ok() ->
-                        printfn "OK reusable and test-helper roots typechecked"
+                        printfn "OK eligible reusable and test-helper roots typechecked"
                         return 0
                     | Errors issues ->
                         for issue in issues do
@@ -175,11 +181,12 @@ let run (args: string[]) : Async<int> =
 
                         return 4
             | "validate" ->
-                let! result = validate repoRoot roots
+                let! result, skippedRoots = validate repoRoot roots
+                printSkippedRoots skippedRoots
 
                 match result with
                 | Ok inventory ->
-                    printfn "OK %d scripts validated" inventory.Scripts.Length
+                    printfn "OK %d scripts passed validation checks" inventory.Scripts.Length
                     return 0
                 | Errors issues ->
                     for issue in issues do
