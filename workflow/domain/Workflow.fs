@@ -1354,6 +1354,7 @@ module internal ChangesCodes =
     let baselineExists = "CHANGES_BASELINE_EXISTS"
     let unknownPath = "CHANGES_UNKNOWN_PATH"
     let stale = "CHANGES_STALE"
+    let unreviewed = "CHANGES_UNREVIEWED"
     let noop = "CHANGES_NOOP"
     let limit = "CHANGES_LIMIT"
     let inventoryTooLarge = "CHANGES_INVENTORY_TOO_LARGE"
@@ -5303,6 +5304,29 @@ module private Domain =
                 | TaskTarget -> false
                 | WorkItemTarget id -> id = workItem.Id))
 
+    let reviewScopeKinds (guards: Guard list) =
+        guards
+        |> List.choose (fun guard ->
+            match guard.Disposition, guard.Requirement with
+            | GuardDisposition.Applicable, EvidenceRequired requirement -> Some requirement.Kind
+            | GuardDisposition.Applicable, ChecklistRequired mandate -> Some mandate
+            | _ -> None)
+        |> List.filter isReviewScope
+
+    let completionReviewScopes (task: TaskModel) command =
+        match command with
+        | CompleteWorkItem (id, _) ->
+            findWorkItem id task.WorkItems
+            |> Option.map (beforeCompleteGuardsForWorkItem task)
+            |> Option.defaultValue []
+            |> reviewScopeKinds
+        | CompleteTask _ ->
+            task.Guards
+            |> List.filter (fun guard -> guard.Checkpoint = BeforeComplete && guard.Target = TaskTarget)
+            |> reviewScopeKinds
+        | _ -> []
+        |> List.distinct
+
     let private planApproved (task: TaskModel) =
         task.Decisions
         |> List.exists (fun decision ->
@@ -6207,6 +6231,33 @@ module private Domain =
                 @ counted observation.Excluded
             ) }
 
+    let private reviewCoverageError (task: TaskModel) command (observed: Observed) =
+        match task.ChangeTracking, completionReviewScopes task command with
+        | Some tracking, (_ :: _ as scopes) ->
+            match observed.Changes with
+            | None -> Some changesObserverRequired
+            | Some observation ->
+                let items =
+                    scopes
+                    |> List.collect (fun scope ->
+                        (classifyChanges tracking scope observation).Entries
+                        |> List.filter (fun entry -> entry.Review <> ReviewCurrent)
+                        |> List.map (fun entry -> evidenceKindToString scope, entry.Change.Identity.Path, reviewStateName entry.Review))
+                    |> List.sortWith (fun (scopeA, pathA, _) (scopeB, pathB, _) ->
+                        let comparison = StringComparer.Ordinal.Compare(scopeA, scopeB)
+                        if comparison <> 0 then comparison else StringComparer.Ordinal.Compare(pathA, pathB))
+
+                if items.IsEmpty then None
+                else
+                    let detail =
+                        items
+                        |> List.truncate 20
+                        |> List.map (fun (scope, path, state) -> $"{scope}:{path} ({state})")
+                        |> String.concat ", "
+                    let suffix = if items.Length > 20 then $", and {items.Length - 20} more" else ""
+                    Some(codedTransition ChangesCodes.unreviewed $"{detail}{suffix}; record-review or waive the guard")
+        | _ -> None
+
     let private evidenceKindOf (task: TaskModel) (reference: string) =
         task.Evidence
         |> List.tryFind (fun record -> record.Evidence.Id = reference)
@@ -6589,7 +6640,10 @@ module private Domain =
                             | [] ->
                                 match checklistGate task observed.Files item with
                                 | Some error -> Error [ error ]
-                                | None -> Ok [ CompleteWorkItem(id, { Result = result; EvidenceRefs = evidenceRefs }) ]
+                                | None ->
+                                    match reviewCoverageError task command observed with
+                                    | Some error -> Error [ error ]
+                                    | None -> Ok [ CompleteWorkItem(id, { Result = result; EvidenceRefs = evidenceRefs }) ]
         | WaitWorkItem (id, condition) ->
             match findWorkItem id task.WorkItems with
             | None -> Error [ NotFound $"WorkItem '{id}' was not found" ]
@@ -7000,7 +7054,9 @@ module private Domain =
                         | Some guard -> Error [ InvalidTransition $"guard '{guard.Id}' is not satisfied" ]
                         | None -> Error [ InvalidTransition "task completion requirements are not satisfied" ]
                     else
-                        Ok [ CompleteTask validHandoff ]
+                        match reviewCoverageError task command observed with
+                        | Some error -> Error [ error ]
+                        | None -> Ok [ CompleteTask validHandoff ]
         | RegisterChecklist registration -> decideRegisterChecklist task registration
         | RecordChecklistResults submission -> decideRecordChecklistResults now task observed submission
         | EstablishChangeBaseline request -> decideEstablishChangeBaseline task observed request
@@ -8745,6 +8801,26 @@ let private decideWithObservation
 
                 if relevant after <> relevant before then return! Error [ changesStale ] else return events
             })
+    | _ when task.ChangeTracking.IsSome && not (Domain.completionReviewScopes task command).IsEmpty ->
+        let baseline = task.ChangeTracking.Value.Baseline
+        withChangesObserver (fun active ->
+            asyncResult {
+                let! beforeChanges = lifted (active.ObserveChanges baseline)
+                let! beforeFiles =
+                    if paths.IsEmpty then async { return Ok None }
+                    else lifted (active.Identify paths) |> Async.map (Result.map Some)
+                let! events = async { return decide { Domain.unobserved with Changes = Some beforeChanges; Files = beforeFiles } }
+                let! afterFiles =
+                    if paths.IsEmpty then async { return Ok None }
+                    else lifted (active.Identify paths) |> Async.map (Result.map Some)
+                let! afterChanges = lifted (active.ObserveChanges baseline)
+                if afterChanges <> beforeChanges then
+                    return! Error [ changesStale ]
+                elif afterFiles <> beforeFiles then
+                    return! Error [ codedTransition ChecklistCodes.stale "a declared checklist file changed while the command ran; retry" ]
+                else
+                    return events
+            })
     | _ when paths.IsEmpty -> decideWithFiles None
     | _ ->
         withObserver (fun active ->
@@ -9132,13 +9208,7 @@ let private changeCounts (summary: Domain.ChangeSummary) =
 
 let internal reviewScopes (task: TaskModel) commandScope =
     commandScope
-    :: (task.Guards
-        |> List.choose (fun guard ->
-            match guard.Disposition, guard.Requirement with
-            | GuardDisposition.Applicable, EvidenceRequired requirement -> Some requirement.Kind
-            | GuardDisposition.Applicable, ChecklistRequired mandate -> Some mandate
-            | _ -> None)
-        |> List.filter isReviewScope)
+    :: Domain.reviewScopeKinds task.Guards
     |> List.distinct
     |> List.sortWith (fun left right -> StringComparer.Ordinal.Compare(evidenceKindToString left, evidenceKindToString right))
 
