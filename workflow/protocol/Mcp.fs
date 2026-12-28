@@ -925,7 +925,7 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
                     | Ok task ->
                         match operation with
                         | ApplyTask apply ->
-                            let! inventory = executeReviewInventory apply task
+                            let! inventory = executeReviewInventory apply task cancellationToken
                             match inventory with
                             | None -> return succeed "task" (JsonNode.Parse(serialize task))
                             | Some projected ->
@@ -952,7 +952,7 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
             return failure (InternalFailure "runtime operation failed")
     }
 
-// The tool token reaches only the confirmation wait; an approved apply is never interrupted.
+// The tool token reaches the confirmation wait and the post-persistence review inventory read; an approved apply is never interrupted.
 let private tools profilesDirectory =
     let entries = JsonNode.Parse(toolCatalog).AsArray()
     let properties (name: string) =

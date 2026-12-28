@@ -75,7 +75,8 @@ let execute profilesDirectory operation : Async<Result<TaskModel, RuntimeError>>
 let executeGet (request: GetOperation) =
     getTaskWithChecklistStatus request.Root request.TaskId (Some (WorkflowGit.observer request.Root))
 
-let internal executeReviewInventory (request: ApplyOperation) (task: TaskModel) =
+// The caller token reaches only this post-persistence read, never the apply.
+let internal executeReviewInventory (request: ApplyOperation) (task: TaskModel) (cancellationToken: CancellationToken) =
     async {
         let scope =
             match request.Command with
@@ -87,7 +88,8 @@ let internal executeReviewInventory (request: ApplyOperation) (task: TaskModel) 
         | Some tracking, Some kind ->
             try
                 let scopes = reviewScopes task kind
-                let! observed = (WorkflowGit.observer request.Root).ObserveChanges tracking.Baseline
+                let observe = (WorkflowGit.observer request.Root).ObserveChanges tracking.Baseline
+                let! observed = Async.AwaitTask(Async.StartAsTask(observe, cancellationToken = cancellationToken))
                 return Some(observed |> Result.map (reviewInventoryProjection tracking scopes))
             with
             | ex when not (ex :? System.OperationCanceledException) ->

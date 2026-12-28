@@ -529,7 +529,8 @@ read-only `task_changes` tool and two `task_apply` commands. Operator procedure:
   `task_changes` to page the inventory. The fresh
   observation follows persistence and is point-in-time, not a cross-call snapshot.
   If it fails, the apply still succeeds and `reviewInventory` contains `error`
-  (`code`, `message`) instead. Without a baseline it is omitted.
+  (`code`, `message`) instead. Caller cancellation stops only this observation;
+  the persisted command stays applied. Without a baseline it is omitted.
 - Delivery readiness. `remaining` lists every path that is not `reviewed`
   **or** is `divergent`, so a reviewed path stays listed while `divergent` is
   true. Review and `divergent` describe the working tree and the index; they do
