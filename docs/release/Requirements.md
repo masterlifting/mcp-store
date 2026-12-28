@@ -257,8 +257,8 @@ Current automated verification (package and static checks, plus the bounded Reso
   structure, action pins, artifact bindings, transfer roots, CLI paths, credential
   separation, cross-stage ordering) and
   `infrastructure/release/Typecheck.ps1` (strict FCS typecheck, as text, of each
-  enrolled component's `Build.fsx`, `Pin.fsx` and `tests/distribution/Run.fsx`,
-  plus `Toolchain.fsx` and the Resolver `Smoke.fsx`).
+  enrolled component's `Build.fsx`, `Pin.fsx`, `tests/distribution/Run.fsx`
+  and `commands/*.fsx` scripts, plus `Toolchain.fsx` and the Resolver `Smoke.fsx`).
 - `Verify.ps1` proves downloaded membership, paths, and SHA-256 before
   execution.
 

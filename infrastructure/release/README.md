@@ -66,7 +66,7 @@ observation does not impose the current toolchain runtime on an existing release
 - `Check.ps1 -Components <projection>` — cross-stage guard over `release.yml`, the pinned action transfers and the enrollment roster.
 - `Verify.ps1 -Root <dir> -InventoryJson <json>` / `-MembersJson <json>` — deterministic membership, path and SHA-256 proof of a downloaded artifact; it reads no network, token or receipt state, so it runs before anything from the verified set executes.
 - `Toolchain.fsx` — credential-free FSI entry that prints the four verified toolchain values for `Update.ps1 -Verify`.
-- `Typecheck.ps1 -SdkVersion <sdk>` — strict FCS typecheck of each enrolled component's `Build.fsx`, `Pin.fsx` and `tests/distribution/Run.fsx`, plus `Toolchain.fsx` and the Resolver `Smoke.fsx`.
+- `Typecheck.ps1 -SdkVersion <sdk>` — strict FCS typecheck of each enrolled component's `Build.fsx`, `Pin.fsx`, `tests/distribution/Run.fsx` and `commands/*.fsx` scripts, plus `Toolchain.fsx` and the Resolver `Smoke.fsx`.
 
 Preparation runs, per component and in order, `Build.fsx`, `Pin.fsx` and then the
 `tests/distribution/Run.fsx` package gate (reported as phase `tests` on failure). The gate only

@@ -1,6 +1,6 @@
 # role: entrypoint/command
-# Strict, read-only FCS typecheck of the release-path scripts that no compiled project build covers; targets derive from the enrollment roster, and the compiled modules are typed by their own builds.
-# The generated probe (with its SDK #r reference) is written under RUNNER_TEMP, outside the repository, so the in-repo analyzer's #r constraint is never violated; targets are read and type-checked as text only and are never evaluated.
+# Strict, read-only FCS typecheck of roster-derived release and command scripts; scripts are not evaluated.
+# The probe's SDK #r stays outside the repository; FCS resolves exact-pinned package references in repository scripts.
 
 [CmdletBinding()]
 param(
@@ -24,6 +24,12 @@ function Get-RosterTargets {
         $derived.Add("$configDirectory/Build.fsx")
         $derived.Add("$configDirectory/Pin.fsx")
         $derived.Add("$componentRoot/tests/distribution/Run.fsx")
+        $commandsDirectory = Join-Path $Root "$componentRoot/commands"
+        if (Test-Path -LiteralPath $commandsDirectory -PathType Container) {
+            foreach ($script in (Get-ChildItem -LiteralPath $commandsDirectory -Filter "*.fsx" -File | Sort-Object Name)) {
+                $derived.Add("$componentRoot/commands/$($script.Name)")
+            }
+        }
     }
 
     $derived.Add("infrastructure/release/Toolchain.fsx")
@@ -74,7 +80,7 @@ if (-not (Test-Path -LiteralPath $fcsDll)) { throw "FSharp.Compiler.Service.dll 
 $workDirectory = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } elseif ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
 $probePath = Join-Path $workDirectory "ghi24-entrypoint-typecheck.fsx"
 
-# The #r reference lives only in the generated RUNNER_TEMP probe; the repo tree carries no #r.
+# The SDK assembly reference belongs to the generated probe outside the repository.
 $probeHeader = '#r "' + $fcsDll + '"'
 $probeBody = @'
 open System.IO
