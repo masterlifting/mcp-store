@@ -85,8 +85,12 @@ let internal executeReviewInventory (request: ApplyOperation) (task: TaskModel) 
 
         match task.ChangeTracking, scope with
         | Some tracking, Some kind ->
-            let! observed = (WorkflowGit.observer request.Root).ObserveChanges tracking.Baseline
-            return Some(kind, observed |> Result.map (reviewInventoryProjection task tracking kind))
+            try
+                let! observed = (WorkflowGit.observer request.Root).ObserveChanges tracking.Baseline
+                return Some(kind, observed |> Result.map (reviewInventoryProjection task tracking kind))
+            with
+            | ex when not (ex :? System.OperationCanceledException) ->
+                return Some(kind, Error(InternalFailure "review inventory observation failed"))
         | _ -> return None
     }
 
