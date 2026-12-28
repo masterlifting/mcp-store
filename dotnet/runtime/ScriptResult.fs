@@ -80,7 +80,15 @@ module ScriptResult =
             let reason = optionalText (root.GetProperty "reason")
             if outcome = "inconclusive" then
                 require (exitCode = 3 && closure.IsEmpty && diagnostics.IsEmpty && reason.IsSome)
-                let message = reasons |> Map.tryFind reason.Value |> Option.defaultWith invalid
+                let message =
+                    let prefix = "repeated-load:"
+                    if reason.Value.StartsWith(prefix, StringComparison.Ordinal) then
+                        let file = reason.Value.Substring(prefix.Length)
+                        require (validPath file && not (file |> Seq.exists Char.IsControl))
+                        reasons.["repeated-load"] + ": " + file
+                    else
+                        require (reason.Value <> "repeated-load")
+                        reasons |> Map.tryFind reason.Value |> Option.defaultWith invalid
                 let coverage = { Project = targetRelative; TargetFramework = None; State = CoverageState.Unknown }
                 { empty message with Coverage = { Observed = 0; Skipped = 0; Unknown = 1; Entries = [ coverage ] } }
             else
