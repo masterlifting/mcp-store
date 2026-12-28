@@ -173,8 +173,10 @@ guest path; read other files with another `execute` or through `connect`.
 A timeout or cancellation after the command may have started prompts a stop
 attempt after confirmed child exit; `guest` is `stopped` or `stopUnconfirmed`.
 Cancellation before the execute child launches runs no stop. Use `start` to run
-a stopped guest again. Allow one guest operation at a time except `status`, and
-use only one server per guest. The host input check precedes the child budgets.
+a stopped guest again. Hyper-V `execute`, `start`, `stop`, `connect`, and `destroy`
+return `BUSY` when another of these operations holds the host gate for that guest;
+`status` remains available. Use only one server per guest. The host input check
+precedes the child budgets.
 The execute child budget is `max(30, ceil(timeoutMs/1000) + 20)` seconds, plus
 up to 10 seconds for exit confirmation. A follow-up stop has a separate 120-second
 budget plus up to 10 seconds for exit confirmation. Runs longer than 30 minutes

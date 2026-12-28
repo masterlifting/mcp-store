@@ -73,6 +73,19 @@ module private Host =
         let message = if message.Length > 1024 then message.Substring(0, 1024) else message
         McpAdapter.result true (payload [ "ok", node false; "error", payload [ "code", node code; "message", node message ] ])
 
+    let executing = Collections.Concurrent.ConcurrentDictionary<Guid, unit>()
+
+    let withHyperVGate id action =
+        task {
+            if not (executing.TryAdd(id, ())) then
+                return failure (Busy "another operation holds the guest")
+            else
+                try
+                    return! action ()
+                finally
+                    executing.TryRemove id |> ignore
+        }
+
     type Owned =
         | SandboxGuest of Guest
         | HyperVGuest of Guid
@@ -194,7 +207,7 @@ module private Host =
         }
 
     let hyperVStopOrDestroy destroy id token =
-        task {
+        withHyperVGate id (fun () -> task {
             let! result = if destroy then HyperV.destroy id token else HyperV.stop id token
             return
                 match result with
@@ -202,7 +215,7 @@ module private Host =
                 | Ok () ->
                     if destroy then success [ "id", node (string id); "removed", node true ]
                     else success [ "id", node (string id); "running", node false ]
-        }
+        })
 
     let start args token =
         task {
@@ -215,11 +228,13 @@ module private Host =
                     match startupTimeout args.StartupTimeoutMs with
                     | Error error -> return failure error
                     | Ok timeout ->
-                        let! result = HyperV.start id timeout token
-                        return
-                            match result with
-                            | Error error -> failure error
-                            | Ok state -> success [ "id", node (string id); "state", node state ]
+                        return! withHyperVGate id (fun () -> task {
+                            let! result = HyperV.start id timeout token
+                            return
+                                match result with
+                                | Error error -> failure error
+                                | Ok state -> success [ "id", node (string id); "state", node state ]
+                        })
                 | Ok (SandboxGuest guest) ->
                     match guest.Provider with
                     | HyperV -> return failure (Unsupported "hyper-v is not supported")
@@ -348,11 +363,13 @@ module private Host =
                 match owned args.Id with
                 | Error error -> return failure error
                 | Ok (HyperVGuest id) ->
-                  let! result = HyperV.connect id token
-                  return
-                      match result with
-                      | Error error -> failure error
-                      | Ok () -> success [ "id", node (string id); "console", node "launched" ]
+                  return! withHyperVGate id (fun () -> task {
+                      let! result = HyperV.connect id token
+                      return
+                          match result with
+                          | Error error -> failure error
+                          | Ok () -> success [ "id", node (string id); "console", node "launched" ]
+                  })
                 | Ok (SandboxGuest guest) ->
                   match guest.Provider, startupTimeout args.StartupTimeoutMs with
                   | HyperV, _ -> return failure (Unsupported "hyper-v is not supported")
@@ -382,8 +399,6 @@ module private Host =
                                     | _ -> failure (NativeFailed "guest still runs; connect can be retried")
                         | _ -> return failure (NativeFailed "wsb connect failed")
         }
-
-    let executing = Collections.Concurrent.ConcurrentDictionary<Guid, unit>()
 
     let checkHyperVInput (total: int64 ref) (source: string) =
         let entries = Stack<IEnumerator<string>>()
