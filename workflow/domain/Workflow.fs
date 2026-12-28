@@ -930,6 +930,10 @@ let internal evidenceKindToString (kind: EvidenceKind) =
     let (EvidenceKind.EvidenceKind value) = kind
     value
 
+let internal isReviewScope kind =
+    let value = evidenceKindToString kind
+    value = "review" || value = "guardian" || value = "validator" || value.EndsWith("-review", StringComparison.Ordinal)
+
 let parseEvidenceKind (value: string) : Result<EvidenceKind, RuntimeError> =
     let validLength = not (isNull value) && value.Length >= 1 && value.Length <= 64
 
@@ -9117,6 +9121,37 @@ let private changeRelations (change: ObservedChange) =
       if change.Staged then "staged"
       if change.Unstaged then "unstaged" ]
 
+let private changeCounts (summary: Domain.ChangeSummary) =
+    let entries = summary.Entries
+    let count predicate = entries |> List.filter predicate |> List.length
+    count (fun entry -> entry.Review = Domain.ReviewNew),
+    count (fun entry -> entry.Review = Domain.ReviewStale),
+    summary.Removed.Length,
+    count (fun entry -> entry.Divergent),
+    count (fun entry -> entry.Review = Domain.ReviewCurrent)
+
+let internal reviewInventoryProjection (task: TaskModel) (tracking: ChangeTracking) scope observation =
+    let summary = Domain.classifyChanges tracking scope observation
+    let newCount, changed, removed, divergent, reviewed = changeCounts summary
+    let paths =
+        summary.Entries
+        |> List.filter (fun entry -> entry.Review = Domain.ReviewNew || entry.Review = Domain.ReviewStale)
+    let items =
+        paths
+        |> List.truncate 20
+        |> List.map (fun entry ->
+            jsonObject
+                [ "path", projectionNode entry.Change.Identity.Path
+                  "contentId", projectionNode entry.Change.Identity.ContentId
+                  "state", projectionNode (Domain.reviewStateName entry.Review) ])
+    jsonObject
+        [ "scope", projectionNode (evidenceKindToString scope)
+          "stateRevision", projectionNode task.StateRevision
+          "inventoryFingerprint", projectionNode summary.Fingerprint
+          "counts", jsonObject [ "new", projectionNode newCount; "changed", projectionNode changed; "removed", projectionNode removed; "divergent", projectionNode divergent; "reviewed", projectionNode reviewed ]
+          "paths", JsonArray(items |> List.toArray) :> JsonNode
+          "truncated", projectionNode (paths.Length > 20) ]
+
 let private changesProjection
     (task: TaskModel)
     (tracking: ChangeTracking)
@@ -9130,17 +9165,19 @@ let private changesProjection
 
     let count (predicate: Domain.ClassifiedChange -> bool) = entries |> List.filter predicate |> List.length
 
+    let newCount, changed, removed, divergent, reviewed = changeCounts summary
+
     let counts =
         jsonObject
             [ "total", projectionNode entries.Length
-              "reviewed", projectionNode (count (fun entry -> entry.Review = Domain.ReviewCurrent))
-              "new", projectionNode (count (fun entry -> entry.Review = Domain.ReviewNew))
-              "changed", projectionNode (count (fun entry -> entry.Review = Domain.ReviewStale))
-              "removed", projectionNode summary.Removed.Length
+              "reviewed", projectionNode reviewed
+              "new", projectionNode newCount
+              "changed", projectionNode changed
+              "removed", projectionNode removed
               "remaining", projectionNode (count Domain.isRemaining)
               "dirtyAtBaseline", projectionNode (count (fun entry -> entry.DirtyAtBaseline))
               "unchangedSinceBaseline", projectionNode (count (fun entry -> entry.UnchangedSinceBaseline))
-              "divergent", projectionNode (count (fun entry -> entry.Divergent))
+              "divergent", projectionNode divergent
               "excluded", projectionNode summary.Excluded.Length ]
 
     let itemNode (entry: Domain.ClassifiedChange) =

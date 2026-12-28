@@ -75,6 +75,21 @@ let execute profilesDirectory operation : Async<Result<TaskModel, RuntimeError>>
 let executeGet (request: GetOperation) =
     getTaskWithChecklistStatus request.Root request.TaskId (Some (WorkflowGit.observer request.Root))
 
+let internal executeReviewInventory (request: ApplyOperation) (task: TaskModel) =
+    async {
+        let scope =
+            match request.Command with
+            | AddEvidence evidence when isReviewScope evidence.Kind -> Some evidence.Kind
+            | RecordReview submission -> Some submission.ReviewScope
+            | _ -> None
+
+        match task.ChangeTracking, scope with
+        | Some tracking, Some kind ->
+            let! observed = (WorkflowGit.observer request.Root).ObserveChanges tracking.Baseline
+            return Some(kind, observed |> Result.map (reviewInventoryProjection task tracking kind))
+        | _ -> return None
+    }
+
 let private unsupportedShape (trusted: TrustedDecisionRequest) =
     InvalidTransition $"native User confirmation cannot describe operation '{trusted.Operation}' or its required target; refresh the task and update the confirmation producer if the problem persists"
 

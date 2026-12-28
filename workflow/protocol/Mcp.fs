@@ -922,7 +922,28 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
                         | _ -> execute profilesDirectory operation
 
                     match result with
-                    | Ok task -> return succeed "task" (JsonNode.Parse(serialize task))
+                    | Ok task ->
+                        match operation with
+                        | ApplyTask apply ->
+                            let! inventory = executeReviewInventory apply task
+                            match inventory with
+                            | None -> return succeed "task" (JsonNode.Parse(serialize task))
+                            | Some (scope, projected) ->
+                                let payload = JsonObject()
+                                payload["ok"] <- node true
+                                payload["task"] <- JsonNode.Parse(serialize task)
+                                match projected with
+                                | Ok value -> payload["reviewInventory"] <- value
+                                | Error error ->
+                                    let detail = JsonObject()
+                                    detail["code"] <- node (errorCode error)
+                                    detail["message"] <- node (renderError error)
+                                    let value = JsonObject()
+                                    value["scope"] <- node (evidenceKindToString scope)
+                                    value["error"] <- detail
+                                    payload["reviewInventory"] <- value
+                                return McpAdapter.result false payload
+                        | _ -> return succeed "task" (JsonNode.Parse(serialize task))
                     | Error error -> return failure error
         with
         | :? OperationCanceledException as error -> return raise error
