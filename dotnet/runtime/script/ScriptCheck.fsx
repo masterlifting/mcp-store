@@ -3,6 +3,7 @@
 // Inconclusive reasons: invalid-input, outside-workspace, missing-file, invalid-file, reparse-point, source-limit, graph-limit,
 // load-cycle, repeated-load, unsupported-load, reference-directive, include-directive, unsupported-directive, editing-conditional,
 // sdk-reference, invalid-options, diagnostic-limit, module-name-conflict, io-error; checked results have null reason.
+// repeated-load carries a workspace-relative file after a colon.
 // Bounds: 128 files, depth 32, 256 load edges, 1 MiB per file, 4 MiB total, 4096 diagnostics, 4096 message characters,
 // 16 MiB serialized result; a larger checked result becomes inconclusive diagnostic-limit.
 // Exit codes: 0 checked without errors, 1 checked with errors, 3 inconclusive, 2 if no result can be written.
@@ -83,7 +84,7 @@ let discoverClosure (checker: FSharpChecker) (workspace: string) (target: string
     let rec visit depth file = async {
         if active.Contains file then return Error "load-cycle"
         elif seen.Contains file then return Ok ()
-        elif emitted.Contains file then return Error "repeated-load"
+        elif emitted.Contains file then return Error ("repeated-load:" + relative workspace file)
         elif depth > maxDepth || (not (unique.Contains file) && unique.Count >= maxFiles) then return Error "graph-limit"
         else
             match validatePath file with
