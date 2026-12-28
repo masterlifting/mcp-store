@@ -214,8 +214,8 @@ module Invocation =
             do!
                 if checks <> [ "diagnostics" ] && checks <> [ "format" ] && checks <> [ "analyzers" ] then
                     Error(InvalidInput "checks supports exactly one of: diagnostics, format, analyzers")
-                elif isAnalyzers && not (options.Target |> Option.exists (fun target -> String.Equals(Path.GetExtension target, ".fsproj", StringComparison.OrdinalIgnoreCase))) then
-                    Error(InvalidInput "analyzers requires one .fsproj target")
+                elif isAnalyzers && not (options.Target |> Option.exists (fun target -> [ ".fsproj"; ".fsx" ] |> List.exists (fun extension -> String.Equals(Path.GetExtension target, extension, StringComparison.OrdinalIgnoreCase)))) then
+                    Error(InvalidInput "analyzers requires one .fsproj or .fsx target")
                 elif isAnalyzers && options.NoRestore.IsSome then
                     Error(InvalidInput "noRestore is not supported for analyzers")
                 elif isAnalyzers && options.AnalyzersPath.IsNone then
@@ -232,13 +232,14 @@ module Invocation =
                     | Error(UnauthorizedPath "target file does not exist"), true, Some target ->
                         match PathAuthorization.validateWorkspace workspaceRoot with
                         | Ok root when PathAuthorization.validateWorkspaceDirectory root target ->
-                            Error(InvalidInput "analyzers requires one .fsproj target")
+                            Error(InvalidInput "analyzers requires one .fsproj or .fsx target")
                         | _ -> authorization
                     | _ -> authorization
             do!
                 match isAnalyzers, authorized.Target with
-                | true, Some target -> validateAnalyzerProject target
-                | true, None -> Error(InvalidInput "analyzers requires one .fsproj target")
+                | true, Some target when String.Equals(Path.GetExtension target, ".fsproj", StringComparison.OrdinalIgnoreCase) -> validateAnalyzerProject target
+                | true, Some _ -> Ok()
+                | true, None -> Error(InvalidInput "analyzers requires one .fsproj or .fsx target")
                 | false, _ -> Ok()
             do!
                 match isAnalyzers, authorized.Target with
@@ -268,7 +269,7 @@ module Invocation =
                 if hasExtension ".fs" && options.NoRestore.IsSome then
                     return! Error(InvalidInput "noRestore is not supported for .fs targets")
             let worker = Path.Combine(AppContext.BaseDirectory, "ScriptCheck.fsx")
-            if isScript && not isFormat then
+            if isScript && not isFormat && not isAnalyzers then
                 do! validateScriptWorker worker
             let arguments =
                 if isFormat || isAnalyzers then
