@@ -56,6 +56,15 @@ module RunId =
 type DiagnosticSeverity =
     | ErrorDiagnostic
     | WarningDiagnostic
+    | UnclassifiedDiagnostic
+
+[<RequireQualifiedAccess>]
+module DiagnosticSeverity =
+    let name severity =
+        match severity with
+        | ErrorDiagnostic -> "error"
+        | WarningDiagnostic -> "warning"
+        | UnclassifiedDiagnostic -> "unclassified"
 
 type Diagnostic =
     { Severity: DiagnosticSeverity
@@ -66,7 +75,7 @@ type Diagnostic =
       Message: string }
 
 [<RequireQualifiedAccess>]
-type FindingChecker = Compiler | Build | Format
+type FindingChecker = Compiler | Build | Format | Analyzers
 
 type AnalysisFinding =
     { Checker: FindingChecker
@@ -137,6 +146,7 @@ type AnalyzeOptions =
       Configuration: string option
       NoRestore: bool option
       Checks: string list option
+      AnalyzersPath: string option
       Timeout: TimeSpan option }
 
 type TestOptions =

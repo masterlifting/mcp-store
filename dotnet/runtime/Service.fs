@@ -424,7 +424,7 @@ type DotnetService(
                         let! definitive =
                             task {
                                 if List.isEmpty files || blocked () then return HashSet<string>(comparer)
-                                elif Format.fantomasDeclared root then
+                                elif Format.toolDeclared root "fantomas" then
                                     return! fantomas (files |> List.map (fun (project, relative) -> Some project, relative))
                                 else
                                     conditions.Add(14, "Fantomas is not declared in the workspace tool manifest")
@@ -507,7 +507,7 @@ type DotnetService(
                             | None -> ()
             else
                 states[key] <- CoverageState.Unknown
-                if Format.fantomasDeclared root then
+                if Format.toolDeclared root "fantomas" then
                     let! definitive = fantomas [ None, key ]
                     if definitive.Contains(Format.argumentOf key) then states[key] <- CoverageState.Observed
                 else conditions.Add(14, "Fantomas is not declared in the workspace tool manifest")
@@ -764,6 +764,81 @@ type DotnetService(
                                         let! finished, result = finish handle execution (findingDiagnostics analysis) analysis None
                                         completed <- finished
                                         return result
+                                | Ok invocation when options.Checks = Some [ "analyzers" ] ->
+                                    let project = (AuthorizedInvocation.target invocation).Value
+                                    let projectKey = PathAuthorization.relativePath root project
+                                    let entry state = [{ Project = projectKey; TargetFramework = None; State = state }]
+                                    let evidence findings state reason =
+                                        Format.evidence findings (entry state) (reason |> Option.map (fun text -> [ 1, text ]) |> Option.defaultValue [])
+                                    let report = Path.Combine(handle.Paths.Directory, "analyzers.sarif")
+                                    if not (Format.toolDeclared root "fsharp-analyzers") then
+                                        match Format.concatenate handle.Paths [] with
+                                        | Error error -> return Error(analysisArtifactError error)
+                                        | Ok() ->
+                                            let execution =
+                                                { Status = ProcessStatus.Completed 0
+                                                  Duration = stopwatch.Elapsed
+                                                  StdoutPath = handle.Paths.Stdout
+                                                  StderrPath = handle.Paths.Stderr
+                                                  StdoutBytes = 0L
+                                                  StderrBytes = 0L
+                                                  StdoutEnded = true
+                                                  StderrEnded = true
+                                                  Stdin = StdinOutcome.None }
+                                            let analysis = evidence [] CoverageState.Unknown (Some "fsharp-analyzers is not declared in the workspace tool manifest")
+                                            let! finished, result = finish handle execution [] analysis None
+                                            completed <- finished
+                                            return result
+                                    elif File.Exists report || Directory.Exists report then
+                                        return Error(ArtifactFailure "analyzers report path is not fresh")
+                                    else
+                                        let arguments =
+                                            [ yield! [ "tool"; "run"; "fsharp-analyzers"; "--project"; project
+                                                       "--analyzers-path"; (AuthorizedInvocation.analyzersPath invocation).Value
+                                                       "--fail-on-type-errors"; "--report"; report ]
+                                              match options.Configuration with
+                                              | Some configuration -> yield! [ "--configuration"; configuration ]
+                                              | None -> () ]
+                                        let launch = AuthorizedInvocation.withArguments arguments invocation
+                                        match AuthorizedInvocation.revalidate launch with
+                                        | Error error -> return Error error
+                                        | Ok() ->
+                                            let queueTimeout = QueueTimeout $"analyze deadline expired before process launch, timeoutMs {int64 timeout.TotalMilliseconds}"
+                                            let! processResult = execute handle launch cancellationToken remaining (Some queueTimeout)
+                                            match processResult with
+                                            | Error(ArtifactQuotaExceeded message) -> return Ok(quotaResult message)
+                                            | Error error -> return Error(analysisArtifactError error)
+                                            | Ok(execution, _, _) ->
+                                                let findings, state, reason =
+                                                    match execution.Status with
+                                                    | ProcessStatus.TimedOut -> [], CoverageState.Unknown, Some "fsharp-analyzers timed out"
+                                                    | ProcessStatus.Cancelled -> [], CoverageState.Unknown, Some "fsharp-analyzers was cancelled"
+                                                    | ProcessStatus.Completed raw ->
+                                                        let code = if raw >= 251 && raw <= 255 then raw - 256 else raw
+                                                        match code with
+                                                        | 0 | -2 ->
+                                                            match Sarif.read root (Some projectKey) report with
+                                                            | Error SarifFailure.Missing -> [], CoverageState.Unknown, Some "fsharp-analyzers report is missing"
+                                                            | Error SarifFailure.Oversized -> [], CoverageState.Unknown, Some "fsharp-analyzers report exceeds size limit"
+                                                            | Error SarifFailure.Malformed -> [], CoverageState.Unknown, Some "fsharp-analyzers report is malformed"
+                                                            | Ok result when not result.ExecutionSuccessful -> result.Findings, CoverageState.Unknown, Some "analysis incomplete"
+                                                            | Ok result when code = -2 && result.Findings.IsEmpty -> [], CoverageState.Unknown, Some "fsharp-analyzers exit code and report disagree"
+                                                            | Ok result -> result.Findings, CoverageState.Observed, None
+                                                        | _ ->
+                                                            let reason =
+                                                                match code with
+                                                                | -1 -> "no analyzer DLLs found"
+                                                                | -3 -> "analyzer assemblies could not be loaded"
+                                                                | 18 -> "analyzer FSharp.Core version mismatch"
+                                                                | -5 -> "project type check failed"
+                                                                | -4 -> "analysis aborted"
+                                                                | 10 -> "project could not be loaded"
+                                                                | _ -> $"fsharp-analyzers exited with code {code}"
+                                                            [], CoverageState.Unknown, Some reason
+                                                let analysis = evidence findings state reason
+                                                let! finished, result = finish handle execution (findingDiagnostics analysis) analysis None
+                                                completed <- finished
+                                                return result
                                 | Ok invocation ->
                                     let queueTimeout = QueueTimeout $"analyze deadline expired before process launch, timeoutMs {int64 timeout.TotalMilliseconds}"
                                     let! processResult = execute handle invocation cancellationToken remaining (Some queueTimeout)

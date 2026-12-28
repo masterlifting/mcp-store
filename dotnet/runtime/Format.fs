@@ -35,7 +35,7 @@ type CsOwner =
     | Ambiguous
 
 module Format =
-    let private maxReportBytes = 16L * 1024L * 1024L
+    let internal maxReportBytes = 16L * 1024L * 1024L
     let private maxManifestBytes = 1024L * 1024L
     // Windows caps a command line at 32,767 characters; the margin covers the fixed arguments.
     let private maxBatchCharacters = 24000
@@ -169,7 +169,7 @@ module Format =
         | :? IOException
         | :? UnauthorizedAccessException -> None
 
-    let private declares (root: string) (relative: string) =
+    let private declares (root: string) (commandName: string) (relative: string) =
         try
             let path = Path.Combine(root, relative)
             if not (PathAuthorization.validateWorkspaceFile root relative) || FileInfo(path).Length > maxManifestBytes then false
@@ -183,7 +183,7 @@ module Format =
                         match tool.Value.TryGetProperty("commands") with
                         | true, commands when commands.ValueKind = JsonValueKind.Array ->
                             commands.EnumerateArray()
-                            |> Seq.exists (fun command -> command.ValueKind = JsonValueKind.String && command.GetString() = "fantomas")
+                            |> Seq.exists (fun command -> command.ValueKind = JsonValueKind.String && command.GetString() = commandName)
                         | _ -> false)
                 | _ -> false
         with
@@ -192,9 +192,9 @@ module Format =
         | :? IOException
         | :? UnauthorizedAccessException -> false
 
-    // dotnet tool run never downloads; it resolves only from a manifest, so the manifest decides whether a launch is meaningful.
-    let fantomasDeclared (root: string) =
-        [ ".config/dotnet-tools.json"; "dotnet-tools.json" ] |> List.exists (declares root)
+    // The producer never installs or restores tools and launches only commands declared in the workspace manifest; an undeclared command is inconclusive.
+    let toolDeclared (root: string) commandName =
+        [ ".config/dotnet-tools.json"; "dotnet-tools.json" ] |> List.exists (declares root commandName)
 
     let argumentOf (relative: string) = "./" + relative.Replace('\\', '/')
 
@@ -326,8 +326,8 @@ module Format =
             | [] when not observed.IsEmpty -> AnalysisVerdict.Findings
             | [] -> AnalysisVerdict.Clean
         { Verdict = verdict
-          ErrorCount = observed.Length
-          WarningCount = 0
+          ErrorCount = observed |> List.filter (fun item -> item.Severity = ErrorDiagnostic) |> List.length
+          WarningCount = observed |> List.filter (fun item -> item.Severity = WarningDiagnostic) |> List.length
           ObservedFindings = observed.Length
           Findings = List.truncate Budgets.MaxRetainedDiagnostics observed
           Coverage = coverage }
