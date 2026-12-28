@@ -70,8 +70,11 @@ module Vm =
         | Ok true, Some true -> Ready
         | _ -> Unknown
 
-    let command name (value: string) =
-        $"cmd.exe /d /s /c \"md {name} && cd {name} && {value} 1>stdout 2>stderr\""
+    let commandArguments name (value: string) =
+        $"/d /s /c \"md {name} && cd {name} && {value} 1>stdout 2>stderr\""
+
+    let command name value =
+        "cmd.exe " + commandArguments name value
 
     let private responseProperty (name: string) (text: string) (parse: JsonElement -> Result<'a, VmError>) =
         try

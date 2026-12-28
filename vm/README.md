@@ -7,8 +7,8 @@ distribution. It supports Windows Sandbox and Hyper-V guests.
 
 `preflight` lists owned Sandbox guests and provider availability. `create`, `start`,
 `execute`, `status`, `connect`, `stop`, and `destroy` manage owned Sandbox guests.
-Hyper-V supports `preflight`, `prepare`, `create`, `start`, `status`, `connect`,
-`stop`, and `destroy`. Hyper-V `execute` returns `UNSUPPORTED`. Only `create`
+Hyper-V supports `preflight`, `prepare`, `create`, `start`, `execute`, `status`,
+`connect`, `stop`, and `destroy`. Only `create`
 among guest lifecycle tools accepts a provider selector; the other guest tools
 route by guest ID. Windows Sandbox guests cannot restart after stopping.
 
@@ -119,6 +119,18 @@ absolute deadline; the host kills its process tree if a native call blocks past 
 - `connect` launches `vmconnect.exe localhost -G <vmId>` and returns
   `{id, console: "launched"}`. It neither proves login nor changes the record;
   `startupTimeoutMs` is ignored.
+- `execute` runs a command as the generated `mcp` administrator through
+  PowerShell Direct. Omit `runAs`; supplying it returns `UNSUPPORTED`.
+  `command` has 1–8000 characters, `timeoutMs` is 1000–43200000 (default
+  900000), and up to 32 input paths of at most 1024 characters are accepted.
+  Inputs must exist, have unique leaf names, contain no reparse points, and
+  total at most 256 MiB. The host checks inputs before the timeout budget;
+  transfer to `C:\vm\in\<n>` runs inside it.
+  The result contains `status`, `guest`, `stdout`, `stdoutBytes`,
+  `stdoutTruncated`, `stderr`, `stderrBytes`, `stderrTruncated`, `inputs`,
+  `outputPath`, and `exitCode` when exited. The inputs list maps caller paths
+  to guest paths when staging completed. The returned output snapshots are
+  bounded; byte counts report file lengths.
 - `destroy` accepts pending or created records, returning `{id, removed: true}`;
   a missing parent disk does not block destruction.
 
@@ -154,7 +166,23 @@ retained disposition and operator action. Raw native errors and credentials are 
 
 ## Limitations
 
-Hyper-V `execute` is unsupported. Hyper-V `prepare` and guest lifecycle
+Hyper-V commands run in a non-interactive PowerShell Direct logon: there is no
+desktop, nothing appears on the console, and guests have no network adapter.
+Inputs and outputs stay on the guest disk until `destroy`. `outputPath` is a
+guest path; read other files with another `execute` or through `connect`.
+A timeout or cancellation after the command may have started prompts a stop
+attempt after confirmed child exit; `guest` is `stopped` or `stopUnconfirmed`.
+Cancellation before the execute child launches runs no stop. Use `start` to run
+a stopped guest again. Allow one guest operation at a time except `status`, and
+use only one server per guest. The host input check precedes the child budgets.
+The execute child budget is `max(30, ceil(timeoutMs/1000) + 20)` seconds, plus
+up to 10 seconds for exit confirmation. A follow-up stop has a separate 120-second
+budget plus up to 10 seconds for exit confirmation. Runs longer than 30 minutes
+are not qualified. After a hard server kill
+during `execute`, end the orphaned `powershell.exe` child, then `stop` the guest;
+the guest lock returns `BUSY` until the child ends.
+
+Hyper-V `prepare` and guest lifecycle
 operations require manual qualification on a Hyper-V host, including the
 `LabConfig` bypass used when no virtual TPM is available. No release
 qualification is claimed. Console connect does not establish a login.

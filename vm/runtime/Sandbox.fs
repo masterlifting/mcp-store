@@ -148,6 +148,16 @@ module Sandbox =
                     return match failure with Some error -> Error error | None -> Ok(List.rev staged)
             }
 
+    let decodeOutput length (bytes: byte array) count =
+        let truncated = length > 16384L || count > 16384
+        let decoder = Encoding.UTF8.GetDecoder()
+        let chars = Array.zeroCreate<char> 16384
+        let mutable usedBytes = 0
+        let mutable usedChars = 0
+        let mutable completed = false
+        decoder.Convert(bytes, 0, min count 16384, chars, 0, chars.Length, not truncated, &usedBytes, &usedChars, &completed)
+        { Text = String(chars, 0, usedChars); Bytes = length; Truncated = truncated }
+
     let readOutput (path: string) =
         try
             let attributes = File.GetAttributes path
@@ -164,14 +174,7 @@ module Sandbox =
                 while count < bytes.Length && not doneReading do
                     let read = file.Read(bytes, count, bytes.Length - count)
                     if read = 0 then doneReading <- true else count <- count + read
-                let truncated = length > 16384L || count > 16384
-                let decoder = Encoding.UTF8.GetDecoder()
-                let chars = Array.zeroCreate<char> 16384
-                let mutable usedBytes = 0
-                let mutable usedChars = 0
-                let mutable completed = false
-                decoder.Convert(bytes, 0, min count 16384, chars, 0, chars.Length, not truncated, &usedBytes, &usedChars, &completed)
-                Ok { Text = String(chars, 0, usedChars); Bytes = length; Truncated = truncated }
+                Ok(decodeOutput length bytes count)
         with
         | :? FileNotFoundException
         | :? DirectoryNotFoundException -> Ok { Text = ""; Bytes = 0L; Truncated = false }
@@ -191,6 +194,7 @@ module Sandbox =
             return
                 match result with
                 | ExitUnconfirmed -> if cancellationToken.IsCancellationRequested then Cancelled else TimedOut
+                | CancelledBeforeLaunch -> Cancelled
                 | other -> other
         }
 
@@ -242,6 +246,9 @@ module Sandbox =
                     | Cancelled
                     | TimedOut ->
                         result <- attempt
+                        finished <- true
+                    | CancelledBeforeLaunch ->
+                        result <- Cancelled
                         finished <- true
                     | _ ->
                         let delay = min (TimeSpan.FromMilliseconds 250.0) (max TimeSpan.Zero (timeout - clock.Elapsed))

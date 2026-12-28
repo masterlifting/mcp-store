@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('preflight', 'prepare', 'reconcile', 'create', 'start', 'stop', 'status', 'connect', 'destroy', 'reconcile-guest')]
+    [ValidateSet('preflight', 'prepare', 'reconcile', 'create', 'start', 'stop', 'status', 'connect', 'destroy', 'reconcile-guest', 'execute')]
     [string] $Operation
 )
 
@@ -19,6 +19,7 @@ $script:Step = 'request'
 $script:Secret = $null
 $script:Response = $null
 $script:Deadline = [DateTime]::MaxValue
+$script:Started = [DateTime]::UtcNow
 $script:CleanupGrace = [TimeSpan]::FromSeconds(20)
 $script:Dir = $null
 $script:Journal = $null
@@ -136,7 +137,7 @@ function Test-Guid($value) {
 
 function Read-Request {
     $stream = [Console]::OpenStandardInput()
-    $buffer = New-Object byte[] 65536
+    $buffer = New-Object byte[] 393216
     $count = 0
     $terminated = $false
     while ($true) {
@@ -166,7 +167,7 @@ function Assert-Request($request, [string[]] $names) {
         $value = $request.$name
         if ($name -ceq 'budgetSeconds') {
             if ($value -isnot [int] -and $value -isnot [long]) { Stop-With 'INVALID_INPUT' 'request' }
-            if ($value -lt 30 -or $value -gt 36000) { Stop-With 'INVALID_INPUT' 'request' }
+            if ($value -lt 30 -or $value -gt 43220) { Stop-With 'INVALID_INPUT' 'request' }
         } elseif ($name -ceq 'attemptId') {
             if (-not (Test-Guid $value)) { Stop-With 'INVALID_INPUT' 'request' }
         } elseif ($Operation -ceq 'prepare' -and ($name -ceq 'iso' -or $name -ceq 'workPath' -or $name -ceq 'path')) {
@@ -186,8 +187,27 @@ function Assert-GuestRequest($request, [string[]] $names) {
                 if (-not (Test-Guid $value)) { Stop-With 'INVALID_INPUT' 'request' }
             }
             'budgetSeconds' {
-                if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 30 -or $value -gt 36000) {
+                if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 30 -or $value -gt 43220) {
                     Stop-With 'INVALID_INPUT' 'request'
+                }
+            }
+            'name' {
+                if ($value -isnot [string] -or $value -cnotmatch '\A[0-9a-f]{32}\z') { Stop-With 'INVALID_INPUT' 'request' }
+            }
+            'command' {
+                if ($value -isnot [string] -or $value.Length -lt 1 -or $value.Length -gt 8200) { Stop-With 'INVALID_INPUT' 'request' }
+            }
+            'timeoutMs' {
+                if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 1000 -or $value -gt 43200000) { Stop-With 'INVALID_INPUT' 'request' }
+            }
+            'inputs' {
+                if ($value -isnot [array] -or $value.Count -gt 32) { Stop-With 'INVALID_INPUT' 'request' }
+                foreach ($inputItem in $value) {
+                    if (-not (Test-Shape $inputItem @('host', 'leaf')) -or
+                        $inputItem.host -isnot [string] -or $inputItem.host.Length -lt 1 -or
+                        $inputItem.leaf -isnot [string] -or $inputItem.leaf.Length -lt 1 -or
+                        $inputItem.leaf -ceq '.' -or $inputItem.leaf -ceq '..' -or
+                        $inputItem.leaf.IndexOfAny([char[]]'\/:') -ge 0) { Stop-With 'INVALID_INPUT' 'request' }
                 }
             }
             'startupTimeoutMs' {
@@ -1319,6 +1339,105 @@ function Invoke-StartGuest($request) {
     }
 }
 
+function Invoke-ExecuteGuest($request) {
+    Assert-GuestRequest $request @('id', 'directory', 'name', 'command', 'inputs', 'timeoutMs', 'budgetSeconds')
+    $script:Deadline = $script:Started.AddSeconds([double]$request.budgetSeconds)
+    $limit = $script:Started.AddMilliseconds([double]$request.timeoutMs)
+    if (($script:Deadline - $script:CleanupGrace) -lt $limit) { $limit = $script:Deadline - $script:CleanupGrace }
+    Assert-GuestEnvironment
+    $directory = Get-ExistingGuestDirectory $request
+    $script:Step = 'lock'
+    $lock = Open-GuestLock ([IO.Path]::GetDirectoryName($directory)) $request.id
+    try {
+        $record = Get-OwnedGuestRecord $directory $request.id $true
+        $script:Step = 'base'
+        try {
+            $base = [IO.Path]::GetDirectoryName($record.parent)
+            $credential = Import-Clixml -LiteralPath (Join-Path $base $script:Names.Credential) -ErrorAction Stop
+            if ($credential -isnot [pscredential] -or $credential.UserName -cne $script:Account) { Stop-With 'BASE_REQUIRED' 'base' }
+            $script:Secret = $credential.Password
+        } catch { Stop-With 'BASE_REQUIRED' 'base' }
+        $vm = Get-OwnedGuestVm $record
+        if ($vm.State -ne 'Running') { Stop-With 'NOT_RUNNING' 'vm' }
+        $script:Step = 'session'
+        $session = New-PSSession -VMId $vm.Id -Credential $credential -ErrorAction Stop
+        try {
+            $script:Step = 'inputs'
+            $inputDirectory = 'C:\vm\in\' + $request.name
+            Invoke-Command -Session $session -ArgumentList $inputDirectory -ScriptBlock {
+                param($inputDirectory)
+                $ErrorActionPreference = 'Stop'
+                [void][IO.Directory]::CreateDirectory($inputDirectory)
+                [void][IO.Directory]::CreateDirectory('C:\vm\out')
+            } -ErrorAction Stop
+            $staged = $true
+            foreach ($inputItem in $request.inputs) {
+                if ([DateTime]::UtcNow -ge $limit) { $staged = $false; break }
+                Copy-Item -ToSession $session -LiteralPath $inputItem.host -Destination ($inputDirectory + '\' + $inputItem.leaf) -Recurse -Force -ErrorAction Stop
+            }
+            $status = 'timedOut'
+            $exitCode = $null
+            if ($staged -and [DateTime]::UtcNow -lt $limit) {
+                $script:Step = 'run'
+                $remaining = [int][Math]::Max(0, [Math]::Min([int]::MaxValue, [Math]::Floor(($limit - [DateTime]::UtcNow).TotalMilliseconds)))
+                $result = Invoke-Command -Session $session -ArgumentList $request.command, $remaining -ScriptBlock {
+                    param($command, $remaining)
+                    $ErrorActionPreference = 'Stop'
+                    $info = New-Object System.Diagnostics.ProcessStartInfo
+                    $info.FileName = 'C:\Windows\System32\cmd.exe'
+                    $info.Arguments = $command
+                    $info.WorkingDirectory = 'C:\vm\out'
+                    $info.UseShellExecute = $false
+                    $info.CreateNoWindow = $true
+                    $process = New-Object System.Diagnostics.Process
+                    $process.StartInfo = $info
+                    try {
+                        if (-not $process.Start()) { throw 'process start failed' }
+                        if ($process.WaitForExit([int]$remaining)) {
+                            return @{ status = 'exited'; exitCode = $process.ExitCode }
+                        }
+                        return @{ status = 'timedOut'; exitCode = $null }
+                    } finally { $process.Dispose() }
+                } -ErrorAction Stop
+                $status = $result.status
+                $exitCode = $result.exitCode
+            }
+            $script:Step = 'output'
+            $output = Invoke-Command -Session $session -ArgumentList $request.name -ScriptBlock {
+                param($name)
+                $ErrorActionPreference = 'Stop'
+                function Read-Snapshot([string] $path) {
+                    try {
+                        $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                    } catch [IO.FileNotFoundException] { return @{ bytes = 0; data = '' } }
+                      catch [IO.DirectoryNotFoundException] { return @{ bytes = 0; data = '' } }
+                    try {
+                        $length = $stream.Length
+                        $buffer = New-Object byte[] 16385
+                        $count = 0
+                        $maximum = [int][Math]::Min($buffer.Length, $length)
+                        while ($count -lt $maximum) {
+                            $read = $stream.Read($buffer, $count, $maximum - $count)
+                            if ($read -eq 0) { break }
+                            $count += $read
+                        }
+                        return @{ bytes = $length; data = [Convert]::ToBase64String($buffer, 0, $count) }
+                    } finally { $stream.Dispose() }
+                }
+                $root = 'C:\vm\out\' + $name
+                return @{ stdout = (Read-Snapshot ($root + '\stdout')); stderr = (Read-Snapshot ($root + '\stderr')) }
+            } -ErrorAction Stop
+            $script:Response = @{ ok = $true; code = 'OK'; step = 'output'; data = @{
+                status = $status; staged = $staged; exitCode = $exitCode
+                stdout = $output.stdout.data; stdoutBytes = $output.stdout.bytes
+                stderr = $output.stderr.data; stderrBytes = $output.stderr.bytes
+            } }
+        } finally {
+            Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+        }
+    } finally { $lock.Dispose() }
+}
+
 function Invoke-StopGuest($request) {
     Assert-GuestRequest $request @('id', 'directory', 'budgetSeconds')
     $script:Deadline = [DateTime]::UtcNow.AddSeconds([double]$request.budgetSeconds)
@@ -1583,6 +1702,7 @@ function Invoke-Main {
             'connect' { Invoke-ConnectGuest $request }
             'destroy' { Invoke-DestroyGuest $request }
             'reconcile-guest' { Invoke-ReconcileGuest $request }
+            'execute' { Invoke-ExecuteGuest $request }
         }
     } catch {
         $thrown = $_.TargetObject
