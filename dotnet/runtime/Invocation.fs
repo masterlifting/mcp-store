@@ -2,6 +2,8 @@ namespace Mcp.Dotnet
 
 open System
 open System.IO
+open System.Xml
+open System.Xml.Linq
 
 type ArtifactPaths =
     { Directory: string
@@ -21,7 +23,8 @@ type private InvocationData =
       Stdin: string
       Environment: Map<string, string>
       Timeout: TimeSpan
-      AuthorizedPath: AuthorizedPath }
+      AuthorizedPath: AuthorizedPath
+      AnalyzersPath: string option }
 
 type AuthorizedInvocation = private AuthorizedInvocation of invocation: InvocationData
 
@@ -107,14 +110,47 @@ module AuthorizedInvocation =
     let stdin (AuthorizedInvocation invocation) = invocation.Stdin
     let environment (AuthorizedInvocation invocation) = invocation.Environment
     let target (AuthorizedInvocation invocation) = invocation.AuthorizedPath.Target
+    let analyzersPath (AuthorizedInvocation invocation) = invocation.AnalyzersPath
 
     let withArguments arguments (AuthorizedInvocation invocation) =
         AuthorizedInvocation { invocation with Arguments = arguments }
 
     let revalidate (AuthorizedInvocation invocation) =
-        PathAuthorization.revalidate invocation.AuthorizedPath
+        result {
+            do! PathAuthorization.revalidate invocation.AuthorizedPath
+            match invocation.AnalyzersPath with
+            | Some path when not (PathAuthorization.validateWorkspaceDirectory invocation.WorkspaceRoot (Path.GetRelativePath(invocation.WorkspaceRoot, path))) ->
+                return! Error(UnauthorizedPath "analyzersPath changed before launch")
+            | _ -> return ()
+        }
 
 module Invocation =
+    let private maxProjectBytes = 1024 * 1024
+
+    let private validateAnalyzerProject path =
+        try
+            use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+            let buffer = Array.zeroCreate<byte> (maxProjectBytes + 1)
+            let mutable count = 0
+            let mutable reading = true
+            while reading && count < buffer.Length do
+                let read = stream.Read(buffer, count, buffer.Length - count)
+                if read = 0 then reading <- false else count <- count + read
+            if count > maxProjectBytes then
+                Error(InvalidInput "analyzers project exceeds size limit")
+            else
+                use input = new MemoryStream(buffer, 0, count, false)
+                let settings = XmlReaderSettings(DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null)
+                use reader = XmlReader.Create(input, settings)
+                let document = XDocument.Load reader
+                if document.Descendants() |> Seq.exists (fun element -> element.Name.LocalName = "TargetFrameworks" && not (String.IsNullOrWhiteSpace element.Value)) then
+                    Error(InvalidInput "analyzers does not support multi-target projects")
+                else Ok()
+        with
+        | :? XmlException -> Error(InvalidInput "analyzers project XML is malformed")
+        | :? IOException
+        | :? UnauthorizedAccessException -> Error(InvalidInput "analyzers project could not be read")
+
     let private targetArgument root target =
         match target with
         | Some path -> [ Path.GetFullPath path ]
@@ -157,7 +193,8 @@ module Invocation =
                       Stdin = ""
                       Environment = Map.empty
                       Timeout = timeout
-                      AuthorizedPath = authorized }
+                      AuthorizedPath = authorized
+                      AnalyzersPath = None }
         }
 
     // includeFile is workspace-relative: dotnet format silently matches nothing for an absolute --include.
@@ -172,9 +209,29 @@ module Invocation =
     let analyze workspaceRoot (dotnetHost: string) budgets (options: AnalyzeOptions) (paths: ArtifactPaths) =
         result {
             let isFormat = options.Checks = Some [ "format" ]
+            let isAnalyzers = options.Checks = Some [ "analyzers" ]
+            let checks = options.Checks |> Option.defaultValue [ "diagnostics" ]
+            do!
+                if checks <> [ "diagnostics" ] && checks <> [ "format" ] && checks <> [ "analyzers" ] then
+                    Error(InvalidInput "checks supports exactly one of: diagnostics, format, analyzers")
+                elif isAnalyzers && not (options.Target |> Option.exists (fun target -> String.Equals(Path.GetExtension target, ".fsproj", StringComparison.OrdinalIgnoreCase))) then
+                    Error(InvalidInput "analyzers requires one .fsproj target")
+                elif isAnalyzers && options.NoRestore.IsSome then
+                    Error(InvalidInput "noRestore is not supported for analyzers")
+                elif isAnalyzers && options.AnalyzersPath.IsNone then
+                    Error(InvalidInput "analyzersPath is required for analyzers")
+                elif not isAnalyzers && options.AnalyzersPath.IsSome then
+                    Error(InvalidInput "analyzersPath is only supported for analyzers")
+                else
+                    Ok()
             let! authorized =
                 if isFormat then PathAuthorization.authorizeFormat workspaceRoot options.Target
                 else PathAuthorization.authorize VerificationOperation.Analyze workspaceRoot options.Target
+            do!
+                match isAnalyzers, authorized.Target with
+                | true, Some target -> validateAnalyzerProject target
+                | true, None -> Error(InvalidInput "analyzers requires one .fsproj target")
+                | false, _ -> Ok()
             let! executable = AuthorizedInvocation.validateInjectedHost authorized.WorkspaceRoot dotnetHost
             let hasExtension extension =
                 authorized.Target
@@ -186,9 +243,12 @@ module Invocation =
                 return! Error(InvalidInput "noRestore is not supported for .fsx targets")
             let! configuration = ConfigurationName.validate options.Configuration
             let! timeout = Budgets.validateTimeout budgets options.Timeout
-            let checks = options.Checks |> Option.defaultValue [ "diagnostics" ]
-            if checks <> [ "diagnostics" ] && checks <> [ "format" ] then
-                return! Error(InvalidInput "checks supports exactly one of: diagnostics, format")
+            let! analyzersPath =
+                match options.AnalyzersPath with
+                | Some path when PathAuthorization.validateWorkspaceDirectory authorized.WorkspaceRoot path ->
+                    Ok(Some(Path.GetFullPath(path, authorized.WorkspaceRoot)))
+                | Some _ -> Error(UnauthorizedPath "analyzersPath must be an existing workspace-relative directory without reparse points")
+                | None -> Ok None
             if isFormat then
                 if options.Configuration.IsSome then
                     return! Error(InvalidInput "configuration is not supported for the format check")
@@ -198,8 +258,7 @@ module Invocation =
             if isScript && not isFormat then
                 do! validateScriptWorker worker
             let arguments =
-                if isFormat then
-                    // Format steps are built per run by the service and launched through withArguments.
+                if isFormat || isAnalyzers then
                     []
                 elif isScript then
                     [ "fsi"; "--nologo"; "-r:FSharp.Compiler.Service"; "--exec"; worker; "--"
@@ -220,7 +279,8 @@ module Invocation =
                       Stdin = ""
                       Environment = Map.empty
                       Timeout = timeout
-                      AuthorizedPath = authorized }
+                      AuthorizedPath = authorized
+                      AnalyzersPath = analyzersPath }
         }
 
     let test workspaceRoot (dotnetHost: string) budgets (options: TestOptions) (paths: ArtifactPaths) =
@@ -255,7 +315,8 @@ module Invocation =
                       Stdin = ""
                       Environment = Map.empty
                       Timeout = timeout
-                      AuthorizedPath = authorized }
+                      AuthorizedPath = authorized
+                      AnalyzersPath = None }
         }
 
     let run workspaceRoot (dotnetHost: string) budgets (options: RunOptions) (_paths: ArtifactPaths) =
@@ -289,5 +350,6 @@ module Invocation =
                           Stdin = options.Stdin
                           Environment = options.Environment
                           Timeout = timeout
-                          AuthorizedPath = authorized }
+                          AuthorizedPath = authorized
+                          AnalyzersPath = None }
         }

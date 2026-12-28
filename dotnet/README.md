@@ -79,9 +79,9 @@ consumer descriptor, launcher, and tool-facing contracts.
 `analyze` runs a fresh non-incremental build for a workspace-relative `target`
 project, solution, or `.cs` file-based app. It also checks `.fsx` scripts as
 described below. Inputs
-include `configuration`, `noRestore`, `checks` (exactly one of `diagnostics` or
-`format`), and `timeoutMs`. The `format` check is described under Format and also
-accepts `.fs` targets.
+include `configuration`, `noRestore`, `checks` (exactly one of `diagnostics`,
+`format`, or `analyzers`), `analyzersPath`, and `timeoutMs`. The `format` check
+is described under Format and also accepts `.fs` targets.
 
 The result contains `ok`, `runId`, `operation`, `status`, `exitCode`,
 `durationMs`, `verdict`, `reason`, `errorCount`, `warningCount`,
@@ -204,6 +204,43 @@ Inconclusive script reasons are:
 | `script check was cancelled` |
 | `script result validation exceeded the deadline` |
 | `script result validation was cancelled` |
+
+### F# analyzers
+
+`checks: ["analyzers"]` opts in to checking one workspace-relative `.fsproj`.
+Supply `analyzersPath` as an existing workspace-relative directory; it is rejected
+for other checks. The workspace tool manifest supplies the `fsharp-analyzers` CLI
+pin, and the workspace supplies the analyzer DLLs. The tool is not installed or
+restored by the server. `noRestore` is rejected; `configuration` is passed only
+when supplied. The equivalent command, run from the workspace root, is:
+
+```text
+dotnet tool run fsharp-analyzers --project <abs .fsproj> --analyzers-path <abs dir> --fail-on-type-errors --report <file.sarif> [--configuration <c>]
+```
+
+The CLI performs a design-time build and may restore packages. Analyzers execute
+as code from the workspace. The CLI loads only `*Analyzer*.dll` files and silently
+skips unloadable DLLs. Containment validates the analyzer directory and its
+ancestors, not each DLL. Multi-target projects are rejected when the project file
+itself declares a non-empty `TargetFrameworks`; values from imports are not detected.
+The SARIF report is limited to 16 MiB. Coverage has one project entry, observed
+only for a valid complete report. Findings include `analyzers` checker and may
+have `unclassified` severity; error and warning counts exclude that severity.
+
+Inconclusive reasons include:
+
+- `fsharp-analyzers is not declared in the workspace tool manifest`
+- `fsharp-analyzers report is missing`, `fsharp-analyzers report exceeds size limit`,
+  `fsharp-analyzers report is malformed`
+- `analysis incomplete`, `fsharp-analyzers exit code and report disagree`
+- `no analyzer DLLs found`, `analyzer assemblies could not be loaded`,
+  `analyzer FSharp.Core version mismatch`, `project type check failed`,
+  `analysis aborted`, `project could not be loaded`
+- `fsharp-analyzers exited with code <n>`, `fsharp-analyzers timed out`,
+  `fsharp-analyzers was cancelled`, and the shared analysis budget reason.
+
+Omit the opt-in and `analyzersPath` to use the default compiler diagnostics.
+To roll back this capability, revert the change; compiler diagnostics remain available.
 
 ### Format
 

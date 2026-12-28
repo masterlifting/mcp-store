@@ -32,6 +32,7 @@
     <Compile Include="runtime/Binlog.fs" />
     <Compile Include="runtime/ScriptResult.fs" />
     <Compile Include="runtime/Format.fs" />
+    <Compile Include="runtime/Sarif.fs" />
     <Compile Include="runtime/Service.fs" />
     <Compile Include="../infrastructure/mcp/Adapter.fs" />
     <Compile Include="protocol/Host.fs" />

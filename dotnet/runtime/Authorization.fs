@@ -226,6 +226,21 @@ module PathAuthorization =
         | :? ArgumentException
         | :? NotSupportedException -> false
 
+    let internal validateWorkspaceDirectory root value =
+        try
+            let full = normalize (Path.Combine(root, value))
+            not (String.IsNullOrWhiteSpace value)
+            && not (Path.IsPathRooted value)
+            && within root full
+            && Directory.Exists full
+            && not (isReparse full)
+            && Result.isOk (validateAncestors (Some root) full)
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException
+        | :? ArgumentException
+        | :? NotSupportedException -> false
+
     let private authorizeWith formatCheck operation workspaceRoot target : Result<AuthorizedPath, VerificationError> =
         result {
             let! root = validateWorkspace workspaceRoot

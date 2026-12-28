@@ -400,7 +400,7 @@ module ArtifactFiles =
                             item.Findings
                             |> List.map (fun finding ->
                                 {| checker = finding.Checker.ToString().ToLowerInvariant()
-                                   severity = if finding.Severity = ErrorDiagnostic then "error" else "warning"
+                                   severity = DiagnosticSeverity.name finding.Severity
                                    code = finding.Code
                                    project = finding.Project
                                    targetFramework = finding.TargetFramework

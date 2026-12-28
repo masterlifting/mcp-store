@@ -207,7 +207,11 @@ module Budgets =
         let maxTextItems = max 1 (budgets.TotalToolResultSize / max 1 budgets.MessageMaxLength)
         let findings =
             evidence.Findings
-            |> List.sortBy (fun finding -> if finding.Severity = ErrorDiagnostic then 0 else 1)
+            |> List.sortBy (fun finding ->
+                match finding.Severity with
+                | ErrorDiagnostic -> 0
+                | WarningDiagnostic -> 1
+                | UnclassifiedDiagnostic -> 2)
             |> List.truncate (min (budgets.InitialErrors + budgets.InitialWarnings) maxTextItems)
             |> List.map (fun finding ->
                 { finding with
