@@ -21,6 +21,7 @@ module private Code =
 
 module private Limit =
     let callTimeout = TimeSpan.FromSeconds 30.0
+    let cloneTimeout = TimeSpan.FromMinutes 10.0
     let output = 32 * 1024 * 1024
     let diagnosticsRead = 16 * 1024
     let diagnosticsShown = 300
@@ -135,14 +136,15 @@ let private runProcess
     (executable: string)
     (root: string)
     (deadline: DateTimeOffset option)
+    (callTimeout: TimeSpan)
     (arguments: string list)
     (input: byte array)
     (token: CancellationToken)
     : Task<Result<ProcessOutcome, RuntimeError>> = task {
     let allowed =
         match deadline with
-        | Some limit -> min Limit.callTimeout (limit - DateTimeOffset.UtcNow)
-        | None -> Limit.callTimeout
+        | Some limit -> min callTimeout (limit - DateTimeOffset.UtcNow)
+        | None -> callTimeout
 
     let info =
         ProcessStartInfo(
@@ -211,11 +213,13 @@ let private runProcess
     | :? InvalidOperationException as error -> return fail Code.failed error.Message
 }
 
-let private gitWith (flags: string list) (repository: Repository) (arguments: string list) (input: byte array) = async {
+let private gitWithTimeout (callTimeout: TimeSpan) (flags: string list) (repository: Repository) (arguments: string list) (input: byte array) = async {
     let! token = Async.CancellationToken
 
-    return! Async.AwaitTask(runProcess repository.Executable repository.Root repository.Deadline (flags @ arguments) input token)
+    return! Async.AwaitTask(runProcess repository.Executable repository.Root repository.Deadline callTimeout (flags @ arguments) input token)
 }
+
+let private gitWith = gitWithTimeout Limit.callTimeout
 
 let private git = gitWith Arg.hardening
 
@@ -470,6 +474,104 @@ module private ChangeArg =
 
 let private objectIdPattern = Regex("^([0-9a-f]{40}|[0-9a-f]{64})$", RegexOptions.CultureInvariant)
 
+type RepositoryClone = {
+    Url: string
+    ClonePath: string
+    Branch: string
+    BaseCommit: string
+    BaseBranch: string option
+}
+
+let private invalidBaseRef (message: string) : Result<'a, RuntimeError> = Error(codedInput ChangesCodes.invalidBaseRef message)
+
+let cloneRepository (url: string) (clonePath: string) (taskId: string) (baseBranch: string option) : Async<Result<RepositoryClone, RuntimeError>> = asyncResult {
+    if
+        String.IsNullOrWhiteSpace url
+        || String.IsNullOrWhiteSpace clonePath
+        || not (Path.IsPathFullyQualified clonePath)
+        || String.IsNullOrWhiteSpace taskId
+    then
+        return! fail Code.ambiguous "clone requires a URL, an absolute path, and a task ID"
+
+    let! path, parent =
+        try
+            let path = normalizePath clonePath
+            let parent = Path.GetDirectoryName path
+            if String.IsNullOrWhiteSpace parent then
+                fail Code.ambiguous "clone path must have a parent"
+            else
+                Ok(path, parent)
+        with
+        | :? ArgumentException as error -> fail Code.ambiguous error.Message
+        | :? NotSupportedException as error -> fail Code.ambiguous error.Message
+        | :? PathTooLongException as error -> fail Code.ambiguous error.Message
+
+    let! _ =
+        try
+            let exists =
+                try
+                    File.GetAttributes path |> ignore
+                    true
+                with
+                | :? FileNotFoundException
+                | :? DirectoryNotFoundException -> false
+
+            if exists then
+                fail Code.ambiguous "clone path already exists"
+            else
+                Directory.CreateDirectory parent |> ignore
+                Ok()
+        with
+        | :? IOException as error -> fail Code.ambiguous error.Message
+        | :? UnauthorizedAccessException as error -> fail Code.ambiguous error.Message
+
+    let! executable =
+        resolveGit ()
+        |> Option.map Ok
+        |> Option.defaultValue (fail Code.unavailable "git was not found on an absolute PATH entry")
+
+    let parentRepository = { Executable = executable; Root = parent; Deadline = None }
+    // Cloning may transfer a full repository and needs more time than local Git calls.
+    let! outcome =
+        gitWithTimeout Limit.cloneTimeout Arg.common parentRepository [ "clone"; "--no-recurse-submodules"; "--origin"; "origin"; "--"; url; path ] [||]
+
+    if outcome.Truncated then
+        return! fail Code.outputTooLarge "git clone produced more output than the bound allows"
+    elif outcome.ExitCode <> 0 then
+        return! fail Code.failed $"git clone exited {outcome.ExitCode}"
+
+    let! repository = openRepositoryWithin path None
+    let branch = "task/" + taskId.ToLowerInvariant()
+    let! _ = run repository [ "check-ref-format"; "refs/heads/" + branch ] [||]
+    let! reference = asyncResult {
+        match baseBranch with
+        | Some name ->
+            if String.IsNullOrWhiteSpace name then
+                return! invalidBaseRef "baseBranch must be a literal branch name"
+            let! checkedName = git repository [ "check-ref-format"; "--branch"; name ] [||]
+            if checkedName.ExitCode <> 0 || trimmed checkedName.Output <> name then
+                return! invalidBaseRef "baseBranch must be a literal branch name"
+            return "refs/remotes/origin/" + name
+        | None -> return "refs/remotes/origin/HEAD"
+    }
+    // A missing branch is a caller error, so a failed lookup is not reported as a Git failure.
+    let! baseOutput =
+        git repository [ "rev-parse"; "--verify"; "--quiet"; "--end-of-options"; reference + "^{commit}" ] [||]
+    let baseCommit = trimmed baseOutput.Output
+
+    if baseOutput.ExitCode <> 0 || not (objectIdPattern.IsMatch baseCommit) then
+        return! invalidBaseRef $"base branch {reference} does not resolve to a commit"
+
+    let! _ = run repository [ "switch"; "--no-track"; "-c"; branch; baseCommit ] [||]
+    return {
+        Url = url
+        ClonePath = path
+        Branch = branch
+        BaseCommit = baseCommit
+        BaseBranch = baseBranch
+    }
+}
+
 let private gitlinkMode = "160000"
 
 // Fails closed on any path Git did not report as valid UTF-8 instead of replacing characters.
@@ -480,8 +582,6 @@ let private strictTokens (bytes: byte array) : Result<string list, RuntimeError>
         Ok((strictUtf8.GetString bytes).Split('\000', StringSplitOptions.RemoveEmptyEntries) |> Array.toList)
     with :? DecoderFallbackException ->
         fail Code.ambiguous "git reported a path that is not valid UTF-8"
-
-let private invalidBaseRef (message: string) : Result<'a, RuntimeError> = Error(codedInput ChangesCodes.invalidBaseRef message)
 
 // Change-tracking failures use CHANGES_* codes; the shared Git helpers keep emitting CHECKLIST_* for checklists.
 let private changeBoundary (outcome: Result<'a, RuntimeError>) : Result<'a, RuntimeError> =
@@ -687,24 +787,6 @@ let private emptyTreeId (repository: Repository) : Async<Result<string, RuntimeE
         return! fail Code.failed "git returned an unexpected empty tree object id"
 }
 
-// Resolving first and passing object ids on keeps the user-supplied ref out of merge-base.
-let private resolveBase (repository: Repository) (reference: string) (head: string) : Async<Result<string, RuntimeError>> = asyncResult {
-    let! resolved =
-        git repository [ "rev-parse"; "--verify"; "--quiet"; "--end-of-options"; reference + "^{commit}" ] [||]
-    let commit = trimmed resolved.Output
-
-    if resolved.ExitCode <> 0 || not (objectIdPattern.IsMatch commit) then
-        return! invalidBaseRef $"baseRef '{reference}' does not resolve to a commit"
-    else
-        let! merge = git repository [ "merge-base"; commit; head ] [||]
-        let oid = trimmed merge.Output
-
-        if merge.ExitCode <> 0 || not (objectIdPattern.IsMatch oid) then
-            return! invalidBaseRef $"baseRef '{reference}' shares no history with HEAD"
-        else
-            return oid
-}
-
 let private ignoredIncludes (repository: Repository) (includes: string list) : Async<Result<string list, RuntimeError>> = asyncResult {
     let! outputs =
         batches includes |> traverse (fun batch -> run repository (ChangeArg.ignored @ batch) [||])
@@ -803,63 +885,6 @@ let private observeChanges (repository: Repository) (baseline: ChangeBaseline) :
         }
 }
 
-// Dirty-at-baseline paths are the uncommitted differences from HEAD at capture, plus explicit ignored includes.
-let private captureBaseline (repository: Repository) (request: ChangeBaselineRequest) : Async<Result<ChangeBaseline, RuntimeError>> = asyncResult {
-    let includes = Set.ofList request.Includes
-    let! head = headCommit repository
-
-    let! baseOid =
-        match request.BaseRef, head with
-        | Some reference, Some oid -> resolveBase repository reference oid
-        | Some _, None -> async { return invalidBaseRef "baseRef cannot be used while HEAD has no commit" }
-        | None, Some oid -> async { return Ok oid }
-        | None, None -> emptyTreeId repository
-
-    do! rejectSecretIncludes request.Includes
-    let! secrets = trackedSecrets repository
-    let! pathspecs = worktreePathspecs secrets
-    // Includes must be existing-or-missing literal files, never directories, links or secrets.
-    let! _ = identifyFiles repository request.Includes
-    let! statusOutput =
-        runWith Arg.common repository (ChangeArg.status @ [ "--untracked-files=all"; "--" ] @ pathspecs) [||]
-    let! status = parseStatus statusOutput
-    let! ignored = ignoredIncludes repository request.Includes
-
-    let discovered =
-        (status |> List.map _.StatusPath) @ ignored
-        |> List.distinct
-        |> List.filter (inScope includes)
-        |> List.filter (ChangePaths.secretLike >> not)
-        |> sortedOrdinal
-
-    do! exceedsBound ChangesCodes.baselineTooLarge ChangesRules.maxDirty "the dirty-at-baseline set" discovered
-
-    match unsafeDiscovered discovered with
-    | Some path -> return! fail Code.ambiguous $"'{path}' is not a safe repository-relative path"
-    | None ->
-        do! rejectStatusProblems status (discovered @ request.Includes |> List.distinct)
-        let! identities = identifyFiles repository discovered
-        let! indexed = indexIdentities repository discovered
-        let! committedIds = headIdentities repository head discovered
-
-        return
-            ({
-                Base = baseOid
-                BaseRef = request.BaseRef
-                DirtyAtBaseline =
-                    discovered
-                    |> List.map (fun path ->
-                        ({
-                            Identity = ({ Path = path; ContentId = identities[path] }: FileIdentity)
-                            IndexId = identityOrAbsent indexed path
-                            HeadId = identityOrAbsent committedIds path
-                        }
-                        : DirtyPath))
-                Includes = request.Includes
-            }
-            : ChangeBaseline)
-}
-
 // Declared checklist paths are re-identified around a command; change tracking observes Git within a deadline.
 let observer (root: string) : PathObserver =
     let inRepository (operation: Repository -> Async<Result<'a, RuntimeError>>) = asyncResult {
@@ -867,11 +892,11 @@ let observer (root: string) : PathObserver =
         return! operation repository
     }
 
-    let inChanges (operation: Repository -> Async<Result<'a, RuntimeError>>) : Async<Result<'a, RuntimeError>> = async {
+    let inChanges path (operation: Repository -> Async<Result<'a, RuntimeError>>) : Async<Result<'a, RuntimeError>> = async {
         let deadline = DateTimeOffset.UtcNow + Limit.observationDeadline
 
         let! outcome = asyncResult {
-            let! repository = openRepositoryWithin root (Some deadline)
+            let! repository = openRepositoryWithin path (Some deadline)
             return! operation repository
         }
 
@@ -880,6 +905,28 @@ let observer (root: string) : PathObserver =
 
     {
         Identify = fun paths -> inRepository (fun repository -> identifyPaths repository paths)
-        CaptureBaseline = fun request -> inChanges (fun repository -> captureBaseline repository request)
-        ObserveChanges = fun baseline -> inChanges (fun repository -> observeChanges repository baseline)
+        Allocate =
+            fun path request taskId -> asyncResult {
+                let! name = cloneName request.Repository
+                do! rejectSecretIncludes request.Includes
+                let! clone = async {
+                    let! outcome = cloneRepository request.Repository path taskId request.BaseBranch
+                    return changeBoundary outcome
+                }
+                let! _ = inChanges path (fun repository -> identifyFiles repository request.Includes)
+                return
+                    ({
+                        Name = name
+                        Url = request.Repository
+                        Branch = clone.Branch
+                        Baseline = {
+                            Base = clone.BaseCommit
+                            BaseBranch = request.BaseBranch
+                            Includes = request.Includes
+                        }
+                        Reviewed = []
+                    }
+                    : ChangeTracking)
+            }
+        ObserveChanges = fun path baseline -> inChanges path (fun repository -> observeChanges repository baseline)
     }

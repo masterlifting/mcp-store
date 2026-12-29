@@ -36,6 +36,7 @@ type CleanRequest = { Root: string; TaskId: string; Operation: CleanOperation }
 type ChangesOperation = {
     Root: string
     TaskId: string
+    Repository: string
     Scope: string
     ViewAll: bool
     Offset: int
@@ -65,19 +66,34 @@ let executeGet (request: GetOperation) =
 
 // The caller token reaches only this post-persistence read, never the apply.
 let internal executeReviewInventory (request: ApplyOperation) (task: TaskModel) (cancellationToken: CancellationToken) = async {
-    let scope =
+    let scope, selected =
         match request.Command with
-        | AddEvidence evidence when isReviewScope evidence.Kind -> Some evidence.Kind
-        | RecordReview submission -> Some submission.ReviewScope
-        | _ -> None
+        | AddEvidence evidence when isReviewScope evidence.Kind -> Some evidence.Kind, task.ChangeTracking
+        | RecordReview submission -> Some submission.ReviewScope, task.ChangeTracking |> List.filter (fun entry -> entry.Name = submission.Repository)
+        | _ -> None, []
 
-    match task.ChangeTracking, scope with
-    | Some tracking, Some kind ->
+    match selected, scope with
+    | _ :: _, Some kind ->
         try
             let scopes = reviewScopes task kind
-            let observe = (WorkflowGit.observer request.Root).ObserveChanges tracking.Baseline
-            let! observed = Async.AwaitTask(Async.StartAsTask(observe, cancellationToken = cancellationToken))
-            return Some(observed |> Result.map (reviewInventoryProjection tracking scopes))
+            let rec observe entries items = async {
+                match entries with
+                | [] ->
+                    let result = System.Text.Json.Nodes.JsonObject()
+                    result["repositories"] <- System.Text.Json.Nodes.JsonArray(List.rev items |> List.toArray)
+                    return Ok(result :> JsonNode)
+                | (tracking: ChangeTracking) :: rest ->
+                    match taskClonePath request.Root request.TaskId tracking.Name with
+                    | Error error -> return Error error
+                    | Ok path ->
+                        let operation = (WorkflowGit.observer request.Root).ObserveChanges path tracking.Baseline
+                        let! observed = Async.AwaitTask(Async.StartAsTask(operation, cancellationToken = cancellationToken))
+                        match observed with
+                        | Error error -> return Error error
+                        | Ok value -> return! observe rest (reviewInventoryProjection tracking scopes value :: items)
+            }
+            let! result = observe selected []
+            return Some result
         with ex when not (ex :? System.OperationCanceledException) ->
             return Some(Error(InternalFailure "review inventory observation failed"))
     | _ -> return None
@@ -172,7 +188,15 @@ let executeProjection profilesDirectory (request: ProjectionOperation) =
 // Unlike apply, the read query follows the caller's cancellation; Git observation also has its own deadline.
 let internal executeChanges (request: ChangesOperation) (cancellationToken: CancellationToken) : Async<Result<JsonNode, RuntimeError>> = async {
     let query =
-        projectChanges request.Root request.TaskId request.Scope request.ViewAll request.Offset request.Limit (WorkflowGit.observer request.Root)
+        projectChanges
+            request.Root
+            request.TaskId
+            request.Repository
+            request.Scope
+            request.ViewAll
+            request.Offset
+            request.Limit
+            (WorkflowGit.observer request.Root)
 
     return! Async.AwaitTask(Async.StartAsTask(query, cancellationToken = cancellationToken))
 }

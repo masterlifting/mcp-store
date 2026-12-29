@@ -41,10 +41,11 @@ recreating the task. Workflow never migrates or rewrites the file outside
 ordinary operations. Unknown fields and unsupported values fail closed.
 
 A task is complete while it has a terminal handoff and Draft while its
-`contractFingerprint` is empty. The optional `changeTracking` field is written
-by `establish-change-baseline` (see [Change tracking](#change-tracking)); its
-strict shape is validated whenever a task is read. A task without a baseline
-has no such field. Before changing producer versions, finish and archive tasks
+`contractFingerprint` is empty. The optional `changeTracking` array holds one
+entry per repository that `establish-change-baseline` assigned (see
+[Change tracking](#change-tracking)); its strict shape, unique names and the
+16-entry bound are validated whenever a task is read. A task without an
+assigned repository has no such field. Before changing producer versions, finish and archive tasks
 that would be incompatible with the selected producer. Workflow does not
 migrate task records or restore previous revisions during a producer rollback.
 
@@ -455,43 +456,60 @@ Git filters disabled, so they describe the bytes Workflow read.
 
 ## Change tracking
 
-Change tracking gives a reviewer an incremental inventory of the Git changes a
-task made. Git remains the source of the inventory: Workflow persists only the
-facts Git cannot express, namely the captured baseline and the latest identity a
-reviewer recorded per evidence-kind scope and path. Review coverage gates guarded
-completion but proves nothing about code correctness; identities are
-caller-asserted. It exposes the read-only `task_changes` tool and two
+Change tracking gives a task its own clone of each repository it modifies and
+gives a reviewer an incremental inventory of the Git changes in each clone. Git
+remains the source of the inventory: Workflow persists only the facts Git cannot
+express, namely each repository assignment with its baseline and the latest
+identity a reviewer recorded per evidence-kind scope and path. Review coverage
+gates guarded completion but proves nothing about code correctness; identities
+are caller-asserted. It exposes the read-only `task_changes` tool and two
 `task_apply` commands. Operator procedure:
 [Verification.md](docs/Verification.md#change-tracking-disposable-only).
 
-- `establish-change-baseline {baseRef?, includes?}` captures the baseline once
-  per open task. Without `baseRef` the base is `HEAD`, or a computed (never
-  written) empty tree when `HEAD` has no commit. `baseRef` is 1–256 characters
-  without whitespace, control characters or a leading `-`; it must resolve to a
-  commit sharing history with `HEAD`, and the stored base is their merge base.
-  It is required once the contract is baselined or any WorkItem has left
-  pending, so an unqualified `HEAD` cannot hide earlier work. The command also
-  records every path that is dirty at capture (uncommitted differences from
-  `HEAD`, untracked files included, and named ignored includes), at most 200,
-  each with its working-tree, index and `HEAD` identity.
+- `establish-change-baseline {repository, baseBranch?, includes?}` assigns one
+  repository to an open task. `repository` is a Git URL or local path of 1–2048
+  characters. Workflow clones it in full into
+  `.tasks/<ID>/temp/repos/<name>/`, where `<name>` is the last URL segment
+  without `.git`, and creates the branch `task/<lower-case ID>` from
+  `origin/<baseBranch>`, or from `origin/HEAD` without `baseBranch`. That
+  commit is the stored `base`. The checkout the request came from is never read
+  or changed. Git runs non-interactively (`GIT_TERMINAL_PROMPT=0`), so a private
+  remote needs a configured credential helper; the clone has a 10-minute
+  deadline and does not clone submodules. `baseBranch` is a literal branch name
+  of 1–256 characters without whitespace, control characters or a leading `-`;
+  one that is not a branch of the remote fails with `CHANGES_INVALID_BASE_REF`.
+  The persisted `changeTracking` entry holds `name`, `url`, `branch`, the
+  `baseline` (`base`, `baseBranch`, `includes`) and `reviewed`; the clone path
+  is derived from the task and the name and is never persisted.
+- A task tracks at most 16 repositories (`CHANGES_LIMIT`). A different URL with
+  a name already assigned fails with `CHANGES_BASELINE_EXISTS` before any clone.
+  Repeating the request for an assigned URL changes nothing; the same URL with
+  different `baseBranch` or `includes` fails with `CHANGES_BASELINE_EXISTS`, and
+  an assigned clone that is missing fails with `CHANGES_BASELINE_REQUIRED`
+  naming its path. There is no baseline reset. An unassigned entry at the clone
+  path is left over from an interrupted allocation and is deleted before the
+  clone; a link at `temp` or `temp/repos` fails closed, so neither the clone nor
+  that cleanup can reach outside the task. `task_preview` checks the request
+  without cloning or deleting anything.
 - `includes` is at most 32 unique literal repository-relative file paths,
   following the checklist path grammar plus the platform-alias and secret-name
   rules (no directories, wildcards, `:`, trailing dot or space, reserved device
   names or 8.3 short names). It is the only way to add a Git-ignored file or a
   `.tasks` file, which must lie under this task's `.tasks/<ID>/docs` or
-  `.tasks/<ID>/scripts`. Discovered `.tasks` runtime state is otherwise never
-  part of the inventory. Includes are stored with the baseline and cannot be
-  extended later; there is no baseline reset. A second
-  `establish-change-baseline` fails with `CHANGES_BASELINE_EXISTS`.
-- `task_changes {projectRoot, taskId, scope, view?, offset?, limit?}` is
-  read-only. `scope` is an evidence-kind identifier such as `review`. `view`
-  is `remaining` (default) or `all`. Paging defaults to offset 0 and limit 25
-  with limits 1–100. It returns the baseline summary (`base`, `baseRef`,
-  `includes`, `capturedDirty`), `counts` (`total`, `reviewed`, `new`, `changed`,
-  `removed`, `remaining`, `dirtyAtBaseline`, `unchangedSinceBaseline`,
-  `divergent`, `excluded`), `inventoryFingerprint`, up to 50 `excluded` names,
-  `items`, `total`, `offset`, `limit` and `nextOffset`, together with
-  `stateRevision`.
+  `.tasks/<ID>/scripts` in the clone. Discovered `.tasks` runtime state is
+  otherwise never part of the inventory. Includes are stored with the baseline
+  and cannot be extended later.
+- `task_changes {projectRoot, taskId, repository, scope, view?, offset?, limit?}`
+  is read-only. `repository` is the assigned name (1–255 characters); an unknown
+  name fails with `CHANGES_BASELINE_REQUIRED`. `scope` is an evidence-kind
+  identifier such as `review`. `view` is `remaining` (default) or `all`. Paging
+  defaults to offset 0 and limit 25 with limits 1–100. It returns `repository`
+  (`name`, `url`, `branch`, `path`), `baseline` (`base`, `baseBranch`,
+  `includes`), `counts` (`total`, `reviewed`, `new`, `changed`, `removed`,
+  `remaining`, `divergent`, `excluded`), `inventoryFingerprint`, up to 50
+  `excluded` names, `items`, `total`, `offset`, `limit` and `nextOffset`,
+  together with `stateRevision`. Each repository has its own inventory, review
+  state and fingerprint.
 - The inventory is the union of paths that differ from the base in the working
   tree, the index, the commits between base and `HEAD`, the working tree against
   the index and the working tree against `HEAD`, plus untracked non-ignored
@@ -499,7 +517,7 @@ caller-asserted. It exposes the read-only `task_changes` tool and two
   addition. It holds at most 1000 paths (`CHANGES_INVENTORY_TOO_LARGE`). Each
   item has `path`, `contentId` (the working-tree identity), `indexId` (the
   staged identity, `absent` when the index holds no entry), `state`,
-  `dirtyAtBaseline`, `unchangedSinceBaseline`, `divergent` and `changes` (any of
+  `divergent` and `changes` (any of
   `committed`, `staged`, `unstaged`). Identities are `<mode>:<object id>` or
   `absent`; `HEAD` identities are used internally (a path with neither an index
   nor a `HEAD` entry is untracked for `divergent`) and covered by the
@@ -512,39 +530,47 @@ caller-asserted. It exposes the read-only `task_changes` tool and two
   A recorded path that no longer appears is `removed` and is listed only in the
   `all` view until a later successful `record-review` prunes it. Scopes do not
   share review state.
-- `record-review {scope, items:[{path, contentId}]}` needs an open task and a
-  baseline (`CHANGES_BASELINE_REQUIRED`). Supply 1–200 items with unique paths;
+- `record-review {repository, scope, items:[{path, contentId}]}` needs an open
+  task and an assigned repository name (`CHANGES_BASELINE_REQUIRED`) and changes
+  only that repository's review state. Supply 1–200 items with unique paths;
   each must be in the current inventory (`CHANGES_UNKNOWN_PATH`) with exactly
   the live `contentId` (`CHANGES_STALE`; list again). It records the identity of
   the working tree only. A call whose items are all already the latest identity
   fails with `CHANGES_NOOP`. A successful call also drops the stored entries,
   in every scope, of paths absent from the current inventory, so history cannot
-  accumulate. The task retains at most 2000 active scope and path identities
-  (`CHANGES_LIMIT`); an inventory of up to 1000 paths can fill that bound with
-  two scopes, and a third scope that reviews the full inventory is refused.
+  accumulate. Each repository retains at most 2000 active scope and path
+  identities (`CHANGES_LIMIT`); an inventory of up to 1000 paths can fill that
+  bound with two scopes, and a third scope that reviews the full inventory is
+  refused.
 - After successful `record-review`, and after `add-evidence` with a review scope,
-  a task with a baseline receives `reviewInventory` next to `task`. It contains
-  `scopes`, an ordinally sorted array of distinct applicable guard review kinds
-  (excluding waived and not-applicable guards) and the command's scope. Each
-  entry has `scope`, `total`, `reviewed`, `new`, `changed`, `removed` and
-  `remaining`, using the same count semantics as `task_changes`. Use
+  a task with assigned repositories receives `reviewInventory` next to `task`.
+  Its `repositories` array has one entry per observed repository (only the
+  reviewed one after `record-review`, all of them after `add-evidence`) with
+  `repository` and `scopes`, an ordinally sorted array of distinct applicable
+  guard review kinds (excluding waived and not-applicable guards) and the
+  command's scope. Each scope entry has `scope`, `total`, `reviewed`, `new`,
+  `changed`, `removed` and `remaining`, using the same count semantics as
+  `task_changes`. Use
   `task_changes` to page the inventory. The fresh
   observation follows persistence and is point-in-time, not a cross-call snapshot.
   If it fails, the apply still succeeds and `reviewInventory` contains `error`
   (`code`, `message`) instead. Caller cancellation stops only this observation;
-  the persisted command stays applied. Without a baseline it is omitted.
-- Completion coverage applies when a baseline exists: `complete-work` checks
+  the persisted command stays applied. Without an assigned repository it is
+  omitted.
+- Completion coverage applies when a repository is assigned: `complete-work` checks
   applicable WorkItem-target `beforeComplete` review-scope guards for that
   WorkItem, and `complete-task` checks applicable task-target `beforeComplete`
   review-scope guards. Review scopes are `review`, `guardian`, `validator` and
-  kinds ending in `-review`; waived and not-applicable guards are skipped. Each
-  scope must have the current identity recorded for every inventory path. New or
-  changed paths block with `CHANGES_UNREVIEWED`, listing at most 20 scope:path
+  kinds ending in `-review`; waived and not-applicable guards are skipped. Every
+  assigned repository is observed, and each scope must have the current identity
+  recorded for every inventory path of every repository. New or changed paths
+  block with `CHANGES_UNREVIEWED`, listing at most 20 `repository:scope:path`
   items in ordinal order and a count of any remaining items. Record-review for
-  each scope or waive the guard. Removed paths and divergence alone never block,
-  although a divergent path that is new or changed does. A racing repository edit
-  fails with `CHANGES_STALE`; an unavailable observation fails closed. Without a
-  baseline completion behavior is unchanged and changes are not observed.
+  each repository and scope or waive the guard. Removed paths and divergence
+  alone never block, although a divergent path that is new or changed does. A
+  racing repository edit fails with `CHANGES_STALE`; an unavailable or missing
+  observation of any repository fails closed. Without an assigned repository
+  completion behavior is unchanged and changes are not observed.
   `add-evidence` is never blocked by coverage.
 - Delivery readiness. `remaining` lists every path that is not `reviewed`
   **or** is `divergent`, so a reviewed path stays listed while `divergent` is
@@ -574,7 +600,8 @@ caller-asserted. It exposes the read-only `task_changes` tool and two
   it) before it counts as a deliverable.
 - Final delivery sequence. Reviewing the working tree is not a statement about
   the revision that is delivered. A consumer that delivers Git content uses
-  this sequence, which reuses only `task_changes`, `record-review` and Git:
+  this sequence in each clone, which reuses only `task_changes`, `record-review`
+  and Git:
   1. Make every intended deliverable tracked: stage the files, and for an
      untracked or ignored path stage it explicitly (`indexId` is `absent` until
      then). A path that is not staged is not part of the next commit.
@@ -589,8 +616,8 @@ caller-asserted. It exposes the read-only `task_changes` tool and two
   4. Commit the index, then verify the actual committed change set and each
      deliverable against what was reviewed (the recorded list alone is not
      sufficient):
-     - Enumerate every path changed between the task's verified baseline commit
-       (`changeTracking.base`) and `HEAD`, for example `git diff --name-status
+     - Enumerate every path changed between the repository's verified baseline
+       commit (`baseline.base`) and `HEAD`, for example `git diff --name-status
        <base> HEAD` (with rename/copy detection as needed). Every changed path
        must be one of the reviewed deliverables whose committed identity matches
        below (or the documented conversion or mode exception), or an explicitly
@@ -611,22 +638,8 @@ caller-asserted. It exposes the read-only `task_changes` tool and two
        and limitation as described under Limitations.
   Workflow performs none of steps 1, 3 (the decision) or 4; they are Git
   operations by the consumer, and steps 2 to 3 are the only part Workflow
-  reports.
-- `dirtyAtBaseline` and ownership. Git references cannot establish who made an
-  edit. A path is `dirtyAtBaseline` when it was uncommitted at capture, and that
-  work may belong to the task: a resumed task that baselines against an earlier
-  `baseRef` has its own earlier uncommitted work flagged the same way as an
-  unrelated edit in the tree. Workflow keeps such paths in the inventory and
-  reviewable, never marks them unrelated, and does not infer ownership; the
-  operator or the task contract decides. `unchangedSinceBaseline` is `true` only
-  for a `dirtyAtBaseline` path whose working-tree, index and `HEAD` identities all
-  still equal the captured ones. It is not evidence that the path is unrelated.
-  For a `dirtyAtBaseline` path, `unchangedSinceBaseline` being `false` means it
-  has changed since capture (including a post-baseline index change or commit),
-  whether or not it is divergent. For a path that was not `dirtyAtBaseline`,
-  `unchangedSinceBaseline` is always `false` and does not establish when the path
-  changed. Commits made between `baseRef` and the baseline are ordinary
-  `committed` changes and are not `dirtyAtBaseline`.
+  reports. Publishing the task branch from the clone (push, pull request) is a
+  consumer Git operation under the consumer's own approval rules.
 - Secret-like paths are detected by name only and the rule is deliberately
   conservative, so it can exclude unrelated names: a directory segment of
   `.ssh`, `.gnupg`, `.aws`, `.kube`, `.azure`, `secret(s)` or `credential(s)`; a
@@ -653,27 +666,34 @@ caller-asserted. It exposes the read-only `task_changes` tool and two
   fails closed with `CHANGES_AMBIGUOUS`. Any assume-unchanged or skip-worktree
   index entry anywhere in the repository (including a sparse checkout) does too,
   because it can hide a change from Git; it is checked before discovery. A
-  repository that is not the project root's Git top
-  level reports `CHANGES_NOT_REPOSITORY`; the other Git failures report
+  clone path that is not a Git top level reports `CHANGES_NOT_REPOSITORY`; the
+  other Git failures, including a failed clone, report
   `CHANGES_GIT_UNAVAILABLE`, `CHANGES_GIT_FAILED`, `CHANGES_GIT_TIMEOUT`
   (observations have a 90-second deadline) and `CHANGES_OUTPUT_TOO_LARGE`.
   `CHANGES_INVALID_BASE_REF`, `CHANGES_INVALID_INCLUDE`, `CHANGES_INVALID`,
-  `CHANGES_BASELINE_TOO_LARGE` and `CHANGES_OBSERVER_UNAVAILABLE` complete the
-  set. A rejected call persists nothing.
+  `CHANGES_LIMIT` and `CHANGES_OBSERVER_UNAVAILABLE` complete the
+  set. A rejected call persists nothing; a failed clone can leave an unassigned
+  directory, which the next request for that name deletes.
 
 **Cost.** Each `task_changes` call, and each of the two observations of a
-`record-review` or baseline call, reruns Git over the whole repository: about
+`record-review` call, reruns Git over the whole clone, and guarded completion
+observes every assigned repository: about
 `10 + 3 * ceil(N/200)` Git processes for N inventory paths (the index and `HEAD`
 listings add `2 * ceil(N/200)`). A review round over N paths takes
 `2 + ceil(N/100) + ceil(N/200)` consumer tool calls. A `record-review` response
 carries the whole task, including the reviewed list, so its size grows with the
-retained identities. Each eligible reply performs one additional Git observation;
-the counts-only `reviewInventory` member scales with the number of review scopes,
-not inventory paths. Measured figures are in the verification record.
+retained identities. Each eligible reply performs one additional Git observation
+per reported repository; the counts-only `reviewInventory` member scales with the
+number of repositories and review scopes, not inventory paths. Measured figures are in the verification record.
 
-**Limitations.** Only a repository whose top level is the project root is
-supported, and only tasks that establish a baseline use Git; an ordinary task,
-including one outside a repository, is unaffected. Identities hash working-tree
+**Limitations.** Only tasks that assign a repository use Git; an ordinary or
+read-only task, including one outside a repository, allocates nothing. A full
+clone costs the network transfer and disk space of the whole repository.
+Archival deletes `temp`, clones included, even when a clone has uncommitted or
+unpublished work; publish what must survive before archiving. Files a tool
+writes outside `.tasks/<ID>/temp` (the shared OS temporary directory or an
+explicit external path) are never scanned or deleted, so a consumer points
+`TEMP`, `TMP` and `TMPDIR` at the task's `temp` directory. Identities hash working-tree
 bytes with Git filters disabled, so they describe the bytes Workflow read; the
 Git commands that decide which paths changed still run under the repository's
 own configuration, so repository-configured clean filters and attributes remain
