@@ -28,8 +28,8 @@ schemas, without migrations or compatibility aliases.
 
 ## Validation
 
-For .NET release qualification, use the following checks for all enrolled
-participants, following the canonical
+During development, run the applicable checks below for the changed surfaces.
+For full .NET release qualification, cover all enrolled participants, following the canonical
 [roster](infrastructure/release/Participants.json) and
 [verification requirements](docs/release/Requirements.md#8-verification-gates-and-support-boundaries).
 
