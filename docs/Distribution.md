@@ -59,8 +59,10 @@ version is not a manifest field. Supply the required typed launch inputs
 through the Resolver; no consumer-specific paths are authored by the producer.
 
 Consumers own pin selection and updates, integration, workspace configuration,
-and decisions to request installation or repair. Resolver owns the actual
-installation, cache verification, repair, retention and launch operations.
+and installation requests. Resolver owns installation, cache verification,
+retained archive repair and launch. Offline disposition of invalid installed
+trees and removal of unused revisions are operator-owned; see
+[retention and cleanup](../infrastructure/resolver/README.md#retention-and-cleanup).
 Consumers qualify their own checkout-independent runtime and stdio acceptance.
 Store neither changes consumer repositories nor provisions their agents.
 
