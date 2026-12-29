@@ -1,8 +1,10 @@
 # `infrastructure/release`
 
-The compiled release runner separates producer preparation from publication. Producer
-build, packaging, and the package gates run only during preparation with publication
-credentials removed; publication validates data and then uses the existing single transaction.
+The release runner separates credential-free candidate preparation from
+publication, which validates data and executes the single publication transaction.
+The read-only publisher build also packs and pins each enrolled participant to
+establish trusted provenance; the publication job does not build or execute
+candidate members.
 
 ## CLI
 
@@ -68,11 +70,8 @@ observation does not impose the current toolchain runtime on an existing release
 - `Toolchain.fsx` — credential-free FSI entry that prints the four verified toolchain values for `Update.ps1 -Verify`.
 - `Typecheck.ps1 -SdkVersion <sdk>` — strict FCS typecheck of each enrolled component's `Build.fsx`, `Pin.fsx`, `tests/distribution/Run.fsx` and `commands/*.fsx` scripts, plus `Toolchain.fsx` and the Resolver `Smoke.fsx`.
 
-Preparation runs, per component and in order, `Build.fsx`, `Pin.fsx` and then the
-`tests/distribution/Run.fsx` package gate (reported as phase `tests` on failure). The gate only
-reads the freshly built and pinned `dist`; it never builds or regenerates, and the workflow
-carries no separate gate loop. After every candidate is prepared and before any candidate upload,
-preparation runs `infrastructure/resolver/tests/distribution/Smoke.fsx` on the final
-regenerated Resolver distribution, after confirming the candidate archive bytes equal the
-distribution archive the smoke reads. The publisher job builds the producers and the Resolver and runs
-`Check.ps1` and `Typecheck.ps1`. See [AGENTS.md](../../AGENTS.md) for validation policy.
+Preparation runs `Build.fsx`, `Pin.fsx`, then `tests/distribution/Run.fsx` per
+component (gate failures report phase `tests`). The publisher build runs the
+release guards and producer builds. See the canonical
+[verification requirements](../../docs/release/Requirements.md#8-verification-gates-and-support-boundaries)
+and [local validation commands](../../AGENTS.md#validation).

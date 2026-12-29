@@ -422,11 +422,9 @@ are not established.
 
 ## Verification
 
-The producer has no automated behavioral test suite. Verify a change by building
-`dotnet/Dotnet.fsproj` in Release, running the linked package gate, and, when a
-behavioral check is needed, a manual smoke: extract the packaged archive and start
-the MCP through the Resolver contract. Adding automated tests requires explicit,
-specific approval. The production MCP `test` tool is unrelated and remains.
+Follow the [repository validation policy](../AGENTS.md#validation), including
+the applicable Release build, package gate and manual behavioral checks. The
+production MCP `test` tool is distinct from producer qualification.
 
 ## Producer packaging
 
