@@ -52,14 +52,15 @@ migrate task records or restore previous revisions during a producer rollback.
 Workflow 14.0.0 rejects incompatible 13.x task records without migration. Before
 activating 14.0.0, complete or archive every active 13.x task with 13.x.
 
-The task root permits only four entries: a regular `runtime.json` file and
-optional `docs/`, `scripts/`, and `temp/` directories. Their nested contents
+The task root permits only five entries: a regular `runtime.json` file and
+optional `docs/`, `scripts/`, `temp/`, and `.src/` directories. Their nested contents
 are opaque to ordinary task operations.
 
 - `scripts/` holds all task-authored script sources, including one-off sources.
 - `docs/` holds durable supporting material and evidence, not authoritative
   contract.
 - `temp/` is a disposable execution workspace for results.
+- `.src/` holds the task's repository clones, removed by `task_clean`.
 
 Workflow does not run or classify scripts. `task_clean` removes temporary
 content or moves a completed task directory to the archive; see
@@ -480,7 +481,7 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
   letters, digits, dots or hyphens; and the nonempty path does not start with
   `:` or contain `@` or `::`. The value contains no `://`, whitespace or
   control characters. Workflow clones it in full into
-  `.tasks/<ID>/temp/.src/<name>/`, where `<name>` is the last URL segment
+  `.tasks/<ID>/.src/<name>/`, where `<name>` is the last URL segment
   without `.git`, and creates the branch `task/<lower-case ID>` from
   `origin/<baseBranch>`, or from `origin/HEAD` without `baseBranch`. That
   commit is the stored `base`. The checkout the request came from is never read
@@ -502,7 +503,7 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
   an assigned clone that is missing fails with `CHANGES_BASELINE_REQUIRED`
   naming its path. There is no baseline reset. An unassigned entry at the clone
   path is left over from an interrupted allocation and is deleted before the
-  clone; a link at `temp` or `temp/.src` fails closed, so neither the clone nor
+  clone; a link at `.src` fails closed, so neither the clone nor
   that cleanup can reach outside the task. `task_preview` checks the request
   without cloning or deleting anything.
 - `.tasks` runtime state is never part of the inventory.

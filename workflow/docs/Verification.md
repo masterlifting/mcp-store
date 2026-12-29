@@ -395,7 +395,7 @@ These are candidate instructions, not execution evidence. Use a disposable
 project root, one or more disposable remote repositories with a committed
 baseline file and a Git identity configured locally, and the candidate build.
 Pass each remote URL to `establish-change-baseline`; edits below are made in the clone
-`.tasks/<ID>/temp/.src/<name>/`, never in the source. Read the current revision
+`.tasks/<ID>/.src/<name>/`, never in the source. Read the current revision
 before each `task_apply` and compare `runtime.json` bytes and `stateRevision`
 around every rejected call; both must remain unchanged. `task_changes` takes
 `projectRoot`, `taskId`, `repository` (the assigned name) and `scope` (for
@@ -430,7 +430,7 @@ remain unchanged.
 1. Allocation. Capture `runtime.json` bytes and `stateRevision`, then apply
    `{"type":"establish-change-baseline","repository":"<remote-url>"}`.
    Verify the bytes change and `stateRevision` increases by one.
-   Verify `.tasks/<ID>/temp/.src/<name>/` is a full clone on branch
+   Verify `.tasks/<ID>/.src/<name>/` is a full clone on branch
    `task/<lower-case ID>` at the source's `origin/HEAD` commit, that `task_get`
    shows one `changeTracking` entry with `name`, `url`, `branch`, `baseline`
    (`base` equal to that commit, no `baseBranch`) and an empty
@@ -455,7 +455,7 @@ remain unchanged.
    negation rules are respected. `task_preview` of each rejected request returns the same code and
    creates no directory. Recovery: leave an unassigned directory with a
    read-only file at the clone path and verify the next request deletes it and
-   clones; make `temp/.src` a junction to an outside directory and verify the
+   clones; make `.src` a junction to an outside directory and verify the
    request fails closed and the junction target is untouched. Isolation: assign
    two repositories, edit both clones, and verify `task_changes` and
    `record-review` for one name neither list nor change the other's paths, the
@@ -595,7 +595,7 @@ remain unchanged.
    reviewer read.
 9. Non-Git and ordinary tasks. In a root that is not a repository, create,
    start, complete, read and clean an ordinary task without assigning a
-   repository: all succeed, no `temp/.src` exists and the sidecar has no
+   repository: all succeed, no `.src` exists and the sidecar has no
    `changeTracking`. Archival of a task with clones follows the
    [cleanup qualification](Cleaner.md#manual-qualification).
 10. Persisted-state rejection. On disposable copies, tamper with

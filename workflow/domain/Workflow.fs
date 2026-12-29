@@ -1249,6 +1249,7 @@ module internal RepositoryLayout =
     let runtimeRoot = ".tasks"
     let docsDirectory = "docs"
     let scriptsDirectory = "scripts"
+    let clonesDirectory = ".src"
     let gitDirectory = ".git"
 
 [<RequireQualifiedAccess>]
@@ -8463,6 +8464,7 @@ let private validateTaskDirectory (taskDirectory: string) : Result<unit, Runtime
                 String.Equals(entryName, "docs", comparison)
                 || String.Equals(entryName, "scripts", comparison)
                 || String.Equals(entryName, "temp", comparison)
+                || String.Equals(entryName, RepositoryLayout.clonesDirectory, comparison)
             )
         else
             match FileKind.isRegularFile entryPath with
@@ -8716,7 +8718,7 @@ let private cleanContained (root: string) (path: string) =
         raise (IOException $"path escapes task directory: {fullPath}")
     fullPath
 
-// Deletes disposable temp content: a link is deleted as an entry and its target is never
+// Deletes disposable content: a link is deleted as an entry and its target is never
 // visited, and ReadOnly is cleared first because Git writes read-only object files.
 let rec private cleanTree (root: string) (path: string) =
     let path = cleanContained root path
@@ -8767,7 +8769,7 @@ let internal cloneName (url: string) : Result<string, RuntimeError> =
         else
             Ok name
 
-let internal clonePath taskDirectory name = Path.Combine(taskDirectory, "temp", ".src", name)
+let internal clonePath taskDirectory name = Path.Combine(taskDirectory, RepositoryLayout.clonesDirectory, name)
 let internal taskClonePath root id name =
     sidecarPath root id |> Result.map (fun (_, directory) -> clonePath directory name)
 
@@ -8878,16 +8880,15 @@ let private decideWithObservation
         | Ok(Clone(normalized, name)) ->
             withChangesObserver (fun active -> asyncResult {
                 let path = clonePath taskDirectory name
-                // A link at temp or temp/.src would redirect the clone and its cleanup outside the task.
+                // A link at the clone parent would redirect allocation and cleanup outside the task.
                 // An entry without an assignment is left over from an interrupted allocation.
                 let cleanup =
                     try
-                        let temp = Path.Combine(taskDirectory, "temp")
-                        for directory in [ temp; Path.GetDirectoryName path ] do
-                            if pathEntryExists directory then
-                                cleanAttributes directory |> ignore
+                        let parent = Path.GetDirectoryName path
+                        if pathEntryExists parent then
+                            cleanAttributes parent |> ignore
                         if pathEntryExists path then
-                            cleanTree temp path
+                            cleanTree parent path
                         Ok()
                     with
                     | :? IOException as error -> Error(codedTransition ChangesCodes.baselineRequired $"cannot remove clone {path}: {error.Message}")
@@ -9525,8 +9526,12 @@ let rec private inspectCleanTree root path =
         for entry in Directory.EnumerateFileSystemEntries(path, "*", cleanEntryOptions) do
             inspectCleanTree root entry
 
+let private temporaryDirectories = [ "temp"; RepositoryLayout.clonesDirectory ]
+
 let private validateTaskRoot requireTemporaryAbsent (taskDirectory: string) =
-    let allowed = [ SidecarFileName; RepositoryLayout.docsDirectory; RepositoryLayout.scriptsDirectory; "temp" ]
+    let allowed =
+        [ SidecarFileName; RepositoryLayout.docsDirectory; RepositoryLayout.scriptsDirectory ]
+        @ temporaryDirectories
     let entries = Directory.EnumerateFileSystemEntries(taskDirectory, "*", cleanEntryOptions) |> Seq.toList
     for entry in entries do
         let name = Path.GetFileName entry
@@ -9546,24 +9551,32 @@ let private validateTaskRoot requireTemporaryAbsent (taskDirectory: string) =
     if
         requireTemporaryAbsent
         && entries
-           |> List.exists (fun path -> String.Equals(Path.GetFileName path, "temp", cleanPathComparison))
+           |> List.exists (fun path ->
+               temporaryDirectories
+               |> List.exists (fun name -> String.Equals(Path.GetFileName path, name, cleanPathComparison)))
     then
         raise (IOException "temporary directory remained after cleanup")
 
 let private inspectDurableTask taskDirectory =
     for entry in Directory.EnumerateFileSystemEntries(taskDirectory, "*", cleanEntryOptions) do
-        if not (String.Equals(Path.GetFileName entry, "temp", cleanPathComparison)) then
+        if
+            not (
+                temporaryDirectories
+                |> List.exists (fun name -> String.Equals(Path.GetFileName entry, name, cleanPathComparison))
+            )
+        then
             inspectCleanTree taskDirectory entry
 
 let private deleteTemporary taskDirectory =
-    let temp = Path.Combine(taskDirectory, "temp")
-    if Directory.Exists temp then
-        cleanAttributes temp |> ignore
-        for entry in Directory.EnumerateFileSystemEntries(temp, "*", cleanEntryOptions) do
-            cleanTree temp entry
-    elif File.Exists temp then
-        cleanAttributes temp |> ignore
-        raise (IOException "temporary entry is not a directory")
+    for name in temporaryDirectories do
+        let temp = Path.Combine(taskDirectory, name)
+        if Directory.Exists temp then
+            cleanAttributes temp |> ignore
+            for entry in Directory.EnumerateFileSystemEntries(temp, "*", cleanEntryOptions) do
+                cleanTree temp entry
+        elif File.Exists temp then
+            cleanAttributes temp |> ignore
+            raise (IOException "temporary entry is not a directory")
 
 let cleanTask root requestedTaskId operation : Async<Result<CleanResult, RuntimeError>> = async {
     match sidecarPath root requestedTaskId with
@@ -9617,12 +9630,13 @@ let cleanTask root requestedTaskId operation : Async<Result<CleanResult, Runtime
                                             ArchivePath = None
                                         }
                                 else
-                                    let temp = Path.Combine(taskDirectory, "temp")
-                                    if Directory.Exists temp then
-                                        cleanAttributes temp |> ignore
-                                        if Directory.EnumerateFileSystemEntries(temp, "*", cleanEntryOptions) |> Seq.isEmpty |> not then
-                                            raise (IOException "temporary directory is not empty after cleanup")
-                                        Directory.Delete(temp, false)
+                                    for name in temporaryDirectories do
+                                        let temp = Path.Combine(taskDirectory, name)
+                                        if Directory.Exists temp then
+                                            cleanAttributes temp |> ignore
+                                            if Directory.EnumerateFileSystemEntries(temp, "*", cleanEntryOptions) |> Seq.isEmpty |> not then
+                                                raise (IOException "temporary directory is not empty after cleanup")
+                                            Directory.Delete(temp, false)
                                     validateTaskRoot true taskDirectory
                                     if pathEntryExists destination then
                                         raise (IOException "archive destination already exists")
