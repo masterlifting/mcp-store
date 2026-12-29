@@ -12,8 +12,7 @@ if args.Length <> 2 then
 
 // Standalone entry bridge: the only synchronous wait in this CLI's flow.
 match execute None (ValidateTask { Root = args.[0]; TaskId = args.[1] }) |> Async.RunSynchronously with
-| Ok task ->
-    printfn "OK %s stateRevision=%d" task.Id task.StateRevision
+| Ok task -> printfn "OK %s stateRevision=%d" task.Id task.StateRevision
 | Error error ->
     eprintfn "%s" (renderError error)
     exit 1

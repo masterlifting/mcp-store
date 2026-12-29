@@ -11,12 +11,7 @@ let output = Path.Combine(dist, "consumer-pins.json")
 
 let run () : Async<Result<DistributionPin.Pin, ReleaseError>> =
     // Only the canonical config path crosses this boundary: each FSI load chain compiles its own policy type.
-    ReleasePins.writeConsumerPins
-        root
-        configPath
-        dist
-        output
-        "run dotnet/release/Build.fsx before preparing the dotnet consumer pin"
+    ReleasePins.writeConsumerPins root configPath dist output "run dotnet/release/Build.fsx before preparing the dotnet consumer pin"
 
 // Standalone entry bridge: the only synchronous wait in this script's flow.
 let pin =

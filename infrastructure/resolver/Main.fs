@@ -20,23 +20,22 @@ let main arguments =
     | Ok command ->
         let transport = ResolverTransport.defaultTransport ()
 
-        let work =
-            async {
-                match command with
-                | ResolverCli.Resolve target ->
-                    match! ResolverRun.resolve transport target with
-                    | Error error -> return Error error
-                    | Ok snapshot ->
-                        Console.Out.WriteLine snapshot
-                        return Ok 0
-                | ResolverCli.Run options ->
-                    match! ResolverRun.run transport options with
-                    | Error error -> return Error error
-                    | Ok(ResolverChild.Exited code) -> return Ok code
-                    | Ok(ResolverChild.Signalled code) ->
-                        Console.Error.WriteLine $"the child was terminated after signal {code - 128}"
-                        return Ok code
-            }
+        let work = async {
+            match command with
+            | ResolverCli.Resolve target ->
+                match! ResolverRun.resolve transport target with
+                | Error error -> return Error error
+                | Ok snapshot ->
+                    Console.Out.WriteLine snapshot
+                    return Ok 0
+            | ResolverCli.Run options ->
+                match! ResolverRun.run transport options with
+                | Error error -> return Error error
+                | Ok(ResolverChild.Exited code) -> return Ok code
+                | Ok(ResolverChild.Signalled code) ->
+                    Console.Error.WriteLine $"the child was terminated after signal {code - 128}"
+                    return Ok code
+        }
 
         // the compiled CLI must finish its asynchronous operation before exiting
         match Async.RunSynchronously work with

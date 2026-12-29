@@ -20,7 +20,7 @@ let private outside (root: string) (name: string) (path: string) : Result<unit, 
 // Containment is textual, so links could redirect a validated path.
 let private free (name: string) (path: string) : Result<unit, ReleaseError> =
     match ResolverDisk.chain path with
-    | Ok () -> Ok()
+    | Ok() -> Ok()
     | Error error -> rejected name (ReleaseError.message error)
 
 let file (root: string) (name: string) (path: string) : Async<Result<unit, ReleaseError>> = async {
@@ -29,10 +29,10 @@ let file (root: string) (name: string) (path: string) : Async<Result<unit, Relea
     else
         match outside root name path with
         | Error error -> return Error error
-        | Ok () ->
+        | Ok() ->
             match free name path with
             | Error error -> return Error error
-            | Ok () ->
+            | Ok() ->
                 if Directory.Exists path then
                     return rejected name $"'{path}' is a directory, not a file"
                 elif not (File.Exists path) then
@@ -51,10 +51,10 @@ let directory (root: string) (name: string) (path: string) : Async<Result<unit, 
     else
         match outside root name path with
         | Error error -> return Error error
-        | Ok () ->
+        | Ok() ->
             match free name path with
             | Error error -> return Error error
-            | Ok () ->
+            | Ok() ->
                 if File.Exists path then
                     return rejected name $"'{path}' is a file, not a directory"
                 elif not (Directory.Exists path) then
@@ -66,29 +66,24 @@ let directory (root: string) (name: string) (path: string) : Async<Result<unit, 
                     | Ok kind -> return rejected name $"'{path}' is a {ResolverKind.name kind}, not a directory"
 }
 
-let inputs
-    (root: string)
-    (descriptor: DistributionContract.LaunchDescriptor)
-    (supplied: (string * string) list)
-    : Async<Result<unit, ReleaseError>> =
-    async {
-        let rec validate remaining = async {
-            match remaining with
-            | [] -> return Ok()
-            | (name, value) :: rest ->
-                match descriptor.Arguments |> List.tryFind (fun argument -> argument.Input = name) with
-                | None -> return! validate rest
-                | Some argument ->
-                    let! result =
-                        match argument.Type with
-                        | DistributionContract.LaunchArgumentType.AbsoluteFile -> file root name value
-                        | DistributionContract.LaunchArgumentType.AbsoluteDirectory -> directory root name value
-                    match result with
-                    | Error error -> return Error error
-                    | Ok () -> return! validate rest
-        }
-        return! validate supplied
+let inputs (root: string) (descriptor: DistributionContract.LaunchDescriptor) (supplied: (string * string) list) : Async<Result<unit, ReleaseError>> = async {
+    let rec validate remaining = async {
+        match remaining with
+        | [] -> return Ok()
+        | (name, value) :: rest ->
+            match descriptor.Arguments |> List.tryFind (fun argument -> argument.Input = name) with
+            | None -> return! validate rest
+            | Some argument ->
+                let! result =
+                    match argument.Type with
+                    | DistributionContract.LaunchArgumentType.AbsoluteFile -> file root name value
+                    | DistributionContract.LaunchArgumentType.AbsoluteDirectory -> directory root name value
+                match result with
+                | Error error -> return Error error
+                | Ok() -> return! validate rest
     }
+    return! validate supplied
+}
 
 let pin (path: string) : Async<Result<string, ReleaseError>> = async {
     if not (ResolverPath.isAbsolute path) then
@@ -96,7 +91,7 @@ let pin (path: string) : Async<Result<string, ReleaseError>> = async {
     else
         match ResolverDisk.chain path with
         | Error error -> return invalid path (ReleaseError.message error)
-        | Ok () ->
+        | Ok() ->
             if Directory.Exists path then
                 return invalid path "the pin path is a directory"
             elif not (File.Exists path) then

@@ -23,39 +23,40 @@ open ReleasePolicy
 
 // Everything the shared flow needs; producer release policy stays in the
 // producer script that populates it.
-type Request =
-    { Root: string
-      ProjectPath: string
-      OutputRoot: string
-      ComponentId: string
-      Version: string
-      SdkVersion: string
-      Platform: string
-      EntryDll: string
-      ArchiveName: string
-      PublishedFiles: string list
-      LaunchKind: LaunchKind
-      LaunchArguments: LaunchArgument list
-      ExtraPublishProperties: string list
-      Notice: string }
+type Request = {
+    Root: string
+    ProjectPath: string
+    OutputRoot: string
+    ComponentId: string
+    Version: string
+    SdkVersion: string
+    Platform: string
+    EntryDll: string
+    ArchiveName: string
+    PublishedFiles: string list
+    LaunchKind: LaunchKind
+    LaunchArguments: LaunchArgument list
+    ExtraPublishProperties: string list
+    Notice: string
+}
 
-type DistributionResult =
-    { ArchiveName: string
-      ArchiveSha256: string
-      ManifestSha256: string
-      Revision: string }
+type DistributionResult = {
+    ArchiveName: string
+    ArchiveSha256: string
+    ManifestSha256: string
+    Revision: string
+}
 
 // This script lives directly under the repository's infrastructure directory, which anchors the toolchain owners.
 let private repositoryRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, ".."))
 
 // Build and pin entrypoints share the compiled publisher's bounded policy parser. The SDK and runtime versions come from
 // their owners (`global.json` and the pinned SDK), resolved locally in this credential-free context, never from the policy.
-let loadConfig (path: string) : Async<Result<PolicyProjection, ReleaseError>> =
-    releaseResult {
-        let! toolchain = ReleaseToolchain.resolveLocal repositoryRoot
-        let! policy = ReleasePolicy.parse toolchain path
-        return policy
-    }
+let loadConfig (path: string) : Async<Result<PolicyProjection, ReleaseError>> = releaseResult {
+    let! toolchain = ReleaseToolchain.resolveLocal repositoryRoot
+    let! policy = ReleasePolicy.parse toolchain path
+    return policy
+}
 
 // Entrypoints that also load Testing.fsx see a second ReleaseError definition, so only this string crosses that boundary.
 let describeError (error: ReleaseError) : string = ReleaseError.message error
@@ -97,147 +98,140 @@ let private normalizeArchive archivePath : Result<unit, ReleaseError> =
     | :? UnauthorizedAccessException as error -> Error(FileFailure("normalize archive", archivePath, error.Message))
 
 // Entry timestamps are pinned so archive bytes do not depend on the build clock.
-let private createArchive archivePath sourceRoot files : Async<Result<unit, ReleaseError>> =
-    async {
-        try
-            use archive = ZipFile.Open(archivePath, ZipArchiveMode.Create)
+let private createArchive archivePath sourceRoot files : Async<Result<unit, ReleaseError>> = async {
+    try
+        use archive = ZipFile.Open(archivePath, ZipArchiveMode.Create)
 
-            for relativePath in files do
-                let entry = archive.CreateEntry(relativePath, CompressionLevel.Optimal)
-                // Zero attributes keep platform-specific BCL defaults out of the strict archive format.
-                entry.ExternalAttributes <- 0
-                entry.LastWriteTime <- DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero)
+        for relativePath in files do
+            let entry = archive.CreateEntry(relativePath, CompressionLevel.Optimal)
+            // Zero attributes keep platform-specific BCL defaults out of the strict archive format.
+            entry.ExternalAttributes <- 0
+            entry.LastWriteTime <- DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero)
 
-                use source = File.OpenRead(Path.Combine(sourceRoot, relativePath))
-                use target = entry.Open()
-                do! awaitComplete (source.CopyToAsync target)
+            use source = File.OpenRead(Path.Combine(sourceRoot, relativePath))
+            use target = entry.Open()
+            do! awaitComplete (source.CopyToAsync target)
 
-            return Ok()
-        with
-        | :? OperationCanceledException as error -> return raise error
-        | :? IOException as error -> return Error(FileFailure("archive", archivePath, error.Message))
-        | :? UnauthorizedAccessException as error -> return Error(FileFailure("archive", archivePath, error.Message))
-        | :? NotSupportedException as error -> return Error(FileFailure("archive", archivePath, error.Message))
-    }
+        return Ok()
+    with
+    | :? OperationCanceledException as error -> return raise error
+    | :? IOException as error -> return Error(FileFailure("archive", archivePath, error.Message))
+    | :? UnauthorizedAccessException as error -> return Error(FileFailure("archive", archivePath, error.Message))
+    | :? NotSupportedException as error -> return Error(FileFailure("archive", archivePath, error.Message))
+}
 
-let private buildWith
-    (request: Request)
-    (cancellationToken: CancellationToken)
-    : Async<Result<DistributionResult, ReleaseError>> =
-    releaseResult {
-        do! BuildProvenance.assertCleanTree request.Root
-        let! revision = BuildProvenance.committedHead request.Root
+let private buildWith (request: Request) (cancellationToken: CancellationToken) : Async<Result<DistributionResult, ReleaseError>> = releaseResult {
+    do! BuildProvenance.assertCleanTree request.Root
+    let! revision = BuildProvenance.committedHead request.Root
 
-        // Membership is exactly the declared payload allowlist, the always-present
-        // NOTICE, and the manifest entry; every non-manifest member is hashed.
-        let manifestFiles = sortOrdinal (request.PublishedFiles @ [ noticeEntryName ])
-        let archiveFiles = trustedArchiveMemberNames request.PublishedFiles
-        let runtimeConfigName = runtimeConfigNameFor request.EntryDll
-        let destination = Path.Combine(request.OutputRoot, request.ComponentId)
-        let publishRoot = Path.Combine(destination, "publish")
-        do! attempt "create output root" destination (fun () -> Directory.CreateDirectory destination |> ignore)
+    // Membership is exactly the declared payload allowlist, the always-present
+    // NOTICE, and the manifest entry; every non-manifest member is hashed.
+    let manifestFiles = sortOrdinal (request.PublishedFiles @ [ noticeEntryName ])
+    let archiveFiles = trustedArchiveMemberNames request.PublishedFiles
+    let runtimeConfigName = runtimeConfigNameFor request.EntryDll
+    let destination = Path.Combine(request.OutputRoot, request.ComponentId)
+    let publishRoot = Path.Combine(destination, "publish")
+    do! attempt "create output root" destination (fun () -> Directory.CreateDirectory destination |> ignore)
 
-        // This run owns its staging directory and generated component files; clear
-        // any prior copies before regenerating them.
-        if Directory.Exists publishRoot then
-            do! attempt "clear publish staging" publishRoot (fun () -> Directory.Delete(publishRoot, true))
-
-        for relativePath in archiveFiles do
-            let path = Path.Combine(destination, relativePath)
-
-            if File.Exists path then
-                do! attempt "clear staged file" path (fun () -> File.Delete path)
-
-        let! _ =
-            runProcess
-                request.Root
-                "dotnet"
-                ([ "publish"
-                   request.ProjectPath
-                   "--configuration"
-                   "Release"
-                   "--self-contained"
-                   "false"
-                   "-p:UseAppHost=false"
-                   "-p:DebugType=None"
-                   "-p:DebugSymbols=false" ]
-                 @ request.ExtraPublishProperties
-                 @ [ "-p:SatelliteResourceLanguages=none"; "--output"; publishRoot ])
-                cancellationToken
-
-        let actualFiles = listFiles publishRoot SearchOption.AllDirectories
-        let expectedFiles = request.PublishedFiles |> sortOrdinal
-
-        do! assertExactFiles $"{request.ComponentId} publish output is not the deterministic allowlist" expectedFiles actualFiles
-
-        for relativePath in expectedFiles do
-            do!
-                attempt "stage published file" relativePath (fun () ->
-                    File.Copy(Path.Combine(publishRoot, relativePath), Path.Combine(destination, relativePath)))
-
+    // This run owns its staging directory and generated component files; clear
+    // any prior copies before regenerating them.
+    if Directory.Exists publishRoot then
         do! attempt "clear publish staging" publishRoot (fun () -> Directory.Delete(publishRoot, true))
-        do! attempt "write NOTICE" (Path.Combine(destination, noticeEntryName)) (fun () -> File.WriteAllText(Path.Combine(destination, noticeEntryName), request.Notice))
 
-        let stagedFiles = listFiles destination SearchOption.TopDirectoryOnly
+    for relativePath in archiveFiles do
+        let path = Path.Combine(destination, relativePath)
 
-        do!
-            assertExactFiles
-                $"{request.ComponentId} distribution staging contains unexpected files"
-                manifestFiles
-                stagedFiles
+        if File.Exists path then
+            do! attempt "clear staged file" path (fun () -> File.Delete path)
 
-        // The packaged runtime configuration is the authoritative prerequisite
-        // source; deriving it here rejects a malformed configuration before the
-        // manifest is written.
-        let! runtimeConfigText = readAllTextAsync (Path.Combine(destination, runtimeConfigName))
-        let! _ = runtimeRequirementFromConfig runtimeConfigName (Encoding.UTF8.GetBytes runtimeConfigText)
+    let! _ =
+        runProcess
+            request.Root
+            "dotnet"
+            ([
+                "publish"
+                request.ProjectPath
+                "--configuration"
+                "Release"
+                "--self-contained"
+                "false"
+                "-p:UseAppHost=false"
+                "-p:DebugType=None"
+                "-p:DebugSymbols=false"
+             ]
+             @ request.ExtraPublishProperties
+             @ [ "-p:SatelliteResourceLanguages=none"; "--output"; publishRoot ])
+            cancellationToken
 
-        let mutable fileEntries : DistributionFile list = []
+    let actualFiles = listFiles publishRoot SearchOption.AllDirectories
+    let expectedFiles = request.PublishedFiles |> sortOrdinal
 
-        for file in manifestFiles do
-            let! fileHash = sha256FileAsync (Path.Combine(destination, file))
-            fileEntries <- fileEntries @ [ { Path = file; Sha256 = fileHash } ]
+    do! assertExactFiles $"{request.ComponentId} publish output is not the deterministic allowlist" expectedFiles actualFiles
 
-        let manifest: DistributionManifest =
-            { Id = request.ComponentId
-              Version = request.Version
-              Revision = revision
-              Producer =
-                { Sdk = request.SdkVersion
-                  Platform = request.Platform }
-              Launch =
-                { Kind = request.LaunchKind
-                  Entrypoint = request.EntryDll
-                  Arguments = request.LaunchArguments }
-              Files = fileEntries }
+    for relativePath in expectedFiles do
+        do! attempt "stage published file" relativePath (fun () -> File.Copy(Path.Combine(publishRoot, relativePath), Path.Combine(destination, relativePath)))
 
-        do! validate manifest
+    do! attempt "clear publish staging" publishRoot (fun () -> Directory.Delete(publishRoot, true))
+    do!
+        attempt "write NOTICE" (Path.Combine(destination, noticeEntryName)) (fun () ->
+            File.WriteAllText(Path.Combine(destination, noticeEntryName), request.Notice))
 
-        let manifestPath = Path.Combine(destination, manifestEntryName)
-        do! writeJsonAsync manifestPath (toJsonNode manifest)
+    let stagedFiles = listFiles destination SearchOption.TopDirectoryOnly
 
-        let archiveSources = listFiles destination SearchOption.TopDirectoryOnly
+    do! assertExactFiles $"{request.ComponentId} distribution staging contains unexpected files" manifestFiles stagedFiles
 
-        do! assertExactFiles $"{request.ComponentId} archive sources contain unexpected files" archiveFiles archiveSources
-        let archivePath = Path.Combine(request.OutputRoot, request.ArchiveName)
+    // The packaged runtime configuration is the authoritative prerequisite
+    // source; deriving it here rejects a malformed configuration before the
+    // manifest is written.
+    let! runtimeConfigText = readAllTextAsync (Path.Combine(destination, runtimeConfigName))
+    let! _ = runtimeRequirementFromConfig runtimeConfigName (Encoding.UTF8.GetBytes runtimeConfigText)
 
-        if File.Exists archivePath then
-            do! attempt "clear previous archive" archivePath (fun () -> File.Delete archivePath)
+    let mutable fileEntries: DistributionFile list = []
 
-        do! createArchive archivePath destination archiveFiles
-        do! normalizeArchive archivePath
-        let! archiveSha256 = sha256FileAsync archivePath
-        let! manifestSha256 = sha256FileAsync manifestPath
+    for file in manifestFiles do
+        let! fileHash = sha256FileAsync (Path.Combine(destination, file))
+        fileEntries <- fileEntries @ [ { Path = file; Sha256 = fileHash } ]
 
-        return
-            { ArchiveName = request.ArchiveName
-              ArchiveSha256 = archiveSha256
-              ManifestSha256 = manifestSha256
-              Revision = revision }
+    let manifest: DistributionManifest = {
+        Id = request.ComponentId
+        Version = request.Version
+        Revision = revision
+        Producer = { Sdk = request.SdkVersion; Platform = request.Platform }
+        Launch = {
+            Kind = request.LaunchKind
+            Entrypoint = request.EntryDll
+            Arguments = request.LaunchArguments
+        }
+        Files = fileEntries
     }
 
-let build (request: Request) : Async<Result<DistributionResult, ReleaseError>> =
-    async {
-        let! cancellationToken = Async.CancellationToken
-        return! buildWith request cancellationToken
+    do! validate manifest
+
+    let manifestPath = Path.Combine(destination, manifestEntryName)
+    do! writeJsonAsync manifestPath (toJsonNode manifest)
+
+    let archiveSources = listFiles destination SearchOption.TopDirectoryOnly
+
+    do! assertExactFiles $"{request.ComponentId} archive sources contain unexpected files" archiveFiles archiveSources
+    let archivePath = Path.Combine(request.OutputRoot, request.ArchiveName)
+
+    if File.Exists archivePath then
+        do! attempt "clear previous archive" archivePath (fun () -> File.Delete archivePath)
+
+    do! createArchive archivePath destination archiveFiles
+    do! normalizeArchive archivePath
+    let! archiveSha256 = sha256FileAsync archivePath
+    let! manifestSha256 = sha256FileAsync manifestPath
+
+    return {
+        ArchiveName = request.ArchiveName
+        ArchiveSha256 = archiveSha256
+        ManifestSha256 = manifestSha256
+        Revision = revision
     }
+}
+
+let build (request: Request) : Async<Result<DistributionResult, ReleaseError>> = async {
+    let! cancellationToken = Async.CancellationToken
+    return! buildWith request cancellationToken
+}

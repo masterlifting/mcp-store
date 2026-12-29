@@ -60,8 +60,10 @@ let under (root: string) (path: string) : Result<string, ReleaseError> =
             else
                 StringComparison.Ordinal
 
-        if pathFull.Equals(rootFull, comparison)
-           || pathFull.StartsWith(rootFull + string Path.DirectorySeparatorChar, comparison) then
+        if
+            pathFull.Equals(rootFull, comparison)
+            || pathFull.StartsWith(rootFull + string Path.DirectorySeparatorChar, comparison)
+        then
             Ok pathFull
         else
             Error(FileFailure("containment", path, $"the path is outside the resolver storage root '{rootFull}'"))
@@ -94,7 +96,11 @@ let rejectLinks (root: string) (target: string) : Result<unit, ReleaseError> =
         let relative =
             targetFull.Substring(rootFull.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
 
-        let segments = if relative = "" then [] else List.ofArray (relative.Split Path.DirectorySeparatorChar)
+        let segments =
+            if relative = "" then
+                []
+            else
+                List.ofArray (relative.Split Path.DirectorySeparatorChar)
 
         walk rootFull segments
 
@@ -130,61 +136,60 @@ let private create (path: string) : Result<unit, ReleaseError> =
 let ensureRoot (path: string) : Result<unit, ReleaseError> =
     match chain path with
     | Error error -> Error error
-    | Ok () -> create path
+    | Ok() -> create path
 
 let ensureDirectory (root: string) (path: string) : Result<unit, ReleaseError> =
     match rejectLinks root path with
     | Error error -> Error error
-    | Ok () -> create path
+    | Ok() -> create path
 
-let read (root: string) (path: string) (bound: int64) : Async<Result<byte[], ReleaseError>> =
-    async {
-        match rejectLinks root path with
+let read (root: string) (path: string) (bound: int64) : Async<Result<byte[], ReleaseError>> = async {
+    match rejectLinks root path with
+    | Error error -> return Error error
+    | Ok() ->
+        match! ResolverKind.classify path with
         | Error error -> return Error error
-        | Ok () ->
-            match! ResolverKind.classify path with
+        | Ok ResolverKind.Regular ->
+            try
+                use stream = File.OpenRead path
+                let length = stream.Length
+
+                if length > bound || length > int64 Array.MaxLength then
+                    return Error(FileFailure("read", path, $"the file is {length} bytes which exceeds the read bound"))
+                else
+                    let bytes = Array.zeroCreate<byte>(int length)
+                    stream.ReadExactly(bytes, 0, bytes.Length)
+
+                    if stream.ReadByte() <> -1 then
+                        return Error(FileFailure("read", path, "the file grew during the bounded read"))
+                    else
+                        return Ok bytes
+            with
+            | :? IOException as error -> return Error(FileFailure("read", path, error.Message))
+            | :? UnauthorizedAccessException as error -> return Error(FileFailure("read", path, error.Message))
+        | Ok kind -> return Error(FileFailure("read", path, $"the path is a {ResolverKind.name kind}, not a regular file"))
+}
+
+// Only a plain-file partial is replaced because other entry kinds are unowned content.
+let private discardPartial (partial: string) : Async<Result<unit, ReleaseError>> = async {
+    if linked partial then
+        return Error(FileFailure("write", partial, "a leftover partial is a link or reparse point"))
+    else
+        match tryExists "write" partial with
+        | Error error -> return Error error
+        | Ok false -> return Ok()
+        | Ok true ->
+            match! ResolverKind.classify partial with
             | Error error -> return Error error
             | Ok ResolverKind.Regular ->
                 try
-                    use stream = File.OpenRead path
-                    let length = stream.Length
-
-                    if length > bound || length > int64 Array.MaxLength then
-                        return Error(FileFailure("read", path, $"the file is {length} bytes which exceeds the read bound"))
-                    else
-                        let bytes = Array.zeroCreate<byte> (int length)
-                        stream.ReadExactly(bytes, 0, bytes.Length)
-
-                        if stream.ReadByte() <> -1 then
-                            return Error(FileFailure("read", path, "the file grew during the bounded read"))
-                        else
-                            return Ok bytes
+                    File.Delete partial
+                    return Ok()
                 with
-                | :? IOException as error -> return Error(FileFailure("read", path, error.Message))
-                | :? UnauthorizedAccessException as error -> return Error(FileFailure("read", path, error.Message))
-            | Ok kind -> return Error(FileFailure("read", path, $"the path is a {ResolverKind.name kind}, not a regular file"))
-    }
-
-// Only a plain-file partial is replaced because other entry kinds are unowned content.
-let private discardPartial (partial: string) : Async<Result<unit, ReleaseError>> =
-    async {
-        if linked partial then return Error(FileFailure("write", partial, "a leftover partial is a link or reparse point"))
-        else
-            match tryExists "write" partial with
-            | Error error -> return Error error
-            | Ok false -> return Ok()
-            | Ok true ->
-                match! ResolverKind.classify partial with
-                | Error error -> return Error error
-                | Ok ResolverKind.Regular ->
-                    try
-                        File.Delete partial
-                        return Ok()
-                    with
-                    | :? IOException as error -> return Error(FileFailure("write", partial, error.Message))
-                    | :? UnauthorizedAccessException as error -> return Error(FileFailure("write", partial, error.Message))
-                | Ok kind -> return Error(FileFailure("write", partial, $"a leftover partial is a {ResolverKind.name kind}, which this resolver did not write"))
-    }
+                | :? IOException as error -> return Error(FileFailure("write", partial, error.Message))
+                | :? UnauthorizedAccessException as error -> return Error(FileFailure("write", partial, error.Message))
+            | Ok kind -> return Error(FileFailure("write", partial, $"a leftover partial is a {ResolverKind.name kind}, which this resolver did not write"))
+}
 
 let write (root: string) (path: string) (bytes: byte[]) : Async<Result<unit, ReleaseError>> =
     let partial = path + ".partial"
@@ -193,10 +198,10 @@ let write (root: string) (path: string) (bytes: byte[]) : Async<Result<unit, Rel
         match rejectLinks root path, rejectLinks root partial with
         | Error error, _ -> return Error error
         | _, Error error -> return Error error
-        | Ok (), Ok () ->
+        | Ok(), Ok() ->
             match! discardPartial partial with
             | Error error -> return Error error
-            | Ok () ->
+            | Ok() ->
                 try
                     let create () =
                         // CreateNew refuses to follow an existing entry of any kind.
@@ -216,7 +221,7 @@ let move (root: string) (source: string) (destination: string) : Result<unit, Re
     match rejectLinks root source, rejectLinks root destination with
     | Error error, _ -> Error error
     | _, Error error -> Error error
-    | Ok (), Ok () ->
+    | Ok(), Ok() ->
         if exists destination then
             Error(FileFailure("publish", destination, "the destination already exists; an immutable installation is never overwritten"))
         else
@@ -250,7 +255,8 @@ let private digest (path: string) (budget: int64) (started: Stopwatch) : string 
     let mutable finished = false
 
     while not finished do
-        if started.Elapsed > TimeSpan.FromSeconds 60. then abort "the inventory exceeded its 60-second deadline"
+        if started.Elapsed > TimeSpan.FromSeconds 60. then
+            abort "the inventory exceeded its 60-second deadline"
 
         let count = stream.Read(chunk, 0, chunk.Length)
 
@@ -267,9 +273,8 @@ let private digest (path: string) (budget: int64) (started: Stopwatch) : string 
     Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant(), read
 
 // Special entries fail closed before open because inventories support only files and directories.
-let inventory (tree: string) : Async<Result<(string * string) list, ReleaseError>> =
-    async {
-      let started = Stopwatch.StartNew()
+let inventory (tree: string) : Async<Result<(string * string) list, ReleaseError>> = async {
+    let started = Stopwatch.StartNew()
     if linked tree then
         return Error(FileFailure("scan", tree, "the tree is a link or reparse point"))
     else
@@ -283,7 +288,8 @@ let inventory (tree: string) : Async<Result<(string * string) list, ReleaseError
 
                 let rec step (relative: string) (directory: string) = async {
                     for entry in Directory.GetFileSystemEntries directory do
-                        if started.Elapsed > TimeSpan.FromSeconds 60. then abort "the inventory exceeded its 60-second deadline"
+                        if started.Elapsed > TimeSpan.FromSeconds 60. then
+                            abort "the inventory exceeded its 60-second deadline"
                         count <- count + 1
 
                         if count > maxEntries then
@@ -294,7 +300,8 @@ let inventory (tree: string) : Async<Result<(string * string) list, ReleaseError
 
                         let remaining = TimeSpan.FromSeconds 60. - started.Elapsed
 
-                        if remaining <= TimeSpan.Zero then abort "the inventory exceeded its 60-second deadline"
+                        if remaining <= TimeSpan.Zero then
+                            abort "the inventory exceeded its 60-second deadline"
 
                         match! ResolverKind.classifyWithin remaining entry with
                         | Error error -> abort (ReleaseError.message error)
@@ -314,12 +321,17 @@ let inventory (tree: string) : Async<Result<(string * string) list, ReleaseError
 
                 do! step "" tree
 
-                return Ok(files |> List.ofSeq |> List.sortWith (fun (left, _) (right, _) -> String.CompareOrdinal(left, right)))
+                return
+                    Ok(
+                        files
+                        |> List.ofSeq
+                        |> List.sortWith (fun (left, _) (right, _) -> String.CompareOrdinal(left, right))
+                    )
         with
         | WalkAbort detail -> return Error(FileFailure("scan", tree, detail))
         | :? IOException as error -> return Error(FileFailure("scan", tree, error.Message))
         | :? UnauthorizedAccessException as error -> return Error(FileFailure("scan", tree, error.Message))
-    }
+}
 
 // Only plain files and directories are deleted, so links and special entries remain untouched.
 let remove (root: string) (target: string) : Async<Result<unit, ReleaseError>> = async {
@@ -327,7 +339,7 @@ let remove (root: string) (target: string) : Async<Result<unit, ReleaseError>> =
 
     match rejectLinks root target with
     | Error error -> return Error error
-    | Ok () ->
+    | Ok() ->
         try
             if linked target then
                 return Error(FileFailure("delete", target, "the target is a link or reparse point"))
@@ -338,7 +350,8 @@ let remove (root: string) (target: string) : Async<Result<unit, ReleaseError>> =
                 | Ok true ->
                     let remaining = TimeSpan.FromSeconds 60. - started.Elapsed
 
-                    if remaining <= TimeSpan.Zero then abort "the cleanup exceeded its 60-second deadline"
+                    if remaining <= TimeSpan.Zero then
+                        abort "the cleanup exceeded its 60-second deadline"
 
                     match! ResolverKind.classifyWithin remaining target with
                     | Error error -> return Error error
@@ -347,7 +360,8 @@ let remove (root: string) (target: string) : Async<Result<unit, ReleaseError>> =
 
                         let rec clear (directory: string) = async {
                             for entry in Directory.GetFileSystemEntries directory do
-                                if started.Elapsed > TimeSpan.FromSeconds 60. then abort "the cleanup exceeded its 60-second deadline"
+                                if started.Elapsed > TimeSpan.FromSeconds 60. then
+                                    abort "the cleanup exceeded its 60-second deadline"
 
                                 count <- count + 1
 
@@ -356,7 +370,8 @@ let remove (root: string) (target: string) : Async<Result<unit, ReleaseError>> =
 
                                 let remaining = TimeSpan.FromSeconds 60. - started.Elapsed
 
-                                if remaining <= TimeSpan.Zero then abort "the cleanup exceeded its 60-second deadline"
+                                if remaining <= TimeSpan.Zero then
+                                    abort "the cleanup exceeded its 60-second deadline"
 
                                 match! ResolverKind.classifyWithin remaining entry with
                                 | Error error -> abort (ReleaseError.message error)

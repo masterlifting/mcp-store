@@ -8,27 +8,27 @@ open BuildProvenance
 let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "..", ".."))
 
 // The allowlist defines runtime output and rejects extra publish files. The Resolver is a CLI artifact: it declares no MCP launch arguments.
-let run () : Async<Result<DistributionBuild.DistributionResult, ReleaseError>> =
-    releaseResult {
-        let! config = DistributionBuild.loadConfig (Path.Combine(__SOURCE_DIRECTORY__, "Config.json"))
+let run () : Async<Result<DistributionBuild.DistributionResult, ReleaseError>> = releaseResult {
+    let! config = DistributionBuild.loadConfig (Path.Combine(__SOURCE_DIRECTORY__, "Config.json"))
 
-        return!
-            DistributionBuild.build
-                { Root = root
-                  ProjectPath = "infrastructure/resolver/Resolver.fsproj"
-                  OutputRoot = Path.Combine(root, "infrastructure", "resolver", "dist")
-                  ComponentId = config.ComponentId
-                  Version = config.Version
-                  SdkVersion = config.SdkVersion
-                  Platform = config.Platform
-                  EntryDll = config.EntryDll
-                  ArchiveName = config.ArchiveName
-                  PublishedFiles = config.PublishedFiles
-                  LaunchKind = config.LaunchKind
-                  LaunchArguments = config.LaunchArguments
-                  ExtraPublishProperties = [ "-p:GenerateDocumentationFile=false" ]
-                  Notice = "mcp-store resolver CLI distribution\n" }
-    }
+    return!
+        DistributionBuild.build {
+            Root = root
+            ProjectPath = "infrastructure/resolver/Resolver.fsproj"
+            OutputRoot = Path.Combine(root, "infrastructure", "resolver", "dist")
+            ComponentId = config.ComponentId
+            Version = config.Version
+            SdkVersion = config.SdkVersion
+            Platform = config.Platform
+            EntryDll = config.EntryDll
+            ArchiveName = config.ArchiveName
+            PublishedFiles = config.PublishedFiles
+            LaunchKind = config.LaunchKind
+            LaunchArguments = config.LaunchArguments
+            ExtraPublishProperties = [ "-p:GenerateDocumentationFile=false" ]
+            Notice = "mcp-store resolver CLI distribution\n"
+        }
+}
 
 // Standalone entry bridge: release work is asynchronous.
 let result =

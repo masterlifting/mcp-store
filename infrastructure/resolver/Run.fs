@@ -18,59 +18,49 @@ let private resolveTarget
     (transport: ResolverTransport.Transport)
     (pinPath: string)
     (storageRoot: string)
-    : Async<Result<DistributionPin.Pin * ResolverInstall.Resolution, ReleaseError>> =
-    async {
-        match! read pinPath with
+    : Async<Result<DistributionPin.Pin * ResolverInstall.Resolution, ReleaseError>> = async {
+    match! read pinPath with
+    | Error error -> return Error error
+    | Ok pin ->
+        match! ResolverInstall.resolve transport storageRoot pin with
         | Error error -> return Error error
-        | Ok pin ->
-            match! ResolverInstall.resolve transport storageRoot pin with
-            | Error error -> return Error error
-            | Ok resolution -> return Ok(pin, resolution)
-    }
+        | Ok resolution -> return Ok(pin, resolution)
+}
 
-let resolve
-    (transport: ResolverTransport.Transport)
-    (target: ResolverCli.Target)
-    : Async<Result<string, ReleaseError>> =
-    async {
-        match root target.Root with
+let resolve (transport: ResolverTransport.Transport) (target: ResolverCli.Target) : Async<Result<string, ReleaseError>> = async {
+    match root target.Root with
+    | Error error -> return Error error
+    | Ok storageRoot ->
+        match! resolveTarget transport target.Pin storageRoot with
         | Error error -> return Error error
-        | Ok storageRoot ->
-            match! resolveTarget transport target.Pin storageRoot with
-            | Error error -> return Error error
-            | Ok(pin, resolution) ->
-                return Ok(ResolverReport.render pin resolution)
-    }
+        | Ok(pin, resolution) -> return Ok(ResolverReport.render pin resolution)
+}
 
-let run
-    (transport: ResolverTransport.Transport)
-    (options: ResolverCli.Run)
-    : Async<Result<ResolverChild.Outcome, ReleaseError>> =
-    async {
-        match root options.Root with
+let run (transport: ResolverTransport.Transport) (options: ResolverCli.Run) : Async<Result<ResolverChild.Outcome, ReleaseError>> = async {
+    match root options.Root with
+    | Error error -> return Error error
+    | Ok storageRoot ->
+        match! ResolverInput.directory storageRoot "workspace" options.Workspace with
         | Error error -> return Error error
-        | Ok storageRoot ->
-            match! ResolverInput.directory storageRoot "workspace" options.Workspace with
+        | Ok() ->
+            match! ResolverInput.file storageRoot "host" options.Host with
             | Error error -> return Error error
-            | Ok () ->
-                match! ResolverInput.file storageRoot "host" options.Host with
+            | Ok() ->
+                match! resolveTarget transport options.Pin storageRoot with
                 | Error error -> return Error error
-                | Ok () ->
-                    match! resolveTarget transport options.Pin storageRoot with
-                    | Error error -> return Error error
-                    | Ok(_, resolution) ->
-                        let descriptor = resolution.Manifest.Launch
+                | Ok(_, resolution) ->
+                    let descriptor = resolution.Manifest.Launch
 
-                        match ResolverLaunch.compose descriptor options.Inputs with
+                    match ResolverLaunch.compose descriptor options.Inputs with
+                    | Error error -> return Error error
+                    | Ok arguments ->
+                        match! ResolverInput.inputs storageRoot descriptor options.Inputs with
                         | Error error -> return Error error
-                        | Ok arguments ->
-                            match! ResolverInput.inputs storageRoot descriptor options.Inputs with
+                        | Ok() ->
+                            match ResolverChild.start options.Host options.Workspace resolution.Entrypoint arguments with
                             | Error error -> return Error error
-                            | Ok () ->
-                                match ResolverChild.start options.Host options.Workspace resolution.Entrypoint arguments with
-                                | Error error -> return Error error
-                                | Ok started ->
-                                    use child = started
-                                    let! outcome = ResolverChild.await child
-                                    return Ok outcome
-    }
+                            | Ok started ->
+                                use child = started
+                                let! outcome = ResolverChild.await child
+                                return Ok outcome
+}

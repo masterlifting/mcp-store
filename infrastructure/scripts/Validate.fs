@@ -11,18 +11,16 @@ let private repoRootDirectories = [| "infrastructure"; "dotnet"; "workflow"; "vm
 
 let private isRepoRootCandidate (candidate: string) =
     let canonical = canonicalPath candidate
-    repoRootDirectories
-    |> Array.exists (fun name -> Directory.Exists(Path.Combine(canonical, name)))
+    repoRootDirectories |> Array.exists (fun name -> Directory.Exists(Path.Combine(canonical, name)))
 
 // AppContext.BaseDirectory is the canonical .NET entry-assembly location and stays accurate under shadow-copy, .deps.json, and dotnet run contexts.
-let private entryAssemblyDirectory () =
-    AppContext.BaseDirectory
+let private entryAssemblyDirectory () = AppContext.BaseDirectory
 
 // Walk upward from a starting directory until a repository layout is found or the filesystem root is crossed; the first match wins so the answer is deterministic.
 let private findRepoRootFrom (start: string) =
     let canonical = canonicalPath start
-    let mutable current : string option = Some canonical
-    let mutable found : string option = None
+    let mutable current: string option = Some canonical
+    let mutable found: string option = None
 
     while current.IsSome do
         let candidate = current.Value
@@ -46,24 +44,21 @@ let private defaultRepoRoot () =
     match findRepoRootFrom assemblyDir with
     | Some root -> root
     | None ->
-        failwith
-            "Validation could not locate the repository root from the entry assembly directory '"
-            + assemblyDir
-            + "'. Pass an explicit --repo-root path to point the analyzer at the intended tree."
+        failwith "Validation could not locate the repository root from the entry assembly directory '"
+        + assemblyDir
+        + "'. Pass an explicit --repo-root path to point the analyzer at the intended tree."
 
 let defaultRoots (repoRoot: string) : DiscoveryRoot list =
     let canonicalRoot = canonicalPath repoRoot
     [
-        { Name = "<repo-root>"
-          AbsolutePath = canonicalRoot }
-        { Name = "infrastructure"
-          AbsolutePath = Path.Combine(canonicalRoot, "infrastructure") }
-        { Name = "dotnet"
-          AbsolutePath = Path.Combine(canonicalRoot, "dotnet") }
-        { Name = "workflow"
-          AbsolutePath = Path.Combine(canonicalRoot, "workflow") }
-        { Name = "vm"
-          AbsolutePath = Path.Combine(canonicalRoot, "vm") }
+        { Name = "<repo-root>"; AbsolutePath = canonicalRoot }
+        {
+            Name = "infrastructure"
+            AbsolutePath = Path.Combine(canonicalRoot, "infrastructure")
+        }
+        { Name = "dotnet"; AbsolutePath = Path.Combine(canonicalRoot, "dotnet") }
+        { Name = "workflow"; AbsolutePath = Path.Combine(canonicalRoot, "workflow") }
+        { Name = "vm"; AbsolutePath = Path.Combine(canonicalRoot, "vm") }
     ]
 
 let printUsage () =
@@ -79,8 +74,8 @@ let printUsage () =
     exit 2
 
 let parseArgs (args: string[]) : string option * string =
-    let mutable command : string option = None
-    let mutable repoRoot : string option = None
+    let mutable command: string option = None
+    let mutable repoRoot: string option = None
     let mutable i = 0
 
     while i < args.Length do
@@ -103,20 +98,86 @@ let parseArgs (args: string[]) : string option * string =
                 command <- Some cmd
                 i <- i + 1
 
-    let root = match repoRoot with Some value -> value | None -> defaultRepoRoot ()
+    let root =
+        match repoRoot with
+        | Some value -> value
+        | None -> defaultRepoRoot ()
     command, root
 
 let private printSkippedRoots skippedRoots =
     for root in skippedRoots do
         printfn "SKIP %s: package reference in #load closure; typechecking owned by infrastructure/release/Typecheck.ps1" root
 
-let run (args: string[]) : Async<int> =
-    async {
-        let command, repoRoot = parseArgs args
-        let roots = defaultRoots repoRoot
+let run (args: string[]) : Async<int> = async {
+    let command, repoRoot = parseArgs args
+    let roots = defaultRoots repoRoot
 
-        match command with
-        | None ->
+    match command with
+    | None ->
+        let! result, skippedRoots = validate repoRoot roots
+        printSkippedRoots skippedRoots
+
+        match result with
+        | Ok inventory ->
+            printfn "OK %d scripts passed validation checks" inventory.Scripts.Length
+            return 0
+        | Errors issues ->
+            for issue in issues do
+                eprintfn "[%s] %s: %s" issue.Code issue.Script issue.Detail
+
+            return 5
+    | Some cmd ->
+        match cmd with
+        | "inventory" ->
+            let inventory = discoverScripts repoRoot roots
+            let! parsed = parseScripts repoRoot inventory
+
+            match parsed with
+            | Ok parsedInventory ->
+                printfn "%s" (renderInventory parsedInventory)
+                return 0
+            | Errors issues ->
+                for issue in issues do
+                    eprintfn "[%s] %s: %s" issue.Code issue.Script issue.Detail
+
+                return 3
+        | "graph" ->
+            let inventory = discoverScripts repoRoot roots
+            let! parsed = parseScripts repoRoot inventory
+
+            match parsed with
+            | Ok parsedInventory ->
+                printfn "%s" (renderGraph parsedInventory)
+                return 0
+            | Errors issues ->
+                for issue in issues do
+                    eprintfn "[%s] %s: %s" issue.Code issue.Script issue.Detail
+
+                return 3
+        | "typecheck" ->
+            let inventory = discoverScripts repoRoot roots
+            let! parsed = parseScripts repoRoot inventory
+
+            match parsed with
+            | Errors issues ->
+                for issue in issues do
+                    eprintfn "[%s] %s: %s" issue.Code issue.Script issue.Detail
+
+                return 3
+            | Ok parsedInventory ->
+                let! typecheckResult, skippedRoots = typecheckReusableRoots parsedInventory.Scripts
+                printSkippedRoots skippedRoots
+
+                match typecheckResult with
+                | Ok() ->
+                    printfn "OK eligible reusable and test-helper roots typechecked"
+                    return 0
+                | Errors issues ->
+                    for issue in issues do
+                        eprintfn "[%s] %s: %s" issue.Code issue.Script issue.Detail
+
+                    return 4
+        | "validate" ->
             let! result, skippedRoots = validate repoRoot roots
             printSkippedRoots skippedRoots
 
@@ -129,76 +190,11 @@ let run (args: string[]) : Async<int> =
                     eprintfn "[%s] %s: %s" issue.Code issue.Script issue.Detail
 
                 return 5
-        | Some cmd ->
-            match cmd with
-            | "inventory" ->
-                let inventory = discoverScripts repoRoot roots
-                let! parsed = parseScripts repoRoot inventory
-
-                match parsed with
-                | Ok parsedInventory ->
-                    printfn "%s" (renderInventory parsedInventory)
-                    return 0
-                | Errors issues ->
-                    for issue in issues do
-                        eprintfn "[%s] %s: %s" issue.Code issue.Script issue.Detail
-
-                    return 3
-            | "graph" ->
-                let inventory = discoverScripts repoRoot roots
-                let! parsed = parseScripts repoRoot inventory
-
-                match parsed with
-                | Ok parsedInventory ->
-                    printfn "%s" (renderGraph parsedInventory)
-                    return 0
-                | Errors issues ->
-                    for issue in issues do
-                        eprintfn "[%s] %s: %s" issue.Code issue.Script issue.Detail
-
-                    return 3
-            | "typecheck" ->
-                let inventory = discoverScripts repoRoot roots
-                let! parsed = parseScripts repoRoot inventory
-
-                match parsed with
-                | Errors issues ->
-                    for issue in issues do
-                        eprintfn "[%s] %s: %s" issue.Code issue.Script issue.Detail
-
-                    return 3
-                | Ok parsedInventory ->
-                    let! typecheckResult, skippedRoots = typecheckReusableRoots parsedInventory.Scripts
-                    printSkippedRoots skippedRoots
-
-                    match typecheckResult with
-                    | Ok() ->
-                        printfn "OK eligible reusable and test-helper roots typechecked"
-                        return 0
-                    | Errors issues ->
-                        for issue in issues do
-                            eprintfn "[%s] %s: %s" issue.Code issue.Script issue.Detail
-
-                        return 4
-            | "validate" ->
-                let! result, skippedRoots = validate repoRoot roots
-                printSkippedRoots skippedRoots
-
-                match result with
-                | Ok inventory ->
-                    printfn "OK %d scripts passed validation checks" inventory.Scripts.Length
-                    return 0
-                | Errors issues ->
-                    for issue in issues do
-                        eprintfn "[%s] %s: %s" issue.Code issue.Script issue.Detail
-
-                    return 5
-            | _ ->
-                printUsage ()
-                return 2
-    }
+        | _ ->
+            printUsage ()
+            return 2
+}
 
 // Standalone entry bridge for the asynchronous analyzer surface; CLI subcommands compose through `run` and the only synchronous-over-async wait happens here at the .NET process entry.
 [<EntryPoint>]
-let main args =
-    run args |> Async.RunSynchronously
+let main args = run args |> Async.RunSynchronously

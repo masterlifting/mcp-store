@@ -15,10 +15,7 @@ open System.Text.Json
 open SharedFailure
 open BuildProvenance
 
-type ReleaseLocator =
-    { Owner: string
-      Repository: string
-      Tag: string }
+type ReleaseLocator = { Owner: string; Repository: string; Tag: string }
 
 type RemoteState =
     | Observed of ReleaseCompare.ArchiveObservation
@@ -26,15 +23,17 @@ type RemoteState =
     | Missing
     | Immutable
 
-type RemoteObserver =
-    { Observe: ReleaseLocator -> string -> Async<Result<RemoteState, ReleaseError>> }
+type RemoteObserver = {
+    Observe: ReleaseLocator -> string -> Async<Result<RemoteState, ReleaseError>>
+}
 
 // Minimum token authority is the canonical `GITHUB_TOKEN` environment variable only.
 type AuthToken = { Token: string }
 
 let environmentToken () : Result<AuthToken, ReleaseError> =
     match Environment.GetEnvironmentVariable "GITHUB_TOKEN" with
-    | null | "" -> Error(FileFailure("auth", "GITHUB_TOKEN", "the GITHUB_TOKEN environment variable is not set"))
+    | null
+    | "" -> Error(FileFailure("auth", "GITHUB_TOKEN", "the GITHUB_TOKEN environment variable is not set"))
     | value -> Ok { Token = value }
 
 let private requestTimeout = TimeSpan.FromSeconds 30.0
@@ -50,15 +49,18 @@ let private isExactHttpsOrigin (uri: Uri) (hosts: string array) : bool =
     uri.Scheme = Uri.UriSchemeHttps
     && uri.IsDefaultPort
     && String.IsNullOrEmpty uri.UserInfo
-    && hosts |> Array.exists (fun host -> String.Equals(uri.Host, host, StringComparison.OrdinalIgnoreCase))
+    && hosts
+       |> Array.exists (fun host -> String.Equals(uri.Host, host, StringComparison.OrdinalIgnoreCase))
 
 let private isTokenOrigin (uri: Uri) : bool = isExactHttpsOrigin uri tokenOrigins
 let private isAssetCdnOrigin (uri: Uri) : bool = isExactHttpsOrigin uri assetCdnOrigins
 
 // Error text never includes userinfo or the signed query string.
 let private safeUrl (uri: Uri) : string =
-    if isNull uri then "<null>"
-    else $"{uri.Scheme}://{uri.Host}:{uri.Port}{uri.AbsolutePath}"
+    if isNull uri then
+        "<null>"
+    else
+        $"{uri.Scheme}://{uri.Host}:{uri.Port}{uri.AbsolutePath}"
 
 let private apiBaseUri = Uri "https://api.github.com/"
 let private uploadBaseUri = Uri "https://uploads.github.com/"
@@ -67,10 +69,11 @@ let private apiUrl (relativePath: string) : Uri = Uri(apiBaseUri, relativePath)
 let private uploadUrl (relativePath: string) : Uri = Uri(uploadBaseUri, relativePath)
 
 // Three factories so an injected handler can observe every request; the default disables automatic redirects on all clients.
-type HttpTransport =
-    { CreateApiClient: unit -> HttpClient
-      CreateUploadClient: unit -> HttpClient
-      CreateRedirectClient: unit -> HttpClient }
+type HttpTransport = {
+    CreateApiClient: unit -> HttpClient
+    CreateUploadClient: unit -> HttpClient
+    CreateRedirectClient: unit -> HttpClient
+}
 
 let defaultHttpTransport () : HttpTransport =
     let createHandler () =
@@ -100,9 +103,11 @@ let defaultHttpTransport () : HttpTransport =
         client.Timeout <- requestTimeout
         client
 
-    { CreateApiClient = createApi
-      CreateUploadClient = createUpload
-      CreateRedirectClient = createRedirect }
+    {
+        CreateApiClient = createApi
+        CreateUploadClient = createUpload
+        CreateRedirectClient = createRedirect
+    }
 
 let private isRedirectStatus (status: HttpStatusCode) : bool =
     status = HttpStatusCode.MovedPermanently
@@ -112,39 +117,35 @@ let private isRedirectStatus (status: HttpStatusCode) : bool =
     || status = HttpStatusCode.PermanentRedirect
 
 // Reads the body under a hard cap so a hostile or accidental large response cannot exhaust memory.
-let private readBoundedAsync (response: HttpResponseMessage) (url: string) (maxBytes: int64) : Async<Result<byte[], ReleaseError>> =
-    async {
-        try
-            let! stream = response.Content.ReadAsStreamAsync() |> Async.AwaitTask
-            use stream = stream
-            use buffer = new MemoryStream()
-            let chunk = Array.zeroCreate<byte> 81920
-            let mutable total = 0L
-            let mutable finished = false
-            let mutable oversize = false
+let private readBoundedAsync (response: HttpResponseMessage) (url: string) (maxBytes: int64) : Async<Result<byte[], ReleaseError>> = async {
+    try
+        let! stream = response.Content.ReadAsStreamAsync() |> Async.AwaitTask
+        use stream = stream
+        use buffer = new MemoryStream()
+        let chunk = Array.zeroCreate<byte> 81920
+        let mutable total = 0L
+        let mutable finished = false
+        let mutable oversize = false
 
-            while not finished && not oversize do
-                let! read = stream.ReadAsync(chunk, 0, chunk.Length) |> Async.AwaitTask
+        while not finished && not oversize do
+            let! read = stream.ReadAsync(chunk, 0, chunk.Length) |> Async.AwaitTask
 
-                if read = 0 then
-                    finished <- true
-                else
-                    total <- total + int64 read
-
-                    if total > maxBytes then
-                        oversize <- true
-                    else
-                        buffer.Write(chunk, 0, read)
-
-            if oversize then
-                return Error(FileFailure("read", url, $"the response exceeds the {maxBytes}-byte bound"))
+            if read = 0 then
+                finished <- true
             else
-                return Ok(buffer.ToArray())
-        with
-        | :? OperationCanceledException as error -> return Error(FileFailure("timeout", url, error.Message))
-        | :? HttpRequestException as error -> return Error(FileFailure("http", url, error.Message))
-        | error -> return Error(FileFailure("read", url, error.Message))
-    }
+                total <- total + int64 read
+
+                if total > maxBytes then oversize <- true else buffer.Write(chunk, 0, read)
+
+        if oversize then
+            return Error(FileFailure("read", url, $"the response exceeds the {maxBytes}-byte bound"))
+        else
+            return Ok(buffer.ToArray())
+    with
+    | :? OperationCanceledException as error -> return Error(FileFailure("timeout", url, error.Message))
+    | :? HttpRequestException as error -> return Error(FileFailure("http", url, error.Message))
+    | error -> return Error(FileFailure("read", url, error.Message))
+}
 
 // GET with bounded manual redirects. The token is sent only to a token origin; the asset CDN is followed without it.
 let private sendGetWithRedirects
@@ -156,45 +157,47 @@ let private sendGetWithRedirects
     : Async<Result<HttpResponseMessage, ReleaseError>> =
     let permitted (uri: Uri) = isTokenOrigin uri || (allowAssetCdn && isAssetCdnOrigin uri)
 
-    let rec loop (uri: Uri) (remaining: int) =
-        async {
-            if not (permitted uri) then
-                return Error(FileFailure("host", safeUrl uri, "the request origin is not an exact permitted HTTPS authority"))
-            else
-                let useToken = isTokenOrigin uri
-                let client = if useToken then transport.CreateApiClient() else transport.CreateRedirectClient()
-                let request = new HttpRequestMessage(HttpMethod.Get, uri)
-                request.Headers.Accept.Add(MediaTypeWithQualityHeaderValue(accept))
-
+    let rec loop (uri: Uri) (remaining: int) = async {
+        if not (permitted uri) then
+            return Error(FileFailure("host", safeUrl uri, "the request origin is not an exact permitted HTTPS authority"))
+        else
+            let useToken = isTokenOrigin uri
+            let client =
                 if useToken then
-                    request.Headers.Authorization <- AuthenticationHeaderValue("Bearer", auth.Token)
+                    transport.CreateApiClient()
+                else
+                    transport.CreateRedirectClient()
+            let request = new HttpRequestMessage(HttpMethod.Get, uri)
+            request.Headers.Accept.Add(MediaTypeWithQualityHeaderValue(accept))
 
-                try
-                    let! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead) |> Async.AwaitTask
+            if useToken then
+                request.Headers.Authorization <- AuthenticationHeaderValue("Bearer", auth.Token)
 
-                    if isRedirectStatus response.StatusCode then
-                        let location = response.Headers.Location
-                        response.Dispose()
+            try
+                let! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead) |> Async.AwaitTask
 
-                        if isNull location then
-                            return Error(FileFailure("redirect", safeUrl uri, "the response did not supply a Location header"))
-                        elif remaining <= 0 then
-                            return Error(FileFailure("redirect", safeUrl uri, "the redirect chain exceeded the bounded limit"))
-                        else
-                            let next = if location.IsAbsoluteUri then location else Uri(uri, location)
-                            return! loop next (remaining - 1)
+                if isRedirectStatus response.StatusCode then
+                    let location = response.Headers.Location
+                    response.Dispose()
+
+                    if isNull location then
+                        return Error(FileFailure("redirect", safeUrl uri, "the response did not supply a Location header"))
+                    elif remaining <= 0 then
+                        return Error(FileFailure("redirect", safeUrl uri, "the redirect chain exceeded the bounded limit"))
                     else
-                        return Ok response
-                with
-                | :? OperationCanceledException as error -> return Error(FileFailure("timeout", safeUrl uri, error.Message))
-                | :? HttpRequestException as error -> return Error(FileFailure("http", safeUrl uri, error.Message))
-                | error -> return Error(FileFailure("transport", safeUrl uri, error.Message))
-        }
+                        let next = if location.IsAbsoluteUri then location else Uri(uri, location)
+                        return! loop next (remaining - 1)
+                else
+                    return Ok response
+            with
+            | :? OperationCanceledException as error -> return Error(FileFailure("timeout", safeUrl uri, error.Message))
+            | :? HttpRequestException as error -> return Error(FileFailure("http", safeUrl uri, error.Message))
+            | error -> return Error(FileFailure("transport", safeUrl uri, error.Message))
+    }
 
     loop initialUri maxRedirects
 
-let private sha256Hex (bytes: byte[]) : string =
-    SHA256.HashData bytes |> Convert.ToHexStringLower
+let private sha256Hex (bytes: byte[]) : string = SHA256.HashData bytes |> Convert.ToHexStringLower
 
 let private parseDigest (digest: string) : string =
     let prefix = "sha256:"
@@ -207,27 +210,16 @@ let private parseDigest (digest: string) : string =
         ""
 
 // Single strict verifier shared by the GitHub observer, the metadata observer, and the upload/readback probe; bytes verify is never optional.
-let private verifyAssetDigest
-    (assetName: string)
-    (claimedDigest: string)
-    (remoteBytes: byte[])
-    : Result<unit, ReleaseError> =
+let private verifyAssetDigest (assetName: string) (claimedDigest: string) (remoteBytes: byte[]) : Result<unit, ReleaseError> =
     let parsed = parseDigest claimedDigest
 
     if String.IsNullOrEmpty parsed then
-        Error(
-            MalformedArtifact(
-                "release",
-                $"the API-reported digest '{claimedDigest}' is not a recognized sha256:hex format"))
+        Error(MalformedArtifact("release", $"the API-reported digest '{claimedDigest}' is not a recognized sha256:hex format"))
     else
         let actual = sha256Hex remoteBytes
 
         if parsed <> actual then
-            Error(
-                FileFailure(
-                    "verify",
-                    assetName,
-                    $"downloaded asset SHA-256 ({actual}) does not match the API-reported digest ({parsed})"))
+            Error(FileFailure("verify", assetName, $"downloaded asset SHA-256 ({actual}) does not match the API-reported digest ({parsed})"))
         else
             Ok()
 
@@ -256,8 +248,7 @@ let private parseRelease (json: string) : Result<ReleaseInfo, ReleaseError> =
             match tryProperty root "id" with
             | None -> Ok ReleaseAbsent
             | Some element when element.ValueKind = JsonValueKind.Null -> Ok ReleaseAbsent
-            | Some element when element.ValueKind <> JsonValueKind.Number ->
-                Error(MalformedArtifact("release", "the release 'id' is not a number"))
+            | Some element when element.ValueKind <> JsonValueKind.Number -> Error(MalformedArtifact("release", "the release 'id' is not a number"))
             | Some element ->
                 let releaseId = element.GetInt64()
 
@@ -273,7 +264,7 @@ let private parseRelease (json: string) : Result<ReleaseInfo, ReleaseError> =
                     Error(MalformedArtifact("release", "the release 'assets' is not an array"))
                 | Some assetsElement ->
                     let parsed = ResizeArray<string * string * int64>()
-                    let mutable failure : ReleaseError option = None
+                    let mutable failure: ReleaseError option = None
 
                     for asset in assetsElement.EnumerateArray() do
                         if failure.IsNone then
@@ -281,17 +272,16 @@ let private parseRelease (json: string) : Result<ReleaseInfo, ReleaseError> =
                                 failure <- Some(MalformedArtifact("release", "an asset entry is not a JSON object"))
                             else
                                 match tryProperty asset "name", tryProperty asset "id" with
-                                | Some nameElement, Some idElement
-                                    when nameElement.ValueKind = JsonValueKind.String
-                                         && idElement.ValueKind = JsonValueKind.Number ->
+                                | Some nameElement, Some idElement when
+                                    nameElement.ValueKind = JsonValueKind.String && idElement.ValueKind = JsonValueKind.Number
+                                    ->
                                     let digest =
                                         match tryProperty asset "digest" with
                                         | Some digestElement when digestElement.ValueKind = JsonValueKind.String -> digestElement.GetString()
                                         | _ -> ""
 
                                     parsed.Add((nameElement.GetString(), digest, idElement.GetInt64()))
-                                | _ ->
-                                    failure <- Some(MalformedArtifact("release", "each asset entry needs a string 'name' and a numeric 'id'"))
+                                | _ -> failure <- Some(MalformedArtifact("release", "each asset entry needs a string 'name' and a numeric 'id'"))
 
                     match failure with
                     | Some error -> Error error
@@ -303,30 +293,28 @@ let private parseRelease (json: string) : Result<ReleaseInfo, ReleaseError> =
                             |> Seq.tryFind (fun (_, group) -> Seq.length group > 1)
 
                         match duplicate with
-                        | Some (name, _) -> Error(MalformedArtifact("release", $"the release lists duplicate asset name '{name}'"))
+                        | Some(name, _) -> Error(MalformedArtifact("release", $"the release lists duplicate asset name '{name}'"))
                         | None -> Ok(ReleasePresent(releaseId, immutable, List.ofSeq parsed))
-    with
-    | :? JsonException as error ->
+    with :? JsonException as error ->
         Error(MalformedArtifact("release", $"the release document is not valid JSON: {error.Message}"))
 
-let private getRelease (transport: HttpTransport) (auth: AuthToken) (locator: ReleaseLocator) : Async<Result<ReleaseInfo, ReleaseError>> =
-    async {
-        let uri = apiUrl $"repos/{locator.Owner}/{locator.Repository}/releases/tags/{locator.Tag}"
+let private getRelease (transport: HttpTransport) (auth: AuthToken) (locator: ReleaseLocator) : Async<Result<ReleaseInfo, ReleaseError>> = async {
+    let uri = apiUrl $"repos/{locator.Owner}/{locator.Repository}/releases/tags/{locator.Tag}"
 
-        match! sendGetWithRedirects transport auth uri false "application/vnd.github+json" with
-        | Error error -> return Error error
-        | Ok message ->
-            use response = message
+    match! sendGetWithRedirects transport auth uri false "application/vnd.github+json" with
+    | Error error -> return Error error
+    | Ok message ->
+        use response = message
 
-            if response.StatusCode = HttpStatusCode.NotFound then
-                return Ok ReleaseAbsent
-            elif not response.IsSuccessStatusCode then
-                return Error(FileFailure("release", safeUrl uri, $"status={(int response.StatusCode)}"))
-            else
-                match! readBoundedAsync response (safeUrl uri) maxJsonBytes with
-                | Error error -> return Error error
-                | Ok bytes -> return parseRelease (Encoding.UTF8.GetString bytes)
-    }
+        if response.StatusCode = HttpStatusCode.NotFound then
+            return Ok ReleaseAbsent
+        elif not response.IsSuccessStatusCode then
+            return Error(FileFailure("release", safeUrl uri, $"status={(int response.StatusCode)}"))
+        else
+            match! readBoundedAsync response (safeUrl uri) maxJsonBytes with
+            | Error error -> return Error error
+            | Ok bytes -> return parseRelease (Encoding.UTF8.GetString bytes)
+}
 
 let private findUniqueAsset (assets: (string * string * int64) list) (name: string) : Result<(string * int64) option, ReleaseError> =
     match assets |> List.filter (fun (assetName, _, _) -> assetName = name) with
@@ -340,20 +328,19 @@ let private downloadAssetBytes
     (locator: ReleaseLocator)
     (assetId: int64)
     (maxBytes: int64)
-    : Async<Result<byte[], ReleaseError>> =
-    async {
-        let uri = apiUrl $"repos/{locator.Owner}/{locator.Repository}/releases/assets/{assetId}"
+    : Async<Result<byte[], ReleaseError>> = async {
+    let uri = apiUrl $"repos/{locator.Owner}/{locator.Repository}/releases/assets/{assetId}"
 
-        match! sendGetWithRedirects transport auth uri true "application/octet-stream" with
-        | Error error -> return Error error
-        | Ok message ->
-            use response = message
+    match! sendGetWithRedirects transport auth uri true "application/octet-stream" with
+    | Error error -> return Error error
+    | Ok message ->
+        use response = message
 
-            if not response.IsSuccessStatusCode then
-                return Error(FileFailure("download", safeUrl uri, $"status={(int response.StatusCode)}"))
-            else
-                return! readBoundedAsync response (safeUrl uri) maxBytes
-    }
+        if not response.IsSuccessStatusCode then
+            return Error(FileFailure("download", safeUrl uri, $"status={(int response.StatusCode)}"))
+        else
+            return! readBoundedAsync response (safeUrl uri) maxBytes
+}
 
 // A redirect on the POST is refused so the token-bearing write cannot be replayed to another authority.
 let private postAsset
@@ -364,121 +351,123 @@ let private postAsset
     (bytes: byte[])
     (contentType: string)
     (transport: HttpTransport)
-    : Async<Result<unit, ReleaseError>> =
-    async {
-        let uri = uploadUrl $"repos/{locator.Owner}/{locator.Repository}/releases/{releaseId}/assets?name={Uri.EscapeDataString assetName}"
+    : Async<Result<unit, ReleaseError>> = async {
+    let uri =
+        uploadUrl $"repos/{locator.Owner}/{locator.Repository}/releases/{releaseId}/assets?name={Uri.EscapeDataString assetName}"
 
-        if not (isTokenOrigin uri) then
-            return Error(FileFailure("host", safeUrl uri, "the upload origin is not an exact permitted HTTPS authority"))
-        else
-            let request = new HttpRequestMessage(HttpMethod.Post, uri)
-            request.Headers.Authorization <- AuthenticationHeaderValue("Bearer", auth.Token)
-            request.Headers.Accept.Add(MediaTypeWithQualityHeaderValue("application/vnd.github+json"))
-            let content = new ByteArrayContent(bytes)
-            content.Headers.ContentType <- MediaTypeHeaderValue(contentType)
-            content.Headers.ContentLength <- int64 bytes.Length
-            request.Content <- content
-            use client = transport.CreateUploadClient()
+    if not (isTokenOrigin uri) then
+        return Error(FileFailure("host", safeUrl uri, "the upload origin is not an exact permitted HTTPS authority"))
+    else
+        let request = new HttpRequestMessage(HttpMethod.Post, uri)
+        request.Headers.Authorization <- AuthenticationHeaderValue("Bearer", auth.Token)
+        request.Headers.Accept.Add(MediaTypeWithQualityHeaderValue("application/vnd.github+json"))
+        let content = new ByteArrayContent(bytes)
+        content.Headers.ContentType <- MediaTypeHeaderValue(contentType)
+        content.Headers.ContentLength <- int64 bytes.Length
+        request.Content <- content
+        use client = transport.CreateUploadClient()
 
-            try
-                let! message = client.SendAsync(request, HttpCompletionOption.ResponseContentRead) |> Async.AwaitTask
-                use response = message
+        try
+            let! message = client.SendAsync(request, HttpCompletionOption.ResponseContentRead) |> Async.AwaitTask
+            use response = message
 
-                if isRedirectStatus response.StatusCode then
-                    return Error(FileFailure("upload", safeUrl uri, "the upload response was a redirect; refusing to follow a redirected POST"))
-                elif not response.IsSuccessStatusCode then
-                    return Error(FileFailure("upload", safeUrl uri, $"status={(int response.StatusCode)}"))
-                else
-                    return Ok()
-            with
-            | :? OperationCanceledException as error -> return Error(FileFailure("timeout", safeUrl uri, error.Message))
-            | :? HttpRequestException as error -> return Error(FileFailure("http", safeUrl uri, error.Message))
-            | error -> return Error(FileFailure("upload", safeUrl uri, error.Message))
-    }
+            if isRedirectStatus response.StatusCode then
+                return Error(FileFailure("upload", safeUrl uri, "the upload response was a redirect; refusing to follow a redirected POST"))
+            elif not response.IsSuccessStatusCode then
+                return Error(FileFailure("upload", safeUrl uri, $"status={(int response.StatusCode)}"))
+            else
+                return Ok()
+        with
+        | :? OperationCanceledException as error -> return Error(FileFailure("timeout", safeUrl uri, error.Message))
+        | :? HttpRequestException as error -> return Error(FileFailure("http", safeUrl uri, error.Message))
+        | error -> return Error(FileFailure("upload", safeUrl uri, error.Message))
+}
 
-let localMirrorObserver (mirrorRoot: string) : RemoteObserver =
-    { Observe =
-        fun locator assetName ->
-            async {
-                let tagDirectory = Path.Combine(mirrorRoot, locator.Tag)
-                let assetPath = Path.Combine(tagDirectory, assetName)
+let localMirrorObserver (mirrorRoot: string) : RemoteObserver = {
+    Observe =
+        fun locator assetName -> async {
+            let tagDirectory = Path.Combine(mirrorRoot, locator.Tag)
+            let assetPath = Path.Combine(tagDirectory, assetName)
 
-                if not (Directory.Exists tagDirectory) then
-                    return Ok Missing
-                elif not (File.Exists assetPath) then
-                    return Ok Absent
-                else
-                    match! ReleaseCompare.observe assetPath with
-                    | Error error -> return Error error
-                    | Ok observation -> return Ok(Observed observation)
-            } }
-
-let gitHubObserver (auth: AuthToken) (downloadDir: string) (transport: HttpTransport) : RemoteObserver =
-    { Observe =
-        fun locator assetName ->
-            async {
-                match! getRelease transport auth locator with
+            if not (Directory.Exists tagDirectory) then
+                return Ok Missing
+            elif not (File.Exists assetPath) then
+                return Ok Absent
+            else
+                match! ReleaseCompare.observe assetPath with
                 | Error error -> return Error error
-                | Ok ReleaseAbsent -> return Ok Missing
-                | Ok (ReleasePresent (_, true, _)) -> return Ok Immutable
-                | Ok (ReleasePresent (_, false, assets)) ->
-                    match findUniqueAsset assets assetName with
+                | Ok observation -> return Ok(Observed observation)
+        }
+}
+
+let gitHubObserver (auth: AuthToken) (downloadDir: string) (transport: HttpTransport) : RemoteObserver = {
+    Observe =
+        fun locator assetName -> async {
+            match! getRelease transport auth locator with
+            | Error error -> return Error error
+            | Ok ReleaseAbsent -> return Ok Missing
+            | Ok(ReleasePresent(_, true, _)) -> return Ok Immutable
+            | Ok(ReleasePresent(_, false, assets)) ->
+                match findUniqueAsset assets assetName with
+                | Error error -> return Error error
+                | Ok None -> return Ok Absent
+                | Ok(Some(claimedDigest, assetId)) ->
+                    match! downloadAssetBytes transport auth locator assetId DistributionArchive.maxArchiveBytes with
                     | Error error -> return Error error
-                    | Ok None -> return Ok Absent
-                    | Ok (Some (claimedDigest, assetId)) ->
-                        match! downloadAssetBytes transport auth locator assetId DistributionArchive.maxArchiveBytes with
+                    | Ok bytes ->
+                        match verifyAssetDigest assetName claimedDigest bytes with
                         | Error error -> return Error error
-                        | Ok bytes ->
-                            match verifyAssetDigest assetName claimedDigest bytes with
+                        | Ok() ->
+                            if not (Directory.Exists downloadDir) then
+                                Directory.CreateDirectory downloadDir |> ignore
+
+                            let targetPath = Path.Combine(downloadDir, assetName)
+
+                            if File.Exists targetPath then
+                                File.Delete targetPath
+
+                            File.WriteAllBytes(targetPath, bytes)
+
+                            match! ReleaseCompare.observe targetPath with
                             | Error error -> return Error error
-                            | Ok () ->
-                                if not (Directory.Exists downloadDir) then
-                                    Directory.CreateDirectory downloadDir |> ignore
-
-                                let targetPath = Path.Combine(downloadDir, assetName)
-
-                                if File.Exists targetPath then
-                                    File.Delete targetPath
-
-                                File.WriteAllBytes(targetPath, bytes)
-
-                                match! ReleaseCompare.observe targetPath with
-                                | Error error -> return Error error
-                                | Ok observation -> return Ok(Observed observation)
-            } }
+                            | Ok observation -> return Ok(Observed observation)
+        }
+}
 
 // The compressed candidate is validated as a real archive before it is ever sent.
-let private verifyArchiveBytes (bytes: byte[]) : Async<Result<unit, ReleaseError>> =
-    async {
-        let path = Path.Combine(Path.GetTempPath(), $"mcp-release-verify-{Guid.NewGuid():N}.zip")
+let private verifyArchiveBytes (bytes: byte[]) : Async<Result<unit, ReleaseError>> = async {
+    let path = Path.Combine(Path.GetTempPath(), $"mcp-release-verify-{Guid.NewGuid():N}.zip")
 
-        let! attempt =
-            async {
-                try
-                    do! File.WriteAllBytesAsync(path, bytes) |> Async.AwaitTask
+    let! attempt = async {
+        try
+            do! File.WriteAllBytesAsync(path, bytes) |> Async.AwaitTask
 
-                    match! ReleaseCompare.observe path with
-                    | Error error -> return Error error
-                    | Ok _ -> return Ok()
-                with
-                | error -> return Error(FileFailure("verify", path, error.Message))
-            }
-
-        try File.Delete path with _ -> ()
-        return attempt
+            match! ReleaseCompare.observe path with
+            | Error error -> return Error error
+            | Ok _ -> return Ok()
+        with error ->
+            return Error(FileFailure("verify", path, error.Message))
     }
 
-let private verifyMetadataBytes (projection: DistributionPin.Pin) (bytes: byte[]) : Async<Result<unit, ReleaseError>> =
-    async {
-        match DistributionPin.parse (Encoding.UTF8.GetString bytes) with
-        | Error error -> return Error error
-        | Ok existing -> return DistributionPin.compare existing projection
-    }
+    try
+        File.Delete path
+    with _ ->
+        ()
+    return attempt
+}
+
+let private verifyMetadataBytes (projection: DistributionPin.Pin) (bytes: byte[]) : Async<Result<unit, ReleaseError>> = async {
+    match DistributionPin.parse (Encoding.UTF8.GetString bytes) with
+    | Error error -> return Error error
+    | Ok existing -> return DistributionPin.compare existing projection
+}
 
 let private writeEnabled () : bool =
     match Environment.GetEnvironmentVariable "MCP_RELEASE_DO_UPLOAD" with
-    | null | "" -> false
-    | "false" | "0" -> false
+    | null
+    | "" -> false
+    | "false"
+    | "0" -> false
     | _ -> true
 
 type private Probe =
@@ -497,36 +486,37 @@ let private probe
     (maxBytes: int64)
     (verify: byte[] -> Async<Result<unit, ReleaseError>>)
     (transport: HttpTransport)
-    : Async<Result<Probe, ReleaseError>> =
-    async {
-        match! getRelease transport auth locator with
+    : Async<Result<Probe, ReleaseError>> = async {
+    match! getRelease transport auth locator with
+    | Error error -> return Error error
+    | Ok ReleaseAbsent -> return Ok ReleaseUnavailable
+    | Ok(ReleasePresent(releaseId, true, _)) -> return Ok AssetImmutable
+    | Ok(ReleasePresent(releaseId, false, assets)) ->
+        match findUniqueAsset assets assetName with
         | Error error -> return Error error
-        | Ok ReleaseAbsent -> return Ok ReleaseUnavailable
-        | Ok (ReleasePresent (releaseId, true, _)) -> return Ok AssetImmutable
-        | Ok (ReleasePresent (releaseId, false, assets)) ->
-            match findUniqueAsset assets assetName with
+        | Ok None -> return Ok(AssetAbsent releaseId)
+        | Ok(Some(claimedDigest, assetId)) ->
+            match! downloadAssetBytes transport auth locator assetId maxBytes with
             | Error error -> return Error error
-            | Ok None -> return Ok(AssetAbsent releaseId)
-            | Ok (Some (claimedDigest, assetId)) ->
-                match! downloadAssetBytes transport auth locator assetId maxBytes with
+            | Ok remoteBytes ->
+                // The API-reported digest must parse and match the downloaded bytes before any byte-level or verification step runs.
+                match verifyAssetDigest assetName claimedDigest remoteBytes with
                 | Error error -> return Error error
-                | Ok remoteBytes ->
-                    // The API-reported digest must parse and match the downloaded bytes before any byte-level or verification step runs.
-                    match verifyAssetDigest assetName claimedDigest remoteBytes with
-                    | Error error -> return Error error
-                    | Ok () ->
-                        if remoteBytes <> expectedBytes then
-                            return
-                                Error(
-                                    FileFailure(
-                                        "upload",
-                                        assetName,
-                                        $"the {locator.Tag} release already carries '{assetName}'; the remote bytes differ from the candidate bytes, refusing to overwrite"))
-                        else
-                            match! verify remoteBytes with
-                            | Error error -> return Error error
-                            | Ok() -> return Ok(AssetVerified (sha256Hex remoteBytes))
-    }
+                | Ok() ->
+                    if remoteBytes <> expectedBytes then
+                        return
+                            Error(
+                                FileFailure(
+                                    "upload",
+                                    assetName,
+                                    $"the {locator.Tag} release already carries '{assetName}'; the remote bytes differ from the candidate bytes, refusing to overwrite"
+                                )
+                            )
+                    else
+                        match! verify remoteBytes with
+                        | Error error -> return Error error
+                        | Ok() -> return Ok(AssetVerified(sha256Hex remoteBytes))
+}
 
 // Snapshot bytes, recompute the digest, then publish and re-observe: the exact sent buffer must be observable remotely.
 let private uploadBytes
@@ -539,44 +529,36 @@ let private uploadBytes
     (maxBytes: int64)
     (verify: byte[] -> Async<Result<unit, ReleaseError>>)
     (transport: HttpTransport)
-    : Async<Result<string, ReleaseError>> =
-    async {
-        let snapshotDigest = sha256Hex bytes
+    : Async<Result<string, ReleaseError>> = async {
+    let snapshotDigest = sha256Hex bytes
 
-        if snapshotDigest <> expectedDigest then
-            return
-                Error(
-                    FileFailure(
-                        "upload",
-                        assetName,
-                        "the bytes changed after validation; refusing to upload bytes whose digest is not the validated digest"))
-        else
-            match! probe auth locator assetName bytes expectedDigest maxBytes verify transport with
+    if snapshotDigest <> expectedDigest then
+        return Error(FileFailure("upload", assetName, "the bytes changed after validation; refusing to upload bytes whose digest is not the validated digest"))
+    else
+        match! probe auth locator assetName bytes expectedDigest maxBytes verify transport with
+        | Error error -> return Error error
+        | Ok AssetImmutable -> return Error(FileFailure("immutable", assetName, $"the {locator.Tag} release is configured as immutable; refusing to publish"))
+        | Ok ReleaseUnavailable -> return Error(FileFailure("release", locator.Tag, "the release does not exist; a container-creation flow is required"))
+        | Ok(AssetVerified digest) -> return Ok digest
+        | Ok(AssetAbsent releaseId) ->
+            // Pre-POST gate: the exact local buffer that will be sent is verified here, because the absent-asset probe has no remote bytes to verify.
+            match! verify bytes with
             | Error error -> return Error error
-            | Ok AssetImmutable ->
-                return Error(FileFailure("immutable", assetName, $"the {locator.Tag} release is configured as immutable; refusing to publish"))
-            | Ok ReleaseUnavailable ->
-                return Error(FileFailure("release", locator.Tag, "the release does not exist; a container-creation flow is required"))
-            | Ok (AssetVerified digest) -> return Ok digest
-            | Ok (AssetAbsent releaseId) ->
-                // Pre-POST gate: the exact local buffer that will be sent is verified here, because the absent-asset probe has no remote bytes to verify.
-                match! verify bytes with
-                | Error error -> return Error error
-                | Ok() ->
-                    let! postOutcome = postAsset auth locator releaseId assetName bytes contentType transport
+            | Ok() ->
+                let! postOutcome = postAsset auth locator releaseId assetName bytes contentType transport
 
-                    // Any POST outcome is reconciled by a bounded remote read and byte verification before success.
-                    match! probe auth locator assetName bytes expectedDigest maxBytes verify transport with
-                    | Ok (AssetVerified digest) -> return Ok digest
-                    | Ok (AssetAbsent _) ->
-                        return
-                            match postOutcome with
-                            | Error error -> Error error
-                            | Ok() -> Error(FileFailure("upload", assetName, "the uploaded asset was not observable at the expected bytes"))
-                    | Ok AssetImmutable -> return Error(FileFailure("immutable", assetName, $"the {locator.Tag} release became immutable after the upload"))
-                    | Ok ReleaseUnavailable -> return Error(FileFailure("release", locator.Tag, "the release became unobservable after the upload"))
-                    | Error error -> return Error error
-    }
+                // Any POST outcome is reconciled by a bounded remote read and byte verification before success.
+                match! probe auth locator assetName bytes expectedDigest maxBytes verify transport with
+                | Ok(AssetVerified digest) -> return Ok digest
+                | Ok(AssetAbsent _) ->
+                    return
+                        match postOutcome with
+                        | Error error -> Error error
+                        | Ok() -> Error(FileFailure("upload", assetName, "the uploaded asset was not observable at the expected bytes"))
+                | Ok AssetImmutable -> return Error(FileFailure("immutable", assetName, $"the {locator.Tag} release became immutable after the upload"))
+                | Ok ReleaseUnavailable -> return Error(FileFailure("release", locator.Tag, "the release became unobservable after the upload"))
+                | Error error -> return Error error
+}
 
 // Byte-safe adapter for the SEC1 publisher: the candidate bytes are read and
 // verified BEFORE this function is called. The function never opens the file
@@ -590,35 +572,36 @@ let uploadCandidateBytes
     (candidateBytes: byte[])
     (expectedDigest: string option)
     (transport: HttpTransport)
-    : Async<Result<string, ReleaseError>> =
-    async {
-        if not (writeEnabled ()) then
-            return
-                Error(
-                    FileFailure(
-                        "upload",
-                        assetName,
-                        "W3 dev mode: refusing to upload a pre-verified candidate byte set; set MCP_RELEASE_DO_UPLOAD=true for the production release path"))
-        elif String.IsNullOrEmpty auth.Token then
-            return Error(FileFailure("upload", assetName, "the auth token is empty"))
-        else
-            let verifiedDigest =
-                match expectedDigest with
-                | Some v when not (String.IsNullOrEmpty v) -> v
-                | _ -> sha256Hex candidateBytes
+    : Async<Result<string, ReleaseError>> = async {
+    if not (writeEnabled ()) then
+        return
+            Error(
+                FileFailure(
+                    "upload",
+                    assetName,
+                    "W3 dev mode: refusing to upload a pre-verified candidate byte set; set MCP_RELEASE_DO_UPLOAD=true for the production release path"
+                )
+            )
+    elif String.IsNullOrEmpty auth.Token then
+        return Error(FileFailure("upload", assetName, "the auth token is empty"))
+    else
+        let verifiedDigest =
+            match expectedDigest with
+            | Some v when not (String.IsNullOrEmpty v) -> v
+            | _ -> sha256Hex candidateBytes
 
-            return!
-                uploadBytes
-                    auth
-                    locator
-                    assetName
-                    "application/octet-stream"
-                    candidateBytes
-                    verifiedDigest
-                    DistributionArchive.maxArchiveBytes
-                    verifyArchiveBytes
-                    transport
-    }
+        return!
+            uploadBytes
+                auth
+                locator
+                assetName
+                "application/octet-stream"
+                candidateBytes
+                verifiedDigest
+                DistributionArchive.maxArchiveBytes
+                verifyArchiveBytes
+                transport
+}
 
 // Byte-safe adapter for the SEC1 publisher: the projection bytes are built
 // from the verified trusted values; this function only serializes + uploads.
@@ -627,34 +610,35 @@ let uploadMetadataBytes
     (locator: ReleaseLocator)
     (projection: DistributionPin.Pin)
     (transport: HttpTransport)
-    : Async<Result<string, ReleaseError>> =
-    async {
-        if not (writeEnabled ()) then
-            return
-                Error(
-                    FileFailure(
-                        "upload-metadata",
-                        projection.Id,
-                        $"W3 dev mode: refusing to upload a pre-verified metadata projection for {projection.Id} {projection.Version}; set MCP_RELEASE_DO_UPLOAD=true for the production release path"))
-        elif String.IsNullOrEmpty auth.Token then
-            return Error(FileFailure("upload-metadata", projection.Id, "the auth token is empty"))
-        else
-            let assetName = ReleaseMetadata.metadataAssetName projection.Id projection.Version
-            let bytes = Encoding.UTF8.GetBytes(DistributionPin.render projection)
-            let expectedDigest = sha256Hex bytes
+    : Async<Result<string, ReleaseError>> = async {
+    if not (writeEnabled ()) then
+        return
+            Error(
+                FileFailure(
+                    "upload-metadata",
+                    projection.Id,
+                    $"W3 dev mode: refusing to upload a pre-verified metadata projection for {projection.Id} {projection.Version}; set MCP_RELEASE_DO_UPLOAD=true for the production release path"
+                )
+            )
+    elif String.IsNullOrEmpty auth.Token then
+        return Error(FileFailure("upload-metadata", projection.Id, "the auth token is empty"))
+    else
+        let assetName = ReleaseMetadata.metadataAssetName projection.Id projection.Version
+        let bytes = Encoding.UTF8.GetBytes(DistributionPin.render projection)
+        let expectedDigest = sha256Hex bytes
 
-            return!
-                uploadBytes
-                    auth
-                    locator
-                    assetName
-                    "application/vnd.github+json"
-                    bytes
-                    expectedDigest
-                    maxMetadataAssetBytes
-                    (verifyMetadataBytes projection)
-                    transport
-    }
+        return!
+            uploadBytes
+                auth
+                locator
+                assetName
+                "application/vnd.github+json"
+                bytes
+                expectedDigest
+                maxMetadataAssetBytes
+                (verifyMetadataBytes projection)
+                transport
+}
 
 // Sibling of `gitHubObserver` for the JSON metadata asset; surface verified absence distinctly so the runner never silently overwrites.
 type RemoteMetadataState =
@@ -663,33 +647,34 @@ type RemoteMetadataState =
     | MetadataMissing
     | MetadataImmutable
 
-type RemoteMetadataObserver =
-    { ObserveMetadata: ReleaseLocator -> string -> Async<Result<RemoteMetadataState, ReleaseError>> }
+type RemoteMetadataObserver = {
+    ObserveMetadata: ReleaseLocator -> string -> Async<Result<RemoteMetadataState, ReleaseError>>
+}
 
 // Reuses `getRelease`/`findUniqueAsset`/`downloadAssetBytes`; never reuses the ZIP validators.
-let gitHubMetadataObserver (auth: AuthToken) (downloadDir: string) (transport: HttpTransport) : RemoteMetadataObserver =
-    { ObserveMetadata =
-        fun locator assetName ->
-            async {
-                match! getRelease transport auth locator with
+let gitHubMetadataObserver (auth: AuthToken) (downloadDir: string) (transport: HttpTransport) : RemoteMetadataObserver = {
+    ObserveMetadata =
+        fun locator assetName -> async {
+            match! getRelease transport auth locator with
+            | Error error -> return Error error
+            | Ok ReleaseAbsent -> return Ok MetadataMissing
+            | Ok(ReleasePresent(_, true, _)) -> return Ok MetadataImmutable
+            | Ok(ReleasePresent(_, false, assets)) ->
+                match findUniqueAsset assets assetName with
                 | Error error -> return Error error
-                | Ok ReleaseAbsent -> return Ok MetadataMissing
-                | Ok (ReleasePresent (_, true, _)) -> return Ok MetadataImmutable
-                | Ok (ReleasePresent (_, false, assets)) ->
-                    match findUniqueAsset assets assetName with
+                | Ok None -> return Ok MetadataAbsent
+                | Ok(Some(claimedDigest, assetId)) ->
+                    match! downloadAssetBytes transport auth locator assetId maxMetadataAssetBytes with
                     | Error error -> return Error error
-                    | Ok None -> return Ok MetadataAbsent
-                    | Ok (Some (claimedDigest, assetId)) ->
-                        match! downloadAssetBytes transport auth locator assetId maxMetadataAssetBytes with
+                    | Ok bytes ->
+                        match verifyAssetDigest assetName claimedDigest bytes with
                         | Error error -> return Error error
-                        | Ok bytes ->
-                            match verifyAssetDigest assetName claimedDigest bytes with
-                            | Error error -> return Error error
-                            | Ok () ->
-                                let actualDigest = sha256Hex bytes
-                                let body = Encoding.UTF8.GetString bytes
+                        | Ok() ->
+                            let actualDigest = sha256Hex bytes
+                            let body = Encoding.UTF8.GetString bytes
 
-                                match DistributionPin.parse body with
-                                | Error error -> return Error error
-                                | Ok parsed -> return Ok(MetadataObserved(body, actualDigest, parsed))
-            } }
+                            match DistributionPin.parse body with
+                            | Error error -> return Error error
+                            | Ok parsed -> return Ok(MetadataObserved(body, actualDigest, parsed))
+        }
+}

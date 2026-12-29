@@ -16,12 +16,7 @@ type Outcome =
     | Exited of int
     | Signalled of int
 
-let start
-    (host: string)
-    (workspace: string)
-    (entrypoint: string)
-    (arguments: string list)
-    : Result<Process, ReleaseError> =
+let start (host: string) (workspace: string) (entrypoint: string) (arguments: string list) : Result<Process, ReleaseError> =
     if not (ResolverPath.isAbsolute host) then
         Error(LaunchInputRejected("host", $"the .NET host path '{host}' is not absolute"))
     elif not (ResolverPath.isAbsolute workspace) then
@@ -51,30 +46,30 @@ let start
         | :? InvalidOperationException as error -> Error(ProcessStartFailure(host, error.Message))
 
 // The resolver terminates the child on shutdown so it cannot outlive its supervisor.
-let await (child: Process) : Async<Outcome> =
-    async {
-        let mutable signalled = 0
+let await (child: Process) : Async<Outcome> = async {
+    let mutable signalled = 0
 
-        let terminate (code: int) =
-            signalled <- code
+    let terminate (code: int) =
+        signalled <- code
 
-            try
-                if not child.HasExited then child.Kill true
-            with
-            | :? InvalidOperationException -> ()
-            | :? NotSupportedException -> ()
-            | :? Win32Exception -> ()
+        try
+            if not child.HasExited then
+                child.Kill true
+        with
+        | :? InvalidOperationException -> ()
+        | :? NotSupportedException -> ()
+        | :? Win32Exception -> ()
 
-        let intercept (context: PosixSignalContext) =
-            context.Cancel <- true
-            terminate (if context.Signal = PosixSignal.SIGINT then interruptCode else terminateCode)
+    let intercept (context: PosixSignalContext) =
+        context.Cancel <- true
+        terminate (if context.Signal = PosixSignal.SIGINT then interruptCode else terminateCode)
 
-        use _interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, intercept)
-        use _terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, intercept)
-        do! child.WaitForExitAsync() |> awaitComplete
+    use _interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, intercept)
+    use _terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, intercept)
+    do! child.WaitForExitAsync() |> awaitComplete
 
-        if signalled = 0 then
-            return Exited child.ExitCode
-        else
-            return Signalled signalled
-    }
+    if signalled = 0 then
+        return Exited child.ExitCode
+    else
+        return Signalled signalled
+}

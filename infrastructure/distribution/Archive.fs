@@ -26,33 +26,35 @@ let private deflateMethod = 8us
 let private canonicalVersion = 20us
 
 // Every raw field a strict comparison may need; `LocalHeaderOffset` is derived layout, the rest are stored bytes.
-type Entry =
-    { Name: string
-      NameBytes: byte[]
-      LocalHeaderOffset: int64
-      VersionMadeBy: uint16
-      VersionNeeded: uint16
-      Flags: uint16
-      Method: uint16
-      ModTime: uint16
-      ModDate: uint16
-      Crc32: uint32
-      CompressedSize: int64
-      UncompressedSize: int64
-      LocalExtra: byte[]
-      CentralExtra: byte[]
-      Comment: byte[]
-      DiskStart: uint16
-      InternalAttributes: uint16
-      ExternalAttributes: uint32
-      CompressedData: byte[] }
+type Entry = {
+    Name: string
+    NameBytes: byte[]
+    LocalHeaderOffset: int64
+    VersionMadeBy: uint16
+    VersionNeeded: uint16
+    Flags: uint16
+    Method: uint16
+    ModTime: uint16
+    ModDate: uint16
+    Crc32: uint32
+    CompressedSize: int64
+    UncompressedSize: int64
+    LocalExtra: byte[]
+    CentralExtra: byte[]
+    Comment: byte[]
+    DiskStart: uint16
+    InternalAttributes: uint16
+    ExternalAttributes: uint32
+    CompressedData: byte[]
+}
 
-type Archive =
-    { Path: string
-      Length: int64
-      CentralDirectoryOffset: int64
-      CentralDirectorySize: int64
-      Entries: Entry list }
+type Archive = {
+    Path: string
+    Length: int64
+    CentralDirectoryOffset: int64
+    CentralDirectorySize: int64
+    Entries: Entry list
+}
 
 // Aborts a parse of untrusted bytes; `parse` maps it to a typed MalformedArtifact at that boundary.
 exception private ArchiveFormat of string
@@ -62,10 +64,10 @@ let private bad (detail: string) : 'T = raise (ArchiveFormat detail)
 let private crcTable =
     let table = Array.zeroCreate<uint32> 256
 
-    for index in 0 .. 255 do
+    for index in 0..255 do
         let mutable value = uint32 index
 
-        for _ in 1 .. 8 do
+        for _ in 1..8 do
             value <- if (value &&& 1u) = 1u then 0xEDB88320u ^^^ (value >>> 1) else value >>> 1
 
         table[index] <- value
@@ -113,7 +115,10 @@ let private parseBytes (allowUnixCreator: bool) (path: string) (bytes: byte[]) :
     let searchFloor = max 0L (length - 22L - 65535L)
 
     while eocd < 0L && probe >= searchFloor do
-        if u32 probe = endOfCentralDirectorySignature then eocd <- probe else probe <- probe - 1L
+        if u32 probe = endOfCentralDirectorySignature then
+            eocd <- probe
+        else
+            probe <- probe - 1L
 
     if eocd < 0L then
         bad "the end-of-central-directory record is missing"
@@ -158,7 +163,7 @@ let private parseBytes (allowUnixCreator: bool) (path: string) (bytes: byte[]) :
     let mutable cursor = int64 centralOffset
     let mutable totalUncompressed = 0L
 
-    for _ in 1 .. count do
+    for _ in 1..count do
         if u32 cursor <> centralHeaderSignature then
             bad "a central directory header has an unexpected signature"
 
@@ -190,8 +195,10 @@ let private parseBytes (allowUnixCreator: bool) (path: string) (bytes: byte[]) :
         if method <> deflateMethod then
             bad "only the canonical Deflate method is supported"
 
-        if versionNeeded <> canonicalVersion
-           || (versionMadeBy <> canonicalVersion && not (allowUnixCreator && versionMadeBy = 0x0314us)) then
+        if
+            versionNeeded <> canonicalVersion
+            || (versionMadeBy <> canonicalVersion && not (allowUnixCreator && versionMadeBy = 0x0314us))
+        then
             bad "entry version metadata is not the canonical value"
 
         if extraLength <> 0us || entryCommentLength <> 0us then
@@ -229,25 +236,27 @@ let private parseBytes (allowUnixCreator: bool) (path: string) (bytes: byte[]) :
             bad $"entries declare more than the {maxTotalUncompressedBytes}-byte total uncompressed bound"
 
         central.Add(
-            { Name = name
-              NameBytes = nameBytes
-              LocalHeaderOffset = int64 localOffset
-              VersionMadeBy = versionMadeBy
-              VersionNeeded = versionNeeded
-              Flags = flags
-              Method = method
-              ModTime = modTime
-              ModDate = modDate
-              Crc32 = crc
-              CompressedSize = int64 compressedSize
-              UncompressedSize = int64 uncompressedSize
-              LocalExtra = [||]
-              CentralExtra = centralExtra
-              Comment = comment
-              DiskStart = diskStart
-              InternalAttributes = internalAttributes
-              ExternalAttributes = externalAttributes
-              CompressedData = [||] }
+            {
+                Name = name
+                NameBytes = nameBytes
+                LocalHeaderOffset = int64 localOffset
+                VersionMadeBy = versionMadeBy
+                VersionNeeded = versionNeeded
+                Flags = flags
+                Method = method
+                ModTime = modTime
+                ModDate = modDate
+                Crc32 = crc
+                CompressedSize = int64 compressedSize
+                UncompressedSize = int64 uncompressedSize
+                LocalExtra = [||]
+                CentralExtra = centralExtra
+                Comment = comment
+                DiskStart = diskStart
+                InternalAttributes = internalAttributes
+                ExternalAttributes = externalAttributes
+                CompressedData = [||]
+            }
         )
 
     if cursor <> eocd then
@@ -280,15 +289,17 @@ let private parseBytes (allowUnixCreator: bool) (path: string) (bytes: byte[]) :
         if localExtraLength <> 0us then
             bad $"entry '{entry.Name}' has an unsupported local extra field"
 
-        if localVersionNeeded <> entry.VersionNeeded
-           || localFlags <> entry.Flags
-           || localMethod <> entry.Method
-           || localModTime <> entry.ModTime
-           || localModDate <> entry.ModDate
-           || localCrc <> entry.Crc32
-           || localCompressed <> uint32 entry.CompressedSize
-           || localUncompressed <> uint32 entry.UncompressedSize
-           || int64 localNameLength <> int64 entry.NameBytes.Length then
+        if
+            localVersionNeeded <> entry.VersionNeeded
+            || localFlags <> entry.Flags
+            || localMethod <> entry.Method
+            || localModTime <> entry.ModTime
+            || localModDate <> entry.ModDate
+            || localCrc <> entry.Crc32
+            || localCompressed <> uint32 entry.CompressedSize
+            || localUncompressed <> uint32 entry.UncompressedSize
+            || int64 localNameLength <> int64 entry.NameBytes.Length
+        then
             bad $"entry '{entry.Name}' local and central headers disagree"
 
         let localNameBytes = slice (localOffset + 30L) (int64 localNameLength)
@@ -309,11 +320,13 @@ let private parseBytes (allowUnixCreator: bool) (path: string) (bytes: byte[]) :
     if expectedOffset <> int64 centralOffset then
         bad "gaps or overlaps exist between entry payloads and the central directory"
 
-    { Path = path
-      Length = length
-      CentralDirectoryOffset = int64 centralOffset
-      CentralDirectorySize = int64 centralSize
-      Entries = List.ofSeq verified }
+    {
+        Path = path
+        Length = length
+        CentralDirectoryOffset = int64 centralOffset
+        CentralDirectorySize = int64 centralSize
+        Entries = List.ofSeq verified
+    }
 
 let parse (path: string) (bytes: byte[]) : Result<Archive, ReleaseError> =
     try
@@ -356,7 +369,7 @@ let decompress (entry: Entry) : Result<byte[], ReleaseError> =
             use source = new MemoryStream(entry.CompressedData, false)
             use deflate = new DeflateStream(source, CompressionMode.Decompress)
             // The declared size is allocated up front to avoid a growing buffer and a final copy; a malformed entry can reserve up to the bound before it is rejected.
-            let payload = Array.zeroCreate<byte> (int (max 0L entry.UncompressedSize))
+            let payload = Array.zeroCreate<byte>(int (max 0L entry.UncompressedSize))
             let buffer = Array.zeroCreate<byte> 81920
             let mutable total = 0L
             let mutable exceeded = false
@@ -377,13 +390,11 @@ let decompress (entry: Entry) : Result<byte[], ReleaseError> =
 
             if exceeded then
                 Error(MalformedArtifact(entry.Name, "the compressed payload expands beyond its declared uncompressed size"))
+            else if total <> entry.UncompressedSize then
+                Error(MalformedArtifact(entry.Name, "the decompressed size does not match the declared size"))
+            elif crc32 payload <> entry.Crc32 then
+                Error(MalformedArtifact(entry.Name, "the decompressed payload CRC-32 does not match the declared CRC-32"))
             else
-                if total <> entry.UncompressedSize then
-                    Error(MalformedArtifact(entry.Name, "the decompressed size does not match the declared size"))
-                elif crc32 payload <> entry.Crc32 then
-                    Error(MalformedArtifact(entry.Name, "the decompressed payload CRC-32 does not match the declared CRC-32"))
-                else
-                    Ok payload
-        with
-        | :? InvalidDataException as error ->
+                Ok payload
+        with :? InvalidDataException as error ->
             Error(MalformedArtifact(entry.Name, $"the compressed payload is not valid Deflate data: {error.Message}"))

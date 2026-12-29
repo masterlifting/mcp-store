@@ -10,12 +10,7 @@ let dist = Path.Combine(root, "vm", "dist")
 let output = Path.Combine(dist, "consumer-pins.json")
 
 let run () : Async<Result<DistributionPin.Pin, ReleaseError>> =
-    ReleasePins.writeConsumerPins
-        root
-        configPath
-        dist
-        output
-        "run vm/release/Build.fsx before preparing the vm consumer pin"
+    ReleasePins.writeConsumerPins root configPath dist output "run vm/release/Build.fsx before preparing the vm consumer pin"
 
 let pin =
     match run () |> Async.RunSynchronously with

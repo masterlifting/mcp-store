@@ -24,28 +24,27 @@ async {
     let manifestPath = Path.Combine(distributionDirectory, "distribution.json")
     let pinsPath = Path.Combine(dist, "consumer-pins.json")
 
-    let producer: DistributionTestHelper.Producer =
-        { ComponentId = config.ComponentId
-          Version = config.Version
-          SdkVersion = config.SdkVersion
-          RuntimeVersion = config.RuntimeVersion
-          Platform = config.Platform
-          EntryDll = config.EntryDll
-          ArchiveName = config.ArchiveName
-          PublishedFiles = config.PublishedFiles
-          LaunchKind = DistributionContract.LaunchKind.wireName config.LaunchKind }
+    let producer: DistributionTestHelper.Producer = {
+        ComponentId = config.ComponentId
+        Version = config.Version
+        SdkVersion = config.SdkVersion
+        RuntimeVersion = config.RuntimeVersion
+        Platform = config.Platform
+        EntryDll = config.EntryDll
+        ArchiveName = config.ArchiveName
+        PublishedFiles = config.PublishedFiles
+        LaunchKind = DistributionContract.LaunchKind.wireName config.LaunchKind
+    }
 
-    DistributionTestHelper.assertEqual
-        "the vm package is an MCP launch target"
-        DistributionContract.DotnetExec
-        config.LaunchKind
+    DistributionTestHelper.assertEqual "the vm package is an MCP launch target" DistributionContract.DotnetExec config.LaunchKind
 
-    let layout: DistributionTestHelper.Layout =
-        { RepoRoot = repoRoot
-          DistributionDirectory = distributionDirectory
-          ArchivePath = archivePath
-          ManifestPath = manifestPath
-          PinsPath = pinsPath }
+    let layout: DistributionTestHelper.Layout = {
+        RepoRoot = repoRoot
+        DistributionDirectory = distributionDirectory
+        ArchivePath = archivePath
+        ManifestPath = manifestPath
+        PinsPath = pinsPath
+    }
 
     do! DistributionTestHelper.assertDistributionContract producer layout
 }

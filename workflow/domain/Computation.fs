@@ -20,19 +20,17 @@ module CE =
 
     // Keep resource disposal scoped to the composed async result.
     type AsyncResultBuilder() =
-        member _.Bind(m: Async<Result<'a, 'e>>, f: 'a -> Async<Result<'b, 'e>>) =
-            async {
-                match! m with
-                | Ok x -> return! f x
-                | Error e -> return Error e
-            }
+        member _.Bind(m: Async<Result<'a, 'e>>, f: 'a -> Async<Result<'b, 'e>>) = async {
+            match! m with
+            | Ok x -> return! f x
+            | Error e -> return Error e
+        }
 
-        member _.Bind(m: Result<'a, 'e>, f: 'a -> Async<Result<'b, 'e>>) =
-            async {
-                match m with
-                | Ok x -> return! f x
-                | Error e -> return Error e
-            }
+        member _.Bind(m: Result<'a, 'e>, f: 'a -> Async<Result<'b, 'e>>) = async {
+            match m with
+            | Ok x -> return! f x
+            | Error e -> return Error e
+        }
 
         member _.Return(x) = async { return Ok x }
         member _.ReturnFrom(m: Async<Result<'a, 'e>>) = m
@@ -40,36 +38,32 @@ module CE =
         member _.Zero() = async { return Ok() }
         member _.Delay(f: unit -> Async<Result<'a, 'e>>) = async { return! f () }
 
-        member _.Combine(a: Async<Result<unit, 'e>>, b: Async<Result<'b, 'e>>) =
-            async {
-                match! a with
-                | Ok() -> return! b
-                | Error e -> return Error e
-            }
+        member _.Combine(a: Async<Result<unit, 'e>>, b: Async<Result<'b, 'e>>) = async {
+            match! a with
+            | Ok() -> return! b
+            | Error e -> return Error e
+        }
 
-        member _.Using(resource: #IDisposable, binder: _ -> Async<Result<'a, 'e>>) : Async<Result<'a, 'e>> =
-            async {
-                try
-                    return! binder resource
-                finally
-                    if not (isNull (box resource)) then
-                        resource.Dispose()
-            }
+        member _.Using(resource: #IDisposable, binder: _ -> Async<Result<'a, 'e>>) : Async<Result<'a, 'e>> = async {
+            try
+                return! binder resource
+            finally
+                if not (isNull (box resource)) then
+                    resource.Dispose()
+        }
 
-        member _.TryFinally(body: Async<Result<'a, 'e>>, compensation: unit -> unit) : Async<Result<'a, 'e>> =
-            async {
-                try
-                    return! body
-                finally
-                    compensation ()
-            }
+        member _.TryFinally(body: Async<Result<'a, 'e>>, compensation: unit -> unit) : Async<Result<'a, 'e>> = async {
+            try
+                return! body
+            finally
+                compensation ()
+        }
 
-        member _.TryWith(body: Async<Result<'a, 'e>>, handler: exn -> Async<Result<'a, 'e>>) : Async<Result<'a, 'e>> =
-            async {
-                try
-                    return! body
-                with error ->
-                    return! handler error
-            }
+        member _.TryWith(body: Async<Result<'a, 'e>>, handler: exn -> Async<Result<'a, 'e>>) : Async<Result<'a, 'e>> = async {
+            try
+                return! body
+            with error ->
+                return! handler error
+        }
 
     let asyncResult = AsyncResultBuilder()

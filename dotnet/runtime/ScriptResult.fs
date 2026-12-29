@@ -31,7 +31,9 @@ module ScriptResult =
         ]
 
     let private invalid () = invalidOp "invalid script result"
-    let private require condition = if not condition then invalid ()
+    let private require condition =
+        if not condition then
+            invalid ()
     let private fields names (element: JsonElement) =
         require (element.ValueKind = JsonValueKind.Object)
         let actual = element.EnumerateObject() |> Seq.map (fun property -> property.Name) |> Seq.toList
@@ -39,8 +41,7 @@ module ScriptResult =
     let private text (element: JsonElement) =
         require (element.ValueKind = JsonValueKind.String)
         element.GetString()
-    let private optionalText (element: JsonElement) =
-        if element.ValueKind = JsonValueKind.Null then None else Some(text element)
+    let private optionalText (element: JsonElement) = if element.ValueKind = JsonValueKind.Null then None else Some(text element)
     let private number (element: JsonElement) =
         require (element.ValueKind = JsonValueKind.Number)
         element.GetInt32()
@@ -50,10 +51,14 @@ module ScriptResult =
     let private array (element: JsonElement) =
         require (element.ValueKind = JsonValueKind.Array)
         element.EnumerateArray() |> Seq.toList
-    let private empty reason =
-        { Verdict = AnalysisVerdict.Inconclusive reason
-          ErrorCount = 0; WarningCount = 0; ObservedFindings = 0; Findings = []
-          Coverage = { Observed = 0; Skipped = 0; Unknown = 0; Entries = [] } }
+    let private empty reason = {
+        Verdict = AnalysisVerdict.Inconclusive reason
+        ErrorCount = 0
+        WarningCount = 0
+        ObservedFindings = 0
+        Findings = []
+        Coverage = { Observed = 0; Skipped = 0; Unknown = 0; Entries = [] }
+    }
 
     let analyze (workspaceRoot: string) (target: string) (resultPath: string) (exitCode: int) : AnalysisEvidence =
         try
@@ -63,8 +68,16 @@ module ScriptResult =
             let root = document.RootElement
             fields [ "version"; "target"; "outcome"; "reason"; "closure"; "diagnostics" ] root
             require (number (root.GetProperty "version") = 1)
-            let comparison = if OperatingSystem.IsWindows() then StringComparison.OrdinalIgnoreCase else StringComparison.Ordinal
-            let comparer = if OperatingSystem.IsWindows() then StringComparer.OrdinalIgnoreCase else StringComparer.Ordinal
+            let comparison =
+                if OperatingSystem.IsWindows() then
+                    StringComparison.OrdinalIgnoreCase
+                else
+                    StringComparison.Ordinal
+            let comparer =
+                if OperatingSystem.IsWindows() then
+                    StringComparer.OrdinalIgnoreCase
+                else
+                    StringComparer.Ordinal
             let targetRelative = PathAuthorization.relativePath workspaceRoot target
             let equal (a: string) (b: string) = String.Equals(a, b, comparison)
             let validPath (value: string) =
@@ -89,8 +102,15 @@ module ScriptResult =
                     else
                         require (reason.Value <> "repeated-load")
                         reasons |> Map.tryFind reason.Value |> Option.defaultWith invalid
-                let coverage = { Project = targetRelative; TargetFramework = None; State = CoverageState.Unknown }
-                { empty message with Coverage = { Observed = 0; Skipped = 0; Unknown = 1; Entries = [ coverage ] } }
+                let coverage = {
+                    Project = targetRelative
+                    TargetFramework = None
+                    State = CoverageState.Unknown
+                }
+                {
+                    empty message with
+                        Coverage = { Observed = 0; Skipped = 0; Unknown = 1; Entries = [ coverage ] }
+                }
             else
                 require (outcome = "checked" && reason.IsNone && not closure.IsEmpty)
                 let paths = HashSet<string>(comparer)
@@ -98,7 +118,8 @@ module ScriptResult =
                     require (validPath file && paths.Add file)
                 require (equal (List.last closure) targetRelative)
                 let findings =
-                    diagnostics |> List.map (fun item ->
+                    diagnostics
+                    |> List.map (fun item ->
                         fields [ "severity"; "code"; "file"; "range"; "message"; "messageTruncated" ] item
                         let severity =
                             match text (item.GetProperty "severity") with
@@ -112,28 +133,45 @@ module ScriptResult =
                         let range = item.GetProperty "range"
                         require ((range.ValueKind = JsonValueKind.Null) = file.IsNone)
                         let coordinates =
-                            if file.IsNone then None
+                            if file.IsNone then
+                                None
                             else
                                 fields [ "startLine"; "startColumn"; "endLine"; "endColumn" ] range
-                                let values = [ "startLine"; "startColumn"; "endLine"; "endColumn" ] |> List.map (fun name -> number (range.GetProperty name))
+                                let values =
+                                    [ "startLine"; "startColumn"; "endLine"; "endColumn" ]
+                                    |> List.map (fun name -> number (range.GetProperty name))
                                 require (values |> List.forall (fun value -> value > 0))
                                 Some values
                         let coordinate index = coordinates |> Option.map (fun values -> values.[index])
                         let message = text (item.GetProperty "message")
                         let truncated = boolean (item.GetProperty "messageTruncated")
                         require (message.Length <= 4096 && (message.Length = 4096 || not truncated))
-                        { Checker = FindingChecker.Compiler; Severity = severity; Code = Some code
-                          Project = Some targetRelative; TargetFramework = None; File = file
-                          StartLine = coordinate 0; StartColumn = coordinate 1; EndLine = coordinate 2; EndColumn = coordinate 3
-                          Message = message; MessageTruncated = truncated })
+                        {
+                            Checker = FindingChecker.Compiler
+                            Severity = severity
+                            Code = Some code
+                            Project = Some targetRelative
+                            TargetFramework = None
+                            File = file
+                            StartLine = coordinate 0
+                            StartColumn = coordinate 1
+                            EndLine = coordinate 2
+                            EndColumn = coordinate 3
+                            Message = message
+                            MessageTruncated = truncated
+                        })
                 let errors = findings |> List.filter (fun item -> item.Severity = ErrorDiagnostic) |> List.length
                 require ((exitCode = 0 && errors = 0) || (exitCode = 1 && errors > 0))
                 let entries =
                     targetRelative :: (closure |> List.filter (fun value -> not (equal value targetRelative)))
                     |> List.map (fun value -> { Project = value; TargetFramework = None; State = CoverageState.Observed })
-                { Verdict = if findings.IsEmpty then AnalysisVerdict.Clean else AnalysisVerdict.Findings
-                  ErrorCount = errors; WarningCount = findings.Length - errors; ObservedFindings = findings.Length
-                  Findings = findings
-                  Coverage = { Observed = entries.Length; Skipped = 0; Unknown = 0; Entries = entries } }
+                {
+                    Verdict = if findings.IsEmpty then AnalysisVerdict.Clean else AnalysisVerdict.Findings
+                    ErrorCount = errors
+                    WarningCount = findings.Length - errors
+                    ObservedFindings = findings.Length
+                    Findings = findings
+                    Coverage = { Observed = entries.Length; Skipped = 0; Unknown = 0; Entries = entries }
+                }
         with _ ->
             empty "script worker did not produce a valid result"

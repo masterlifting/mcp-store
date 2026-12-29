@@ -5,13 +5,9 @@ module ResolverIdentity
 open System.Text
 open SharedFailure
 
-let pinKey (pin: DistributionPin.Pin) : string =
-    DistributionPin.render pin |> Encoding.UTF8.GetBytes |> ResolverDigest.sha256
+let pinKey (pin: DistributionPin.Pin) : string = DistributionPin.render pin |> Encoding.UTF8.GetBytes |> ResolverDigest.sha256
 
-let compare
-    (pin: DistributionPin.Pin)
-    (manifest: DistributionContract.DistributionManifest)
-    : Result<unit, ReleaseError> =
+let compare (pin: DistributionPin.Pin) (manifest: DistributionContract.DistributionManifest) : Result<unit, ReleaseError> =
     let failures = ResizeArray<string>()
 
     let check (field: string) (expected: string) (actual: string) =

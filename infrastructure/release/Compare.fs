@@ -16,18 +16,16 @@ open BuildProvenance
 open DistributionContract
 
 // `Raw` is the exact archive entry the comparison normalizes against, so no local/central metadata is discarded.
-type EntryObservation =
-    { Name: string
-      Raw: DistributionArchive.Entry
-      PayloadSha256: string }
+type EntryObservation = { Name: string; Raw: DistributionArchive.Entry; PayloadSha256: string }
 
 // `ManifestBody`/`ManifestSha256` retain the published manifest bytes and hash; the revision it carries stays distinct from the evaluated HEAD.
-type ArchiveObservation =
-    { ArchivePath: string
-      ArchiveSha256: string
-      Entries: EntryObservation list
-      ManifestBody: string option
-      ManifestSha256: string option }
+type ArchiveObservation = {
+    ArchivePath: string
+    ArchiveSha256: string
+    Entries: EntryObservation list
+    ManifestBody: string option
+    ManifestSha256: string option
+}
 
 // Carries the published values so a no-op report exposes published hashes/revision rather than candidate ones.
 type Decision =
@@ -38,43 +36,40 @@ type Decision =
 // Identity, member allowlist, launch descriptor, source repository, and build
 // provenance come from the producer's canonical Config.json; the comparison never
 // re-implements them.
-type ComponentContract =
-    { ComponentId: string
-      Version: string
-      ArchiveName: string
-      RuntimeVersion: string
-      Producer: ProducerProvenance
-      Launch: LaunchDescriptor
-      EntryAllowlist: string list }
+type ComponentContract = {
+    ComponentId: string
+    Version: string
+    ArchiveName: string
+    RuntimeVersion: string
+    Producer: ProducerProvenance
+    Launch: LaunchDescriptor
+    EntryAllowlist: string list
+}
 
 // Derives the trusted contract from one producer's canonical policy so identity,
 // member allowlist, source repository, launch descriptor, and build provenance are
 // never re-implemented at a comparison call site.
-let contractFromPolicy
-    (policy: ReleasePolicy.PolicyProjection)
-    (archiveName: string)
-    : Result<ComponentContract, ReleaseError> =
+let contractFromPolicy (policy: ReleasePolicy.PolicyProjection) (archiveName: string) : Result<ComponentContract, ReleaseError> =
     validateIdentity policy.ComponentId policy.Version
     |> Result.bind (fun () ->
         if archiveName <> archiveNameFor policy.Version then
             Error(IdentityMismatch("archive", archiveNameFor policy.Version, archiveName))
         else
-            Ok
-                { ComponentId = policy.ComponentId
-                  Version = policy.Version
-                  ArchiveName = archiveName
-                  RuntimeVersion = policy.RuntimeVersion
-                  Producer =
-                    { Sdk = policy.SdkVersion
-                      Platform = policy.Platform }
-                  Launch =
-                    { Kind = policy.LaunchKind
-                      Entrypoint = policy.EntryDll
-                      Arguments = policy.LaunchArguments }
-                  EntryAllowlist = trustedArchiveMemberNames policy.PublishedFiles })
+            Ok {
+                ComponentId = policy.ComponentId
+                Version = policy.Version
+                ArchiveName = archiveName
+                RuntimeVersion = policy.RuntimeVersion
+                Producer = { Sdk = policy.SdkVersion; Platform = policy.Platform }
+                Launch = {
+                    Kind = policy.LaunchKind
+                    Entrypoint = policy.EntryDll
+                    Arguments = policy.LaunchArguments
+                }
+                EntryAllowlist = trustedArchiveMemberNames policy.PublishedFiles
+            })
 
-let private sha256Hex (bytes: byte[]) : string =
-    SHA256.HashData bytes |> Convert.ToHexStringLower
+let private sha256Hex (bytes: byte[]) : string = SHA256.HashData bytes |> Convert.ToHexStringLower
 
 let private readArchiveBytes (path: string) : Result<byte[], ReleaseError> =
     try
@@ -83,10 +78,7 @@ let private readArchiveBytes (path: string) : Result<byte[], ReleaseError> =
         if not info.Exists then
             Error(MissingArtifact path)
         elif info.Length > DistributionArchive.maxArchiveBytes then
-            Error(
-                MalformedArtifact(
-                    path,
-                    $"the archive is {info.Length} bytes which exceeds the {DistributionArchive.maxArchiveBytes}-byte bound"))
+            Error(MalformedArtifact(path, $"the archive is {info.Length} bytes which exceeds the {DistributionArchive.maxArchiveBytes}-byte bound"))
         else
             use stream = File.OpenRead path
             let length = int info.Length
@@ -98,8 +90,7 @@ let private readArchiveBytes (path: string) : Result<byte[], ReleaseError> =
     | :? IOException as error -> Error(FileFailure("read", path, error.Message))
     | :? UnauthorizedAccessException as error -> Error(FileFailure("read", path, error.Message))
 
-let private renderProducer (producer: ProducerProvenance) : string =
-    $"{producer.Sdk} {producer.Platform}"
+let private renderProducer (producer: ProducerProvenance) : string = $"{producer.Sdk} {producer.Platform}"
 
 let private renderLaunch (launch: LaunchDescriptor) : string =
     let arguments =
@@ -111,35 +102,23 @@ let private renderLaunch (launch: LaunchDescriptor) : string =
 
 // The packaged runtime configuration named by the entrypoint is the authoritative
 // prerequisite; it must be an archive member and must declare the supported framework.
-let private runtimeRequirement
-    (manifest: DistributionManifest)
-    (observation: ArchiveObservation)
-    : Result<RuntimeRequirement, ReleaseError> =
+let private runtimeRequirement (manifest: DistributionManifest) (observation: ArchiveObservation) : Result<RuntimeRequirement, ReleaseError> =
     let configName = runtimeConfigNameFor manifest.Launch.Entrypoint
 
     match observation.Entries |> List.tryFind (fun entry -> entry.Name = configName) with
-    | None ->
-        Error(
-            MalformedArtifact(
-                manifestEntryName,
-                $"the packaged runtime configuration '{configName}' is absent from the archive"))
+    | None -> Error(MalformedArtifact(manifestEntryName, $"the packaged runtime configuration '{configName}' is absent from the archive"))
     | Some entry ->
         match DistributionArchive.decompress entry.Raw with
         | Error error -> Error error
         | Ok payload ->
             match runtimeRequirementFromConfig configName payload with
             | Error error -> Error error
-            | Ok derived when derived.Framework <> runtimeFramework ->
-                Error(IdentityMismatch("runtime.framework", runtimeFramework, derived.Framework))
+            | Ok derived when derived.Framework <> runtimeFramework -> Error(IdentityMismatch("runtime.framework", runtimeFramework, derived.Framework))
             | Ok derived -> Ok derived
 
 // Candidate-only: the toolchain runtime resolved from the producer's owners must
 // equal the runtime version declared by the packaged runtime configuration.
-let runtimeMatchesToolchain
-    (expectedVersion: string)
-    (manifest: DistributionManifest)
-    (observation: ArchiveObservation)
-    : Result<unit, ReleaseError> =
+let runtimeMatchesToolchain (expectedVersion: string) (manifest: DistributionManifest) (observation: ArchiveObservation) : Result<unit, ReleaseError> =
     match runtimeRequirement manifest observation with
     | Error error -> Error error
     | Ok derived when derived.Version = expectedVersion -> Ok()
@@ -158,11 +137,7 @@ let private selfConsistency (observation: ArchiveObservation) : Result<unit, Rel
             let expectedSorted = archiveMemberNames manifest
 
             if expectedSorted <> actualSorted then
-                Error(
-                    AllowlistMismatch(
-                        "the manifest 'files' entries do not cover exactly the archive members",
-                        expectedSorted,
-                        actualSorted))
+                Error(AllowlistMismatch("the manifest 'files' entries do not cover exactly the archive members", expectedSorted, actualSorted))
             else
                 let byName = observation.Entries |> List.map (fun entry -> entry.Name, entry) |> Map.ofList
                 let mutable failure: string option = None
@@ -170,8 +145,7 @@ let private selfConsistency (observation: ArchiveObservation) : Result<unit, Rel
                 for file in manifest.Files do
                     if failure.IsNone then
                         match Map.tryFind file.Path byName with
-                        | None ->
-                            failure <- Some $"the manifest declares payload '{file.Path}' that is absent from the archive"
+                        | None -> failure <- Some $"the manifest declares payload '{file.Path}' that is absent from the archive"
                         | Some entry when entry.PayloadSha256 <> file.Sha256 ->
                             failure <- Some $"the manifest hash for '{file.Path}' does not match the archived payload"
                         | Some _ -> ()
@@ -184,11 +158,7 @@ let private selfConsistency (observation: ArchiveObservation) : Result<unit, Rel
 // extracts entries, computes payload sha256, parses the embedded manifest, and
 // verifies self-consistency. The single source of validation truth lives here
 // so the path-based and byte-based public entries share the exact same checks.
-let private validateParsedArchive
-    (parsed: DistributionArchive.Archive)
-    (path: string)
-    (bytes: byte[])
-    : Result<ArchiveObservation, ReleaseError> =
+let private validateParsedArchive (parsed: DistributionArchive.Archive) (path: string) (bytes: byte[]) : Result<ArchiveObservation, ReleaseError> =
     let entries = ResizeArray<EntryObservation>()
     let mutable failure: ReleaseError option = None
     let mutable manifestBody: string option = None
@@ -209,42 +179,35 @@ let private validateParsedArchive
                     manifestBody <- Some(Encoding.UTF8.GetString payload)
                     manifestSha256 <- Some payloadSha256
 
-                entries.Add(
-                    { Name = raw.Name
-                      Raw = raw
-                      PayloadSha256 = payloadSha256 }
-                )
+                entries.Add({ Name = raw.Name; Raw = raw; PayloadSha256 = payloadSha256 })
 
     match failure with
     | Some error -> Error error
     | None ->
         if manifestCount <> 1 then
-            Error(
-                MalformedArtifact(
-                    path,
-                    $"the archive must contain exactly one '{manifestEntryName}' entry"))
+            Error(MalformedArtifact(path, $"the archive must contain exactly one '{manifestEntryName}' entry"))
         else
-            let observation =
-                { ArchivePath = path
-                  ArchiveSha256 = sha256Hex bytes
-                  Entries = List.ofSeq entries
-                  ManifestBody = manifestBody
-                  ManifestSha256 = manifestSha256 }
+            let observation = {
+                ArchivePath = path
+                ArchiveSha256 = sha256Hex bytes
+                Entries = List.ofSeq entries
+                ManifestBody = manifestBody
+                ManifestSha256 = manifestSha256
+            }
 
             match selfConsistency observation with
             | Error error -> Error error
-            | Ok () -> Ok observation
+            | Ok() -> Ok observation
 
 // Public entry: observe and fully validate one archive, surfacing a typed failure.
-let observe (path: string) : Async<Result<ArchiveObservation, ReleaseError>> =
-    async {
-        match readArchiveBytes path with
+let observe (path: string) : Async<Result<ArchiveObservation, ReleaseError>> = async {
+    match readArchiveBytes path with
+    | Error error -> return Error error
+    | Ok bytes ->
+        match DistributionArchive.parse path bytes with
         | Error error -> return Error error
-        | Ok bytes ->
-            match DistributionArchive.parse path bytes with
-            | Error error -> return Error error
-            | Ok parsed -> return validateParsedArchive parsed path bytes
-    }
+        | Ok parsed -> return validateParsedArchive parsed path bytes
+}
 
 // Byte-safe variant: the publisher has already read and verified the bytes;
 // this entrypoint re-uses the exact same validation pipeline without ever
@@ -259,11 +222,7 @@ let private precheck (contract: ComponentContract) (observation: ArchiveObservat
     let expectedNames = contract.EntryAllowlist |> List.sort
 
     if actualNames <> expectedNames then
-        Error(
-            AllowlistMismatch(
-                $"{label} archive entry allowlist does not match producer contract",
-                expectedNames,
-                actualNames))
+        Error(AllowlistMismatch($"{label} archive entry allowlist does not match producer contract", expectedNames, actualNames))
     else
         Ok()
 
@@ -272,7 +231,7 @@ let private precheck (contract: ComponentContract) (observation: ArchiveObservat
 let validate (contract: ComponentContract) (observation: ArchiveObservation) (label: string) : Result<unit, ReleaseError> =
     match precheck contract observation label with
     | Error error -> Error error
-    | Ok () ->
+    | Ok() ->
         match observation.ManifestBody with
         | None -> Error(MalformedArtifact(observation.ArchivePath, "the canonical embedded manifest is missing"))
         | Some body ->
@@ -295,7 +254,7 @@ let validate (contract: ComponentContract) (observation: ArchiveObservation) (la
 let validateCandidate (contract: ComponentContract) (observation: ArchiveObservation) (label: string) : Result<unit, ReleaseError> =
     match validate contract observation label with
     | Error error -> Error error
-    | Ok () ->
+    | Ok() ->
         match observation.ManifestBody with
         | None -> Error(MalformedArtifact(observation.ArchivePath, "the canonical embedded manifest is missing"))
         | Some body ->
@@ -307,7 +266,10 @@ let validateCandidate (contract: ComponentContract) (observation: ArchiveObserva
 let private compareRawEntries (published: DistributionArchive.Entry) (candidate: DistributionArchive.Entry) : string option =
     if published.NameBytes <> candidate.NameBytes then
         Some $"entry '{published.Name}' name bytes differ"
-    elif published.VersionMadeBy <> candidate.VersionMadeBy || published.VersionNeeded <> candidate.VersionNeeded then
+    elif
+        published.VersionMadeBy <> candidate.VersionMadeBy
+        || published.VersionNeeded <> candidate.VersionNeeded
+    then
         Some $"entry '{published.Name}' version metadata differs"
     elif published.Flags <> candidate.Flags then
         Some $"entry '{published.Name}' flags differ: published=0x{published.Flags:X4} candidate=0x{candidate.Flags:X4}"
@@ -327,8 +289,10 @@ let private compareRawEntries (published: DistributionArchive.Entry) (candidate:
         Some $"entry '{published.Name}' comment differs"
     elif published.DiskStart <> candidate.DiskStart then
         Some $"entry '{published.Name}' disk start differs"
-    elif published.InternalAttributes <> candidate.InternalAttributes
-         || published.ExternalAttributes <> candidate.ExternalAttributes then
+    elif
+        published.InternalAttributes <> candidate.InternalAttributes
+        || published.ExternalAttributes <> candidate.ExternalAttributes
+    then
         Some $"entry '{published.Name}' attributes differ"
     elif published.CompressedData <> candidate.CompressedData then
         Some $"entry '{published.Name}' compressed payload bytes differ"
@@ -359,8 +323,10 @@ let private compareManifestMetadata (published: EntryObservation) (candidate: En
 
     if publishedRaw.NameBytes <> candidateRaw.NameBytes then
         Some "manifest entry name differs"
-    elif publishedRaw.VersionMadeBy <> candidateRaw.VersionMadeBy
-         || publishedRaw.VersionNeeded <> candidateRaw.VersionNeeded then
+    elif
+        publishedRaw.VersionMadeBy <> candidateRaw.VersionMadeBy
+        || publishedRaw.VersionNeeded <> candidateRaw.VersionNeeded
+    then
         Some "manifest entry version metadata differs"
     elif publishedRaw.Flags <> candidateRaw.Flags then
         Some $"manifest entry flags differ: published=0x{publishedRaw.Flags:X4} candidate=0x{candidateRaw.Flags:X4}"
@@ -368,14 +334,19 @@ let private compareManifestMetadata (published: EntryObservation) (candidate: En
         Some $"manifest entry compression method differs: published={publishedRaw.Method} candidate={candidateRaw.Method}"
     elif publishedRaw.ModTime <> candidateRaw.ModTime || publishedRaw.ModDate <> candidateRaw.ModDate then
         Some "manifest entry timestamp differs"
-    elif publishedRaw.LocalExtra <> candidateRaw.LocalExtra || publishedRaw.CentralExtra <> candidateRaw.CentralExtra then
+    elif
+        publishedRaw.LocalExtra <> candidateRaw.LocalExtra
+        || publishedRaw.CentralExtra <> candidateRaw.CentralExtra
+    then
         Some "manifest entry extra field differs"
     elif publishedRaw.Comment <> candidateRaw.Comment then
         Some "manifest entry comment differs"
     elif publishedRaw.DiskStart <> candidateRaw.DiskStart then
         Some "manifest entry disk start differs"
-    elif publishedRaw.InternalAttributes <> candidateRaw.InternalAttributes
-         || publishedRaw.ExternalAttributes <> candidateRaw.ExternalAttributes then
+    elif
+        publishedRaw.InternalAttributes <> candidateRaw.InternalAttributes
+        || publishedRaw.ExternalAttributes <> candidateRaw.ExternalAttributes
+    then
         Some "manifest entry attributes differ"
     else
         None
@@ -389,10 +360,7 @@ let private confirmCanonicalDeflate (entry: DistributionArchive.Entry) (payload:
         deflate.Write(payload, 0, payload.Length)
 
     if output.ToArray() <> entry.CompressedData then
-        Error(
-            MalformedArtifact(
-                manifestEntryName,
-                "the embedded manifest compressed bytes are not the canonical Deflate representation for their content"))
+        Error(MalformedArtifact(manifestEntryName, "the embedded manifest compressed bytes are not the canonical Deflate representation for their content"))
     else
         Ok()
 
@@ -419,15 +387,9 @@ let private compareManifestBodies (publishedBytes: byte[]) (candidateBytes: byte
             count
 
         if countOccurrences published.Revision publishedText <> 1 then
-            Error(
-                MalformedArtifact(
-                    manifestEntryName,
-                    "the published manifest revision value is not unique in its document"))
+            Error(MalformedArtifact(manifestEntryName, "the published manifest revision value is not unique in its document"))
         elif countOccurrences candidate.Revision candidateText <> 1 then
-            Error(
-                MalformedArtifact(
-                    manifestEntryName,
-                    "the candidate manifest revision value is not unique in its document"))
+            Error(MalformedArtifact(manifestEntryName, "the candidate manifest revision value is not unique in its document"))
         elif published.Revision = candidate.Revision then
             Ok(BodyDiffers "the published and candidate manifests share the same revision yet the archive bytes differ")
         elif publishedText.Replace(published.Revision, candidate.Revision) <> candidateText then
@@ -437,8 +399,7 @@ let private compareManifestBodies (publishedBytes: byte[]) (candidateBytes: byte
             Ok(BodyEquivalent(published.Revision, candidate.Revision))
 
 let private partitionManifestEntry (entries: EntryObservation list) : EntryObservation option * EntryObservation list =
-    let manifest, others =
-        entries |> List.partition (fun entry -> entry.Name = manifestEntryName)
+    let manifest, others = entries |> List.partition (fun entry -> entry.Name = manifestEntryName)
 
     match manifest with
     | head :: _ -> Some head, others
@@ -452,10 +413,10 @@ let private compareInternal
     : Result<Decision, ReleaseError> =
     match validate contract published "published" with
     | Error error -> Error error
-    | Ok () ->
+    | Ok() ->
         match validate contract candidate "candidate" with
         | Error error -> Error error
-        | Ok () ->
+        | Ok() ->
             // Byte-identity still passes validation above; it is not a shortcut past malformed input.
             if published.ArchiveSha256 = candidate.ArchiveSha256 then
                 Ok(ByteIdentical published)
@@ -463,20 +424,11 @@ let private compareInternal
                 let publishedManifest, publishedOthers = partitionManifestEntry published.Entries
                 let candidateManifest, candidateOthers = partitionManifestEntry candidate.Entries
 
-                let differs reason =
-                    Ok(DifferentBeyondRevision(published, candidate, reason))
+                let differs reason = Ok(DifferentBeyondRevision(published, candidate, reason))
 
                 match publishedManifest, candidateManifest with
-                | None, _ ->
-                    Error(
-                        MalformedArtifact(
-                            published.ArchivePath,
-                            "the published archive is missing the canonical embedded manifest entry"))
-                | _, None ->
-                    Error(
-                        MalformedArtifact(
-                            candidate.ArchivePath,
-                            "the candidate archive is missing the canonical embedded manifest entry"))
+                | None, _ -> Error(MalformedArtifact(published.ArchivePath, "the published archive is missing the canonical embedded manifest entry"))
+                | _, None -> Error(MalformedArtifact(candidate.ArchivePath, "the candidate archive is missing the canonical embedded manifest entry"))
                 | Some publishedEntry, Some candidateEntry ->
                     match compareNonManifestEntries publishedOthers candidateOthers with
                     | Some reason -> differs reason
@@ -490,38 +442,30 @@ let private compareInternal
                             | Ok publishedBytes, Ok candidateBytes ->
                                 match confirmCanonicalDeflate publishedEntry.Raw publishedBytes with
                                 | Error error -> Error error
-                                | Ok () ->
+                                | Ok() ->
                                     match confirmCanonicalDeflate candidateEntry.Raw candidateBytes with
                                     | Error error -> Error error
-                                    | Ok () ->
+                                    | Ok() ->
                                         match compareManifestBodies publishedBytes candidateBytes with
                                         | Error error -> Error error
-                                        | Ok (BodyDiffers reason) -> differs reason
-                                        | Ok (BodyEquivalent (publishedRevision, candidateRevision)) ->
+                                        | Ok(BodyDiffers reason) -> differs reason
+                                        | Ok(BodyEquivalent(publishedRevision, candidateRevision)) ->
                                             if candidateRevision <> evaluatedRevision then
                                                 Error(RevisionMismatch(evaluatedRevision, candidateRevision))
                                             else
-                                                Ok(
-                                                    RevisionOnlyEquivalent(
-                                                        published,
-                                                        publishedRevision,
-                                                        evaluatedRevision))
+                                                Ok(RevisionOnlyEquivalent(published, publishedRevision, evaluatedRevision))
 
 let compare
     (contract: ComponentContract)
     (published: ArchiveObservation)
     (candidate: ArchiveObservation)
     (evaluatedRevision: string)
-    : Async<Result<Decision, ReleaseError>> =
-    async { return compareInternal contract published candidate evaluatedRevision }
+    : Async<Result<Decision, ReleaseError>> = async { return compareInternal contract published candidate evaluatedRevision }
 
 // Stable public accessors for the embedded distribution manifest.
-let parseEmbeddedManifest (body: string) : Result<DistributionManifest, ReleaseError> =
-    parse body
+let parseEmbeddedManifest (body: string) : Result<DistributionManifest, ReleaseError> = parse body
 
-let parseEmbeddedManifestEntry
-    (observation: ArchiveObservation)
-    : Result<DistributionManifest, ReleaseError> =
+let parseEmbeddedManifestEntry (observation: ArchiveObservation) : Result<DistributionManifest, ReleaseError> =
     match observation.ManifestBody with
     | None -> Error(MalformedArtifact(observation.ArchivePath, "the canonical embedded manifest entry is missing"))
     | Some body -> parse body

@@ -9,27 +9,27 @@ let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", ".."))
 
 // Framework-dependent publish of this producer; the allowlist is the launcher
 // contract and the shared builder rejects any extra publish output.
-let run () : Async<Result<DistributionBuild.DistributionResult, ReleaseError>> =
-    releaseResult {
-        let! config = DistributionBuild.loadConfig (Path.Combine(__SOURCE_DIRECTORY__, "Config.json"))
+let run () : Async<Result<DistributionBuild.DistributionResult, ReleaseError>> = releaseResult {
+    let! config = DistributionBuild.loadConfig (Path.Combine(__SOURCE_DIRECTORY__, "Config.json"))
 
-        return!
-            DistributionBuild.build
-                { Root = root
-                  ProjectPath = "workflow/Workflow.fsproj"
-                  OutputRoot = Path.Combine(root, "workflow", "dist")
-                  ComponentId = config.ComponentId
-                  Version = config.Version
-                  SdkVersion = config.SdkVersion
-                  Platform = config.Platform
-                  EntryDll = config.EntryDll
-                  ArchiveName = config.ArchiveName
-                  PublishedFiles = config.PublishedFiles
-                  LaunchKind = config.LaunchKind
-                  LaunchArguments = config.LaunchArguments
-                  ExtraPublishProperties = []
-                  Notice = "mcp-store Workflow MCP distribution\n" }
-    }
+    return!
+        DistributionBuild.build {
+            Root = root
+            ProjectPath = "workflow/Workflow.fsproj"
+            OutputRoot = Path.Combine(root, "workflow", "dist")
+            ComponentId = config.ComponentId
+            Version = config.Version
+            SdkVersion = config.SdkVersion
+            Platform = config.Platform
+            EntryDll = config.EntryDll
+            ArchiveName = config.ArchiveName
+            PublishedFiles = config.PublishedFiles
+            LaunchKind = config.LaunchKind
+            LaunchArguments = config.LaunchArguments
+            ExtraPublishProperties = []
+            Notice = "mcp-store Workflow MCP distribution\n"
+        }
+}
 
 // Standalone entry bridge: the only synchronous wait in this script's flow.
 let result =

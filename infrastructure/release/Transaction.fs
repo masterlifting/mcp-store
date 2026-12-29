@@ -13,14 +13,13 @@ let persistVerifiedProjection
     (componentId: string)
     (version: string)
     (verifiedArchiveSha: string)
-    : Async<Result<unit, ReleaseError>> =
-    async {
-        let projection = ReleaseMetadata.makeProjection componentId version verifiedArchiveSha
+    : Async<Result<unit, ReleaseError>> = async {
+    let projection = ReleaseMetadata.makeProjection componentId version verifiedArchiveSha
 
-        match! ReleaseMetadata.writeToFileAsync metadataLocalPath projection with
-        | Ok _ -> return Ok()
-        | Error error -> return Error error
-    }
+    match! ReleaseMetadata.writeToFileAsync metadataLocalPath projection with
+    | Ok _ -> return Ok()
+    | Error error -> return Error error
+}
 
 let private buildRemoteObserverWith
     (transport: ReleasePublish.HttpTransport)
@@ -28,73 +27,66 @@ let private buildRemoteObserverWith
     (useGitHub: bool)
     (auth: ReleasePublish.AuthToken option)
     (downloadDir: string)
-    : ReleaseEvaluate.RemoteObserver =
-    { ObserveArchive =
-        fun (tag, assetName) ->
-            async {
-                if useGitHub then
-                    match auth with
-                    | Some authValue ->
-                        let ghObserver = ReleasePublish.gitHubObserver authValue downloadDir transport
-                        let! result = ghObserver.Observe locator assetName
-                        return
-                            match result with
-                            | Ok (ReleasePublish.Observed observation) ->
-                                Ok(ReleaseEvaluate.ArchiveObserved observation)
-                            | Ok ReleasePublish.Absent -> Ok ReleaseEvaluate.ArchiveAbsent
-                            | Ok ReleasePublish.Missing -> Ok ReleaseEvaluate.ArchiveMissing
-                            | Ok ReleasePublish.Immutable ->
-                                Ok(ReleaseEvaluate.ArchiveImmutable "the existing release is configured as immutable")
-                            | Error error -> Error error
-                    | None ->
-                        return
-                            Error(
-                                ReleaseError.FileFailure(
-                                    "transport",
-                                    tag,
-                                    "GITHUB_TOKEN is not set; the production transport cannot run"))
-                else
+    : ReleaseEvaluate.RemoteObserver = {
+    ObserveArchive =
+        fun (tag, assetName) -> async {
+            if useGitHub then
+                match auth with
+                | Some authValue ->
+                    let ghObserver = ReleasePublish.gitHubObserver authValue downloadDir transport
+                    let! result = ghObserver.Observe locator assetName
                     return
-                        Error(
-                            ReleaseError.FileFailure(
-                                "transport",
-                                tag,
-                                "the production transport is not selected; set MCP_RELEASE_GITHUB_OWNER + MCP_RELEASE_GITHUB_REPOSITORY + GITHUB_TOKEN to enable remote observation"))
-            }
-      ObserveMetadata =
-        fun (tag, assetName) ->
-            async {
-                if useGitHub then
-                    match auth with
-                    | Some authValue ->
-                        let metadataObserver = ReleasePublish.gitHubMetadataObserver authValue downloadDir transport
-                        let! result = metadataObserver.ObserveMetadata locator assetName
-                        return
-                            match result with
-                            | Ok (ReleasePublish.MetadataObserved (_, sha256, parsed)) ->
-                                Ok(ReleaseEvaluate.MetadataObserved (sha256, parsed))
-                            | Ok ReleasePublish.MetadataAbsent -> Ok ReleaseEvaluate.MetadataAbsent
-                            | Ok ReleasePublish.MetadataMissing -> Ok ReleaseEvaluate.MetadataMissing
-                            | Ok ReleasePublish.MetadataImmutable -> Ok ReleaseEvaluate.MetadataImmutable
-                            | Error error ->
-                                Ok(ReleaseEvaluate.MetadataCorrupt error)
-                    | None ->
-                        return
-                            Ok(
-                                ReleaseEvaluate.MetadataCorrupt(
-                                    ReleaseError.FileFailure(
-                                        "metadata",
-                                        tag,
-                                        "GITHUB_TOKEN is not set; the metadata observation cannot run")))
-                else
+                        match result with
+                        | Ok(ReleasePublish.Observed observation) -> Ok(ReleaseEvaluate.ArchiveObserved observation)
+                        | Ok ReleasePublish.Absent -> Ok ReleaseEvaluate.ArchiveAbsent
+                        | Ok ReleasePublish.Missing -> Ok ReleaseEvaluate.ArchiveMissing
+                        | Ok ReleasePublish.Immutable -> Ok(ReleaseEvaluate.ArchiveImmutable "the existing release is configured as immutable")
+                        | Error error -> Error error
+                | None -> return Error(ReleaseError.FileFailure("transport", tag, "GITHUB_TOKEN is not set; the production transport cannot run"))
+            else
+                return
+                    Error(
+                        ReleaseError.FileFailure(
+                            "transport",
+                            tag,
+                            "the production transport is not selected; set MCP_RELEASE_GITHUB_OWNER + MCP_RELEASE_GITHUB_REPOSITORY + GITHUB_TOKEN to enable remote observation"
+                        )
+                    )
+        }
+    ObserveMetadata =
+        fun (tag, assetName) -> async {
+            if useGitHub then
+                match auth with
+                | Some authValue ->
+                    let metadataObserver = ReleasePublish.gitHubMetadataObserver authValue downloadDir transport
+                    let! result = metadataObserver.ObserveMetadata locator assetName
+                    return
+                        match result with
+                        | Ok(ReleasePublish.MetadataObserved(_, sha256, parsed)) -> Ok(ReleaseEvaluate.MetadataObserved(sha256, parsed))
+                        | Ok ReleasePublish.MetadataAbsent -> Ok ReleaseEvaluate.MetadataAbsent
+                        | Ok ReleasePublish.MetadataMissing -> Ok ReleaseEvaluate.MetadataMissing
+                        | Ok ReleasePublish.MetadataImmutable -> Ok ReleaseEvaluate.MetadataImmutable
+                        | Error error -> Ok(ReleaseEvaluate.MetadataCorrupt error)
+                | None ->
                     return
                         Ok(
                             ReleaseEvaluate.MetadataCorrupt(
-                                ReleaseError.FileFailure(
-                                    "metadata",
-                                    tag,
-                                    "the local mirror cannot satisfy the metadata probe; the GitHub transport is required for recovery")))
-            } }
+                                ReleaseError.FileFailure("metadata", tag, "GITHUB_TOKEN is not set; the metadata observation cannot run")
+                            )
+                        )
+            else
+                return
+                    Ok(
+                        ReleaseEvaluate.MetadataCorrupt(
+                            ReleaseError.FileFailure(
+                                "metadata",
+                                tag,
+                                "the local mirror cannot satisfy the metadata probe; the GitHub transport is required for recovery"
+                            )
+                        )
+                    )
+        }
+}
 
 let buildRemoteObserver
     (locator: ReleasePublish.ReleaseLocator)
@@ -104,17 +96,11 @@ let buildRemoteObserver
     : ReleaseEvaluate.RemoteObserver =
     buildRemoteObserverWith (ReleasePublish.defaultHttpTransport ()) locator useGitHub auth downloadDir
 
-let private requireObserved
-    (render: ReleaseEvaluate.Render)
-    (label: string)
-    (value: string option)
-    : Async<Result<string, int>> =
-    async {
-        match value with
-        | Some v -> return Ok v
-        | None ->
-            return Error 1
-    }
+let private requireObserved (render: ReleaseEvaluate.Render) (label: string) (value: string option) : Async<Result<string, int>> = async {
+    match value with
+    | Some v -> return Ok v
+    | None -> return Error 1
+}
 
 let private execute
     (transport: ReleasePublish.HttpTransport)
@@ -122,102 +108,79 @@ let private execute
     (auth: ReleasePublish.AuthToken option)
     (locator: ReleasePublish.ReleaseLocator)
     (candidate: ReleaseEvaluate.VerifiedCandidate)
-    : Async<ReleaseEvaluate.Resolution * int> =
-    async {
-        match resolution.Status with
-        | "published" ->
+    : Async<ReleaseEvaluate.Resolution * int> = async {
+    match resolution.Status with
+    | "published" ->
+        match auth with
+        | Some authValue ->
+            let! archiveUpload =
+                ReleasePublish.uploadCandidateBytes
+                    authValue
+                    locator
+                    resolution.Render.ArchiveName
+                    (candidate.ArchiveBytesCopy())
+                    (Some candidate.ArchiveSha256)
+                    transport
+
+            match archiveUpload with
+            | Error error -> return ReleaseEvaluate.finalizeFailure resolution.Render (ReleaseError.message error), 1
+            | Ok verifiedArchiveSha ->
+                let! metadataUpload = ReleasePublish.uploadMetadataBytes authValue locator candidate.Projection transport
+
+                match metadataUpload with
+                | Error error -> return ReleaseEvaluate.finalizeFailure resolution.Render (ReleaseError.message error), 1
+                | Ok verifiedMetadataSha ->
+                    let! persistResult =
+                        persistVerifiedProjection resolution.Render.MetadataLocalPath resolution.Render.ComponentId resolution.Render.Version verifiedArchiveSha
+
+                    match persistResult with
+                    | Error error -> return ReleaseEvaluate.finalizeFailure resolution.Render (ReleaseError.message error), 1
+                    | Ok() ->
+                        let published =
+                            ReleaseEvaluate.finalizeVerifiedPublication resolution verifiedArchiveSha verifiedMetadataSha
+                        return published, 0
+        | None -> return ReleaseEvaluate.finalizeFailure resolution.Render "publish-required but GITHUB_TOKEN is missing", 1
+    | "unchanged" ->
+        if resolution.MetadataRecoveryNeeded then
             match auth with
             | Some authValue ->
-                let! archiveUpload =
-                    ReleasePublish.uploadCandidateBytes
-                        authValue
-                        locator
-                        resolution.Render.ArchiveName
-                        (candidate.ArchiveBytesCopy ())
-                        (Some candidate.ArchiveSha256)
-                        transport
+                match resolution.PublishedArchiveSha256 with
+                | Some verifiedArchiveSha ->
+                    let recoveryProjection =
+                        ReleaseMetadata.makeProjection resolution.Render.ComponentId resolution.Render.Version verifiedArchiveSha
 
-                match archiveUpload with
-                | Error error ->
-                    return ReleaseEvaluate.finalizeFailure resolution.Render (ReleaseError.message error), 1
-                | Ok verifiedArchiveSha ->
-                    let! metadataUpload =
-                        ReleasePublish.uploadMetadataBytes authValue locator candidate.Projection transport
+                    let! uploadResult = ReleasePublish.uploadMetadataBytes authValue locator recoveryProjection transport
 
-                    match metadataUpload with
-                    | Error error ->
-                        return ReleaseEvaluate.finalizeFailure resolution.Render (ReleaseError.message error), 1
+                    match uploadResult with
+                    | Error error -> return ReleaseEvaluate.finalizeFailure resolution.Render (ReleaseError.message error), 1
                     | Ok verifiedMetadataSha ->
                         let! persistResult =
-                            persistVerifiedProjection
-                                resolution.Render.MetadataLocalPath
-                                resolution.Render.ComponentId
-                                resolution.Render.Version
-                                verifiedArchiveSha
+                            ReleaseMetadata.writeToFileAsync resolution.Render.MetadataLocalPath recoveryProjection
 
                         match persistResult with
-                        | Error error ->
-                            return ReleaseEvaluate.finalizeFailure resolution.Render (ReleaseError.message error), 1
-                        | Ok () ->
-                            let published =
-                                ReleaseEvaluate.finalizeVerifiedPublication resolution verifiedArchiveSha verifiedMetadataSha
-                            return published, 0
-            | None ->
-                return ReleaseEvaluate.finalizeFailure resolution.Render "publish-required but GITHUB_TOKEN is missing", 1
-        | "unchanged" ->
-            if resolution.MetadataRecoveryNeeded then
-                match auth with
-                | Some authValue ->
-                    match resolution.PublishedArchiveSha256 with
-                    | Some verifiedArchiveSha ->
-                        let recoveryProjection =
-                            ReleaseMetadata.makeProjection
-                                resolution.Render.ComponentId
-                                resolution.Render.Version
-                                verifiedArchiveSha
+                        | Error error -> return ReleaseEvaluate.finalizeFailure resolution.Render (ReleaseError.message error), 1
+                        | Ok _digest -> return ReleaseEvaluate.finalizeRecovery resolution verifiedMetadataSha, 0
+                | None -> return resolution, 1
+            | None -> return ReleaseEvaluate.finalizeFailure resolution.Render "metadata-recovery-required but GITHUB_TOKEN is missing", 1
+        else
+            let verifiedArchiveSha =
+                match resolution.PublishedArchiveSha256 with
+                | Some v -> v
+                | None -> candidate.ArchiveSha256
 
-                        let! uploadResult =
-                            ReleasePublish.uploadMetadataBytes authValue locator recoveryProjection transport
+            let! persistResult =
+                persistVerifiedProjection resolution.Render.MetadataLocalPath resolution.Render.ComponentId resolution.Render.Version verifiedArchiveSha
 
-                        match uploadResult with
-                        | Error error ->
-                            return ReleaseEvaluate.finalizeFailure resolution.Render (ReleaseError.message error), 1
-                        | Ok verifiedMetadataSha ->
-                            let! persistResult =
-                                ReleaseMetadata.writeToFileAsync resolution.Render.MetadataLocalPath recoveryProjection
-
-                            match persistResult with
-                            | Error error ->
-                                return ReleaseEvaluate.finalizeFailure resolution.Render (ReleaseError.message error), 1
-                            | Ok _digest ->
-                                return ReleaseEvaluate.finalizeRecovery resolution verifiedMetadataSha, 0
-                    | None ->
-                        return resolution, 1
-                | None ->
-                    return ReleaseEvaluate.finalizeFailure resolution.Render "metadata-recovery-required but GITHUB_TOKEN is missing", 1
-            else
-                let verifiedArchiveSha =
-                    match resolution.PublishedArchiveSha256 with
-                    | Some v -> v
-                    | None -> candidate.ArchiveSha256
-
-                let! persistResult =
-                    persistVerifiedProjection
-                        resolution.Render.MetadataLocalPath
-                        resolution.Render.ComponentId
-                        resolution.Render.Version
-                        verifiedArchiveSha
-
-                match persistResult with
-                | Error error -> return ReleaseEvaluate.finalizeFailure resolution.Render (ReleaseError.message error), 1
-                | Ok () -> return { resolution with UploadCompleted = false }, 0
-        | _ ->
-            let exitCode =
-                match resolution.Render.BumpedVersion with
-                | Some _ -> 2
-                | None -> 1
-            return { resolution with UploadCompleted = false }, exitCode
-    }
+            match persistResult with
+            | Error error -> return ReleaseEvaluate.finalizeFailure resolution.Render (ReleaseError.message error), 1
+            | Ok() -> return { resolution with UploadCompleted = false }, 0
+    | _ ->
+        let exitCode =
+            match resolution.Render.BumpedVersion with
+            | Some _ -> 2
+            | None -> 1
+        return { resolution with UploadCompleted = false }, exitCode
+}
 
 let run
     (transport: ReleasePublish.HttpTransport)
@@ -226,13 +189,12 @@ let run
     (downloadDir: string)
     (locator: ReleasePublish.ReleaseLocator)
     (candidate: ReleaseEvaluate.VerifiedCandidate)
-    : Async<Result<ReleaseEvaluate.Resolution * int, ReleaseError>> =
-    async {
-        let observer = buildRemoteObserverWith transport locator useGitHub auth downloadDir
+    : Async<Result<ReleaseEvaluate.Resolution * int, ReleaseError>> = async {
+    let observer = buildRemoteObserverWith transport locator useGitHub auth downloadDir
 
-        match! ReleaseEvaluate.evaluate observer candidate with
-        | Ok resolution ->
-            let! final = execute transport resolution auth locator candidate
-            return Ok final
-        | Error error -> return Error error
-    }
+    match! ReleaseEvaluate.evaluate observer candidate with
+    | Ok resolution ->
+        let! final = execute transport resolution auth locator candidate
+        return Ok final
+    | Error error -> return Error error
+}

@@ -46,61 +46,62 @@ assertTrue "the generated consumer pin exists" (File.Exists pinPath)
 let archiveBytes = File.ReadAllBytes archivePath
 let pinText = File.ReadAllText pinPath
 
-let runCaptured (workingDirectory: string) (executable: string) (arguments: string list) : Async<int * string * string> =
-    async {
-        let info = ProcessStartInfo(executable)
-        info.WorkingDirectory <- workingDirectory
-        info.UseShellExecute <- false
-        info.RedirectStandardOutput <- true
-        info.RedirectStandardError <- true
-        arguments |> List.iter info.ArgumentList.Add
+let runCaptured (workingDirectory: string) (executable: string) (arguments: string list) : Async<int * string * string> = async {
+    let info = ProcessStartInfo(executable)
+    info.WorkingDirectory <- workingDirectory
+    info.UseShellExecute <- false
+    info.RedirectStandardOutput <- true
+    info.RedirectStandardError <- true
+    arguments |> List.iter info.ArgumentList.Add
 
-        use child = new Process(StartInfo = info)
-        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 60.0)
+    use child = new Process(StartInfo = info)
+    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 60.0)
 
-        if not (child.Start()) then
-            failwithf "%s could not be started" executable
+    if not (child.Start()) then
+        failwithf "%s could not be started" executable
 
-        // Concurrent drains prevent a full pipe from blocking the child.
-        let stdoutTask = child.StandardOutput.ReadToEndAsync()
-        let stderrTask = child.StandardError.ReadToEndAsync()
-        let drains = Task.WhenAll((stdoutTask :> Task), (stderrTask :> Task))
-        let complete = Task.WhenAll(child.WaitForExitAsync timeout.Token, drains)
-        let deadline = Task.Delay(Timeout.InfiniteTimeSpan, timeout.Token)
+    // Concurrent drains prevent a full pipe from blocking the child.
+    let stdoutTask = child.StandardOutput.ReadToEndAsync()
+    let stderrTask = child.StandardError.ReadToEndAsync()
+    let drains = Task.WhenAll((stdoutTask :> Task), (stderrTask :> Task))
+    let complete = Task.WhenAll(child.WaitForExitAsync timeout.Token, drains)
+    let deadline = Task.Delay(Timeout.InfiniteTimeSpan, timeout.Token)
 
-        // Cleanup after a failed kill is bounded so neither a surviving process nor an
-        // open pipe can turn the failure path into an unbounded wait.
-        let bounded (work: Task) =
-            async {
-                try
-                    let! finished = Task.WhenAny(work, Task.Delay(TimeSpan.FromSeconds 5.0)) |> awaitOperational
-                    if obj.ReferenceEquals(finished, work) then do! awaitComplete work
-                with _ -> ()
-            }
-
+    // Cleanup after a failed kill is bounded so neither a surviving process nor an
+    // open pipe can turn the failure path into an unbounded wait.
+    let bounded (work: Task) = async {
         try
-            let! finished = Task.WhenAny(complete, deadline) |> awaitOperational
-
-            if obj.ReferenceEquals(finished, deadline) then
-                raise (OperationCanceledException timeout.Token)
-
-            do! awaitComplete complete
-        with :? OperationCanceledException ->
-            try
-                if not child.HasExited then child.Kill(true)
-            with
-            | :? InvalidOperationException -> ()
-            | :? System.ComponentModel.Win32Exception -> ()
-            | :? NotSupportedException -> ()
-
-            do! bounded (child.WaitForExitAsync())
-            do! bounded drains
-            failwithf "%s %s did not exit within 60 seconds" executable (String.concat " " arguments)
-
-        let! stdout = awaitOperational stdoutTask
-        let! stderr = awaitOperational stderrTask
-        return child.ExitCode, stdout, stderr
+            let! finished = Task.WhenAny(work, Task.Delay(TimeSpan.FromSeconds 5.0)) |> awaitOperational
+            if obj.ReferenceEquals(finished, work) then
+                do! awaitComplete work
+        with _ ->
+            ()
     }
+
+    try
+        let! finished = Task.WhenAny(complete, deadline) |> awaitOperational
+
+        if obj.ReferenceEquals(finished, deadline) then
+            raise (OperationCanceledException timeout.Token)
+
+        do! awaitComplete complete
+    with :? OperationCanceledException ->
+        try
+            if not child.HasExited then
+                child.Kill(true)
+        with
+        | :? InvalidOperationException -> ()
+        | :? System.ComponentModel.Win32Exception -> ()
+        | :? NotSupportedException -> ()
+
+        do! bounded (child.WaitForExitAsync())
+        do! bounded drains
+        failwithf "%s %s did not exit within 60 seconds" executable (String.concat " " arguments)
+
+    let! stdout = awaitOperational stdoutTask
+    let! stderr = awaitOperational stderrTask
+    return child.ExitCode, stdout, stderr
+}
 
 let unionFields (value: obj) =
     let info, fields = FSharpValue.GetUnionFields(value, value.GetType())
@@ -124,14 +125,12 @@ async {
         assertTrue "the extracted archive contains the declared entrypoint" (File.Exists entryPath)
 
         let! exitCode, stdout, stderr = runCaptured extractionRoot "dotnet" [ entryPath ]
-        let expectedUsage = "the command line is invalid: no subcommand was supplied; expected 'resolve' or 'run'"
+        let expectedUsage =
+            "the command line is invalid: no subcommand was supplied; expected 'resolve' or 'run'"
         assertEqual "the packaged resolver refuses an empty command line with exit 2" 2 exitCode
         assertEqual "the packaged resolver writes nothing to stdout for an empty command line" "" stdout
 
-        assertEqual
-            "the packaged resolver writes the exact no-args usage line to stderr"
-            (expectedUsage + Environment.NewLine)
-            stderr
+        assertEqual "the packaged resolver writes the exact no-args usage line to stderr" (expectedUsage + Environment.NewLine) stderr
 
         // The script analyzer forbids external assembly references, so the compiled verifier is loaded from the extracted bytes by reflection.
         let assembly = Assembly.Load(File.ReadAllBytes entryPath)
@@ -160,16 +159,10 @@ async {
 
         // Reaching the launch-kind refusal proves the archive, manifest, identity, membership, and member digests authenticated.
         let honestError =
-            expectCase
-                "the honest archive does not verify as an MCP launch target"
-                "Error"
-                (verify.Invoke(null, [| pin; box archiveBytes |]))
+            expectCase "the honest archive does not verify as an MCP launch target" "Error" (verify.Invoke(null, [| pin; box archiveBytes |]))
 
         let honestFields =
-            expectCase
-                "the honest archive reaches the authenticated launch-kind refusal"
-                "IdentityMismatch"
-                honestError.[0]
+            expectCase "the honest archive reaches the authenticated launch-kind refusal" "IdentityMismatch" honestError.[0]
 
         assertEqual "the launch-kind refusal names its field" "launch.kind" (honestFields.[0] :?> string)
         assertEqual "the launch-kind refusal expects dotnet-exec" "dotnet-exec" (honestFields.[1] :?> string)
@@ -182,16 +175,10 @@ async {
 
         // The archive digest is checked first, so the changed copy must fail before any decompression or parsing.
         let alteredError =
-            expectCase
-                "the in-memory altered archive does not verify"
-                "Error"
-                (verify.Invoke(null, [| pin; box altered |]))
+            expectCase "the in-memory altered archive does not verify" "Error" (verify.Invoke(null, [| pin; box altered |]))
 
         let alteredFields =
-            expectCase
-                "the altered archive fails at the archive digest check"
-                "IdentityMismatch"
-                alteredError.[0]
+            expectCase "the altered archive fails at the archive digest check" "IdentityMismatch" alteredError.[0]
 
         assertEqual "the altered-archive refusal names digest" "digest" (alteredFields.[0] :?> string)
         assertEqual "the altered-archive refusal keeps the pin digest as expected" pinDigest (alteredFields.[1] :?> string)

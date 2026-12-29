@@ -10,13 +10,14 @@ type Platform =
     | Windows
     | Linux
 
-type Storage =
-    { Root: string
-      Key: string
-      Install: string
-      Staging: string
-      Retained: string
-      Guard: string }
+type Storage = {
+    Root: string
+    Key: string
+    Install: string
+    Staging: string
+    Retained: string
+    Guard: string
+}
 
 let private applicationName = "mcp-store"
 
@@ -24,9 +25,7 @@ let private applicationName = "mcp-store"
 let private join (platform: Platform) (parts: string list) : string =
     let separator = if platform = Platform.Windows then "\\" else "/"
 
-    parts
-    |> List.map (fun part -> part.TrimEnd('\\', '/'))
-    |> String.concat separator
+    parts |> List.map (fun part -> part.TrimEnd('\\', '/')) |> String.concat separator
 
 let private absolute (name: string) (value: string option) : Result<string, ReleaseError> =
     match value with
@@ -54,11 +53,7 @@ let rootDirectory
     baseDirectory |> Result.map (fun platformRoot -> join platform [ platformRoot; applicationName ])
 
 // The default root follows the running host, unlike layouts composed from a declared platform.
-let hostPlatform () : Platform =
-    if OperatingSystem.IsWindows() then
-        Platform.Windows
-    else
-        Platform.Linux
+let hostPlatform () : Platform = if OperatingSystem.IsWindows() then Platform.Windows else Platform.Linux
 
 let private environment (name: string) : string option =
     let value = Environment.GetEnvironmentVariable name
@@ -80,13 +75,14 @@ let layout (root: string) (pin: DistributionPin.Pin) : Result<Storage, ReleaseEr
     else
         match ResolverPath.portablePath pin.ArchiveName with
         | Error error -> Error error
-        | Ok () ->
+        | Ok() ->
             let key = ResolverIdentity.pinKey pin
 
-            Ok
-                { Root = root
-                  Key = key
-                  Install = Path.Combine(root, "installs", key)
-                  Staging = Path.Combine(root, "staging", key)
-                  Retained = Path.Combine(root, "archives", key, pin.ArchiveName)
-                  Guard = Path.Combine(root, "locks", key + ".guard") }
+            Ok {
+                Root = root
+                Key = key
+                Install = Path.Combine(root, "installs", key)
+                Staging = Path.Combine(root, "staging", key)
+                Retained = Path.Combine(root, "archives", key, pin.ArchiveName)
+                Guard = Path.Combine(root, "locks", key + ".guard")
+            }

@@ -12,19 +12,13 @@ let private absolutePath (kind: string) (input: string) (value: string) : Result
     else
         Error(LaunchInputRejected(input, $"the value is not an absolute {kind} path"))
 
-let validate
-    (argument: DistributionContract.LaunchArgument)
-    (value: string)
-    : Result<string, ReleaseError> =
+let validate (argument: DistributionContract.LaunchArgument) (value: string) : Result<string, ReleaseError> =
     match argument.Type with
     | DistributionContract.LaunchArgumentType.AbsoluteFile -> absolutePath "file" argument.Input value
     | DistributionContract.LaunchArgumentType.AbsoluteDirectory -> absolutePath "directory" argument.Input value
 
 // Declared-name matching rejects incomplete or duplicate input before the child receives arguments.
-let compose
-    (descriptor: DistributionContract.LaunchDescriptor)
-    (supplied: (string * string) list)
-    : Result<string list, ReleaseError> =
+let compose (descriptor: DistributionContract.LaunchDescriptor) (supplied: (string * string) list) : Result<string list, ReleaseError> =
     let declared = descriptor.Arguments |> List.map (fun argument -> argument.Input)
     let values = System.Collections.Generic.Dictionary<string, string>(StringComparer.Ordinal)
     let mutable failure: ReleaseError option = None
@@ -52,8 +46,7 @@ let compose
                         arguments.Add argument.Flag
                         arguments.Add validated
                     | Error error -> failure <- Some error
-                | _ ->
-                    failure <- Some(LaunchInputRejected(argument.Input, "no value was supplied for this launch input"))
+                | _ -> failure <- Some(LaunchInputRejected(argument.Input, "no value was supplied for this launch input"))
 
         match failure with
         | Some error -> Error error
@@ -74,10 +67,7 @@ let requireMcpTarget (manifest: DistributionContract.DistributionManifest) : Res
             )
         )
 
-let entrypoint
-    (installDirectory: string)
-    (manifest: DistributionContract.DistributionManifest)
-    : Result<string, ReleaseError> =
+let entrypoint (installDirectory: string) (manifest: DistributionContract.DistributionManifest) : Result<string, ReleaseError> =
     match requireMcpTarget manifest with
     | Error error -> Error error
-    | Ok () -> DistributionContract.resolveUnderRoot installDirectory manifest.Launch.Entrypoint
+    | Ok() -> DistributionContract.resolveUnderRoot installDirectory manifest.Launch.Entrypoint

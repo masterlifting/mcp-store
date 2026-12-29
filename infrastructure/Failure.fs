@@ -36,35 +36,33 @@ type ReleaseError =
 module ReleaseError =
     let message error =
         match error with
-        | ProcessStartFailure (operation, detail) -> $"{operation} could not be started: {detail}"
-        | ProcessFailed (operation, exitCode, detail) -> $"{operation} failed ({exitCode}): {detail}"
+        | ProcessStartFailure(operation, detail) -> $"{operation} could not be started: {detail}"
+        | ProcessFailed(operation, exitCode, detail) -> $"{operation} failed ({exitCode}): {detail}"
         | DirtyTree detail -> $"refusing to package from a dirty source tree:\n{detail}"
         | UnresolvedRevision detail -> $"producer revision could not be resolved from a committed HEAD: {detail}"
         | MissingArtifact path -> $"required release artifact does not exist: {path}"
-        | MalformedArtifact (path, detail) -> $"release artifact '{path}' is invalid: {detail}"
-        | IdentityMismatch (field, expected, actual) -> $"{field} does not match the release pin: expected {expected}, got {actual}"
-        | RevisionMismatch (expected, actual) ->
-            $"manifest revision {actual} does not match clean HEAD {expected}; rebuild the distribution"
-        | AllowlistMismatch (description, expected, actual) -> $"{description}: expected exactly {expected}, got {actual}"
-        | FileFailure (operation, path, detail) -> $"{operation} failed for '{path}': {detail}"
-        | TransportRejected (uri, detail) -> $"the release transport rejected '{uri}': {detail}"
-        | TransportFailure (uri, detail) -> $"the release request to '{uri}' failed: {detail}"
-        | InstallInUse (path, detail) -> $"the distribution coordination file '{path}' is not available: {detail}"
-        | CoordinationUnsupported (path, detail) -> $"exclusive coordination cannot be enforced for '{path}': {detail}"
-        | CorruptInstall (path, detail) -> $"the installed distribution '{path}' is not verifiable: {detail}"
-        | RuntimeUnavailable (framework, version, detail) -> $"the required runtime {framework} {version} is not available: {detail}"
-        | LaunchInputRejected (input, detail) -> $"the launch input '{input}' is not valid: {detail}"
+        | MalformedArtifact(path, detail) -> $"release artifact '{path}' is invalid: {detail}"
+        | IdentityMismatch(field, expected, actual) -> $"{field} does not match the release pin: expected {expected}, got {actual}"
+        | RevisionMismatch(expected, actual) -> $"manifest revision {actual} does not match clean HEAD {expected}; rebuild the distribution"
+        | AllowlistMismatch(description, expected, actual) -> $"{description}: expected exactly {expected}, got {actual}"
+        | FileFailure(operation, path, detail) -> $"{operation} failed for '{path}': {detail}"
+        | TransportRejected(uri, detail) -> $"the release transport rejected '{uri}': {detail}"
+        | TransportFailure(uri, detail) -> $"the release request to '{uri}' failed: {detail}"
+        | InstallInUse(path, detail) -> $"the distribution coordination file '{path}' is not available: {detail}"
+        | CoordinationUnsupported(path, detail) -> $"exclusive coordination cannot be enforced for '{path}': {detail}"
+        | CorruptInstall(path, detail) -> $"the installed distribution '{path}' is not verifiable: {detail}"
+        | RuntimeUnavailable(framework, version, detail) -> $"the required runtime {framework} {version} is not available: {detail}"
+        | LaunchInputRejected(input, detail) -> $"the launch input '{input}' is not valid: {detail}"
         | UsageRejected detail -> $"the command line is invalid: {detail}"
 
 // Focused composition over Async<Result<_,ReleaseError>> steps without introducing a
 // second effect vocabulary or a duplicate synchronous path.
 type ReleaseResultBuilder() =
-    member _.Bind(work: Async<Result<'a, ReleaseError>>, next: 'a -> Async<Result<'b, ReleaseError>>) =
-        async {
-            match! work with
-            | Ok value -> return! next value
-            | Error error -> return Error error
-        }
+    member _.Bind(work: Async<Result<'a, ReleaseError>>, next: 'a -> Async<Result<'b, ReleaseError>>) = async {
+        match! work with
+        | Ok value -> return! next value
+        | Error error -> return Error error
+    }
 
     member _.Bind(value: Result<'a, ReleaseError>, next: 'a -> Async<Result<'b, ReleaseError>>) =
         match value with
@@ -80,12 +78,11 @@ type ReleaseResultBuilder() =
     // evaluated later synchronous steps before an earlier for/async step completed.
     member _.Delay(generator: unit -> Async<Result<'a, ReleaseError>>) = async { return! generator () }
 
-    member _.Combine(first: Async<Result<unit, ReleaseError>>, second: Async<Result<'a, ReleaseError>>) =
-        async {
-            match! first with
-            | Ok() -> return! second
-            | Error error -> return Error error
-        }
+    member _.Combine(first: Async<Result<unit, ReleaseError>>, second: Async<Result<'a, ReleaseError>>) = async {
+        match! first with
+        | Ok() -> return! second
+        | Error error -> return Error error
+    }
 
     member this.For(sequence: seq<'a>, body: 'a -> Async<Result<unit, ReleaseError>>) =
         this.Bind(

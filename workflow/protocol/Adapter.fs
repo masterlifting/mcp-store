@@ -5,54 +5,42 @@ open System.Threading
 open Workflow
 
 // Task operations remain a typed library boundary over the existing runtime.
-type CreateOperation =
-    { Root: string
-      ProfileId: string option
-      Request: CreateRequest }
+type CreateOperation = { Root: string; ProfileId: string option; Request: CreateRequest }
 
-type GetOperation =
-    { Root: string
-      TaskId: string }
+type GetOperation = { Root: string; TaskId: string }
 
-type ApplyOperation =
-    { Root: string
-      TaskId: string
-      ExpectedStateRevision: int
-      Command: TaskCommand
-      // A supplied fingerprint is applied only as a User-authority decision.
-      PreviewFingerprint: string option }
+type ApplyOperation = {
+    Root: string
+    TaskId: string
+    ExpectedStateRevision: int
+    Command: TaskCommand
+    // A supplied fingerprint is applied only as a User-authority decision.
+    PreviewFingerprint: string option
+}
 
 // The deterministic content and binding of one prepared User-authority operation; nothing is stored.
-type TrustedPreview =
-    { Operation: string
-      Kind: DecisionKind
-      Target: DecisionTarget
-      Facts: JsonNode
-      Fingerprint: string }
+type TrustedPreview = {
+    Operation: string
+    Kind: DecisionKind
+    Target: DecisionTarget
+    Facts: JsonNode
+    Fingerprint: string
+}
 
-type ValidateOperation =
-    { Root: string
-      TaskId: string }
+type ValidateOperation = { Root: string; TaskId: string }
 
-type ProjectionOperation =
-    { Root: string
-      TaskId: string
-      Ready: bool
-      Offset: int
-      Limit: int }
+type ProjectionOperation = { Root: string; TaskId: string; Ready: bool; Offset: int; Limit: int }
 
-type CleanRequest =
-    { Root: string
-      TaskId: string
-      Operation: CleanOperation }
+type CleanRequest = { Root: string; TaskId: string; Operation: CleanOperation }
 
-type ChangesOperation =
-    { Root: string
-      TaskId: string
-      Scope: string
-      ViewAll: bool
-      Offset: int
-      Limit: int }
+type ChangesOperation = {
+    Root: string
+    TaskId: string
+    Scope: string
+    ViewAll: bool
+    Offset: int
+    Limit: int
+}
 
 type Operation =
     | CreateTask of CreateOperation
@@ -73,69 +61,68 @@ let execute profilesDirectory operation : Async<Result<TaskModel, RuntimeError>>
     | ValidateTask request -> validateTask profilesDirectory request.Root request.TaskId
 
 let executeGet (request: GetOperation) =
-    getTaskWithChecklistStatus request.Root request.TaskId (Some (WorkflowGit.observer request.Root))
+    getTaskWithChecklistStatus request.Root request.TaskId (Some(WorkflowGit.observer request.Root))
 
 // The caller token reaches only this post-persistence read, never the apply.
-let internal executeReviewInventory (request: ApplyOperation) (task: TaskModel) (cancellationToken: CancellationToken) =
-    async {
-        let scope =
-            match request.Command with
-            | AddEvidence evidence when isReviewScope evidence.Kind -> Some evidence.Kind
-            | RecordReview submission -> Some submission.ReviewScope
-            | _ -> None
+let internal executeReviewInventory (request: ApplyOperation) (task: TaskModel) (cancellationToken: CancellationToken) = async {
+    let scope =
+        match request.Command with
+        | AddEvidence evidence when isReviewScope evidence.Kind -> Some evidence.Kind
+        | RecordReview submission -> Some submission.ReviewScope
+        | _ -> None
 
-        match task.ChangeTracking, scope with
-        | Some tracking, Some kind ->
-            try
-                let scopes = reviewScopes task kind
-                let observe = (WorkflowGit.observer request.Root).ObserveChanges tracking.Baseline
-                let! observed = Async.AwaitTask(Async.StartAsTask(observe, cancellationToken = cancellationToken))
-                return Some(observed |> Result.map (reviewInventoryProjection tracking scopes))
-            with
-            | ex when not (ex :? System.OperationCanceledException) ->
-                return Some(Error(InternalFailure "review inventory observation failed"))
-        | _ -> return None
-    }
+    match task.ChangeTracking, scope with
+    | Some tracking, Some kind ->
+        try
+            let scopes = reviewScopes task kind
+            let observe = (WorkflowGit.observer request.Root).ObserveChanges tracking.Baseline
+            let! observed = Async.AwaitTask(Async.StartAsTask(observe, cancellationToken = cancellationToken))
+            return Some(observed |> Result.map (reviewInventoryProjection tracking scopes))
+        with ex when not (ex :? System.OperationCanceledException) ->
+            return Some(Error(InternalFailure "review inventory observation failed"))
+    | _ -> return None
+}
 
 let private unsupportedShape (trusted: TrustedDecisionRequest) =
-    InvalidTransition $"native User confirmation cannot describe operation '{trusted.Operation}' or its required target; refresh the task and update the confirmation producer if the problem persists"
+    InvalidTransition
+        $"native User confirmation cannot describe operation '{trusted.Operation}' or its required target; refresh the task and update the confirmation producer if the problem persists"
 
 // Preview and apply prepare the same request, so the fingerprint binds the request state.
-let internal executePreview profilesDirectory (request: ApplyOperation) : Async<Result<TrustedPreview option, RuntimeError>> =
-    async {
-        let! classified =
-            classifyTask profilesDirectory request.Root request.TaskId request.ExpectedStateRevision request.Command (WorkflowGit.observer request.Root)
+let internal executePreview profilesDirectory (request: ApplyOperation) : Async<Result<TrustedPreview option, RuntimeError>> = async {
+    let! classified =
+        classifyTask profilesDirectory request.Root request.TaskId request.ExpectedStateRevision request.Command (WorkflowGit.observer request.Root)
 
-        return
-            classified
-            |> Result.bind (fun classification ->
-                match classification with
-                | OrdinaryCommand -> Ok None
-                | UserAuthorityRequired trusted when not (WorkflowConfirmation.supported trusted) ->
-                    Error(unsupportedShape trusted)
-                | UserAuthorityRequired trusted ->
-                    Ok(Some(
-                        { Operation = trusted.Operation
-                          Kind = trusted.Kind
-                          Target = trusted.Target
-                          Facts = WorkflowConfirmation.facts trusted
-                          Fingerprint = WorkflowConfirmation.fingerprint request.Root trusted }
+    return
+        classified
+        |> Result.bind (fun classification ->
+            match classification with
+            | OrdinaryCommand -> Ok None
+            | UserAuthorityRequired trusted when not (WorkflowConfirmation.supported trusted) -> Error(unsupportedShape trusted)
+            | UserAuthorityRequired trusted ->
+                Ok(
+                    Some(
+                        {
+                            Operation = trusted.Operation
+                            Kind = trusted.Kind
+                            Target = trusted.Target
+                            Facts = WorkflowConfirmation.facts trusted
+                            Fingerprint = WorkflowConfirmation.fingerprint request.Root trusted
+                        }
                         : TrustedPreview
-                    )))
-    }
+                    )
+                ))
+}
 
 // A fingerprint binds prepared context, not the consumer's presentation.
 let private confirmationMessage (request: ApplyOperation) (trusted: TrustedDecisionRequest) : Result<string, RuntimeError> =
     match request.PreviewFingerprint with
     | _ when not (WorkflowConfirmation.supported trusted) -> Error(unsupportedShape trusted)
     | None -> Ok(WorkflowConfirmation.message request.Root trusted)
-    | Some fingerprint when fingerprint = WorkflowConfirmation.fingerprint request.Root trusted ->
-        Ok(WorkflowConfirmation.compact trusted)
+    | Some fingerprint when fingerprint = WorkflowConfirmation.fingerprint request.Root trusted -> Ok(WorkflowConfirmation.compact trusted)
     | Some _ -> Error(InvalidTransition "the preview fingerprint does not match the current request; refresh the preview and retry")
 
 let private unsupportedConfirmation =
-    InvalidTransition
-        "native User confirmation is unsupported: the connected client must negotiate protocol 2025-11-25 and form elicitation"
+    InvalidTransition "native User confirmation is unsupported: the connected client must negotiate protocol 2025-11-25 and form elicitation"
 
 // Limiting prompts to canonical denials avoids changing routine Coordinator applies.
 let internal executeApplyWithTrustedConfirmation
@@ -145,14 +132,13 @@ let internal executeApplyWithTrustedConfirmation
     (prompt: string -> Async<string option>)
     : Async<Result<TaskModel, RuntimeError>> =
     // A mismatched fingerprint fails here, before any prompt is shown.
-    let confirm (trusted: TrustedDecisionRequest) : Async<Result<string option, RuntimeError>> =
-        async {
-            match confirmationMessage request trusted with
-            | Error error -> return Error error
-            | Ok message ->
-                let! reference = prompt message
-                return Ok reference
-        }
+    let confirm (trusted: TrustedDecisionRequest) : Async<Result<string option, RuntimeError>> = async {
+        match confirmationMessage request trusted with
+        | Error error -> return Error error
+        | Ok message ->
+            let! reference = prompt message
+            return Ok reference
+    }
 
     let trustedApply (callback: TrustedConfirmationCallback) =
         applyTrustedTask profilesDirectory request.Root request.TaskId request.ExpectedStateRevision request.Command callback
@@ -164,7 +150,10 @@ let internal executeApplyWithTrustedConfirmation
             // fingerprint cannot be dropped after the task state or profiles changed what the command needs.
             return!
                 trustedApply (fun trusted ->
-                    if nativeConfirmationSupported then confirm trusted else async { return Error unsupportedConfirmation })
+                    if nativeConfirmationSupported then
+                        confirm trusted
+                    else
+                        async { return Error unsupportedConfirmation })
         | None ->
             let! ordinary = applyObserved profilesDirectory request
 
@@ -181,13 +170,12 @@ let executeProjection profilesDirectory (request: ProjectionOperation) =
     projectTask profilesDirectory request.Root request.TaskId request.Ready request.Offset request.Limit
 
 // Unlike apply, the read query follows the caller's cancellation; Git observation also has its own deadline.
-let internal executeChanges (request: ChangesOperation) (cancellationToken: CancellationToken) : Async<Result<JsonNode, RuntimeError>> =
-    async {
-        let query =
-            projectChanges request.Root request.TaskId request.Scope request.ViewAll request.Offset request.Limit (WorkflowGit.observer request.Root)
+let internal executeChanges (request: ChangesOperation) (cancellationToken: CancellationToken) : Async<Result<JsonNode, RuntimeError>> = async {
+    let query =
+        projectChanges request.Root request.TaskId request.Scope request.ViewAll request.Offset request.Limit (WorkflowGit.observer request.Root)
 
-        return! Async.AwaitTask(Async.StartAsTask(query, cancellationToken = cancellationToken))
-    }
+    return! Async.AwaitTask(Async.StartAsTask(query, cancellationToken = cancellationToken))
+}
 
 let executeClean (request: CleanRequest) : Async<Result<CleanResult, RuntimeError>> =
     // Cleanup has an operation-specific result rather than a task snapshot.

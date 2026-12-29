@@ -16,33 +16,27 @@ open SharedFailure
 open BuildProvenance
 open DistributionContract
 
-type PolicyProjection =
-    { ComponentId: string
-      Version: string
-      EntryDll: string
-      SdkVersion: string
-      RuntimeVersion: string
-      Platform: string
-      ArchiveName: string
-      AssetUri: string
-      PublishedFiles: string list
-      LaunchKind: LaunchKind
-      LaunchArguments: LaunchArgument list
-      SourcePath: string
-      SourceSha256: string }
+type PolicyProjection = {
+    ComponentId: string
+    Version: string
+    EntryDll: string
+    SdkVersion: string
+    RuntimeVersion: string
+    Platform: string
+    ArchiveName: string
+    AssetUri: string
+    PublishedFiles: string list
+    LaunchKind: LaunchKind
+    LaunchArguments: LaunchArgument list
+    SourcePath: string
+    SourceSha256: string
+}
 
-let private requiredFields =
-    [ "componentId"
-      "version"
-      "entryDll"
-      "publishedFiles"
-      "launchKind"
-      "launchArguments" ]
+let private requiredFields = [ "componentId"; "version"; "entryDll"; "publishedFiles"; "launchKind"; "launchArguments" ]
 
 let private maxSourceBytes = 16 * 1024 * 1024
 
-let private sha256Hex (bytes: byte array) : string =
-    SHA256.HashData bytes |> Convert.ToHexStringLower
+let private sha256Hex (bytes: byte array) : string = SHA256.HashData bytes |> Convert.ToHexStringLower
 
 let private malformed sourcePath detail = Error(MalformedArtifact(sourcePath, detail))
 
@@ -87,9 +81,12 @@ let parseBytes (toolchain: ReleaseToolchain.Toolchain) (sourcePath: string) (bou
                         | true, element when element.ValueKind = JsonValueKind.String ->
                             let value = element.GetString()
 
-                            if isNull value then Error $"field '{field}' must be a non-null string"
-                            elif value.Contains('\000') then Error $"field '{field}' contains a NUL character"
-                            else Ok value
+                            if isNull value then
+                                Error $"field '{field}' must be a non-null string"
+                            elif value.Contains('\000') then
+                                Error $"field '{field}' contains a NUL character"
+                            else
+                                Ok value
                         | true, _ -> Error $"field '{field}' must be a string"
                         | _ -> Error $"field '{field}' is missing"
 
@@ -141,8 +138,7 @@ let parseBytes (toolchain: ReleaseToolchain.Toolchain) (sourcePath: string) (bou
 
                                     let known =
                                         [ "flag"; "input"; "type" ]
-                                        |> List.forall (fun name ->
-                                            item.EnumerateObject() |> Seq.exists (fun property -> property.Name = name))
+                                        |> List.forall (fun name -> item.EnumerateObject() |> Seq.exists (fun property -> property.Name = name))
 
                                     let unknown =
                                         item.EnumerateObject()
@@ -158,17 +154,21 @@ let parseBytes (toolchain: ReleaseToolchain.Toolchain) (sourcePath: string) (bou
                                         | Some flag, Some input, Some typeName ->
                                             match LaunchArgumentType.tryParse typeName with
                                             | Some argumentType -> values.Add { Flag = flag; Input = input; Type = argumentType }
-                                            | None ->
-                                                failure <-
-                                                    Some $"field 'launchArguments' type '{typeName}' is not one of {LaunchArgumentType.allNames}"
+                                            | None -> failure <- Some $"field 'launchArguments' type '{typeName}' is not one of {LaunchArgumentType.allNames}"
                                         | _ -> ()
 
                             let parsed = values |> Seq.toList
 
-                            if parsed.Length <> (parsed |> List.map (fun argument -> argument.Flag) |> List.distinct |> List.length) then
+                            if
+                                parsed.Length
+                                <> (parsed |> List.map (fun argument -> argument.Flag) |> List.distinct |> List.length)
+                            then
                                 failure <- Some "field 'launchArguments' repeats an argument flag"
 
-                            if parsed.Length <> (parsed |> List.map (fun argument -> argument.Input) |> List.distinct |> List.length) then
+                            if
+                                parsed.Length
+                                <> (parsed |> List.map (fun argument -> argument.Input) |> List.distinct |> List.length)
+                            then
                                 failure <- Some "field 'launchArguments' repeats an argument input name"
 
                             // Kind-specific rule: only a CLI tool is argument-free by contract.
@@ -183,8 +183,7 @@ let parseBytes (toolchain: ReleaseToolchain.Toolchain) (sourcePath: string) (bou
                             failure <- Some "field 'launchArguments' must be an array of objects"
                             []
 
-                    let scalarFields =
-                        [ "componentId"; "version"; "entryDll"; "launchKind" ]
+                    let scalarFields = [ "componentId"; "version"; "entryDll"; "launchKind" ]
 
                     let scalars = scalarFields |> List.map (fun field -> field, readString field)
 
@@ -226,23 +225,24 @@ let parseBytes (toolchain: ReleaseToolchain.Toolchain) (sourcePath: string) (bou
                         | Some detail, _, _ -> malformed sourcePath detail
                         | None, None, _ -> malformed sourcePath "field 'launchKind' is missing"
                         | None, Some _, Error error -> Error error
-                        | None, Some kind, Ok () ->
-                            Ok
-                                { ComponentId = valueOf "componentId"
-                                  Version = valueOf "version"
-                                  EntryDll = valueOf "entryDll"
-                                  SdkVersion = toolchain.SdkVersion
-                                  RuntimeVersion = toolchain.RuntimeVersion
-                                  Platform = toolchain.Platform
-                                  ArchiveName = DistributionContract.archiveNameFor (valueOf "version")
-                                  AssetUri = DistributionContract.assetUriFor (valueOf "componentId") (valueOf "version")
-                                  PublishedFiles = publishedFiles
-                                  LaunchKind = kind
-                                  LaunchArguments = launchArguments
-                                  SourcePath = sourcePath
-                                  SourceSha256 = sha256Hex boundedBytes }
-            with
-            | :? JsonException as error -> malformed sourcePath $"the canonical Config.json is not valid strict JSON: {error.Message}"
+                        | None, Some kind, Ok() ->
+                            Ok {
+                                ComponentId = valueOf "componentId"
+                                Version = valueOf "version"
+                                EntryDll = valueOf "entryDll"
+                                SdkVersion = toolchain.SdkVersion
+                                RuntimeVersion = toolchain.RuntimeVersion
+                                Platform = toolchain.Platform
+                                ArchiveName = DistributionContract.archiveNameFor (valueOf "version")
+                                AssetUri = DistributionContract.assetUriFor (valueOf "componentId") (valueOf "version")
+                                PublishedFiles = publishedFiles
+                                LaunchKind = kind
+                                LaunchArguments = launchArguments
+                                SourcePath = sourcePath
+                                SourceSha256 = sha256Hex boundedBytes
+                            }
+            with :? JsonException as error ->
+                malformed sourcePath $"the canonical Config.json is not valid strict JSON: {error.Message}"
 
 let private readBounded (path: string) : Result<byte array, ReleaseError> =
     try
@@ -261,7 +261,12 @@ let private readBounded (path: string) : Result<byte array, ReleaseError> =
                     buffer.Write(chunk, 0, count)
                     count <- stream.Read(chunk, 0, chunk.Length)
             if tooLarge then
-                Error(MalformedArtifact(path, $"the canonical Config.json exceeds the bounded maximum of {maxSourceBytes} bytes (got at least {buffer.Length + int64 count})"))
+                Error(
+                    MalformedArtifact(
+                        path,
+                        $"the canonical Config.json exceeds the bounded maximum of {maxSourceBytes} bytes (got at least {buffer.Length + int64 count})"
+                    )
+                )
             else
                 Ok(buffer.ToArray())
     with
@@ -271,8 +276,10 @@ let private readBounded (path: string) : Result<byte array, ReleaseError> =
 let parse (toolchain: ReleaseToolchain.Toolchain) (sourcePath: string) : Result<PolicyProjection, ReleaseError> =
     try
         let absolute = Path.GetFullPath sourcePath
-        if not (File.Exists absolute) then Error(MissingArtifact absolute)
-        else readBounded absolute |> Result.bind (parseBytes toolchain absolute)
+        if not (File.Exists absolute) then
+            Error(MissingArtifact absolute)
+        else
+            readBounded absolute |> Result.bind (parseBytes toolchain absolute)
     with
     | :? IOException as error -> Error(FileFailure("read", sourcePath, error.Message))
     | :? UnauthorizedAccessException as error -> Error(FileFailure("read", sourcePath, error.Message))
