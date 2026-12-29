@@ -505,11 +505,10 @@ remain unchanged.
      tree at C. The relation flags are `staged: true`, `committed: true`,
      `unstaged: false`, `headChanged: true`; the path is not `divergent` (index
      equals working tree), and a recorded C leaves `remaining`.
-   - Untracked and explicit ignored paths: an untracked file and an ignored
-     include have `indexId` `absent`, are not `divergent`, and a commit of the
-     index does not contain them. Staging the untracked file (or force-adding the
-     ignored include) gives it an `indexId` equal to `contentId`, and still not
-     `divergent`; editing it after staging is `divergent`.
+   - Untracked paths: an untracked file has `indexId` `absent`, is not
+     `divergent`, and a commit of the index does not contain it. Staging it gives
+     it an `indexId` equal to `contentId`, and still not `divergent`; editing it
+     after staging is `divergent`.
    - Final consumer sequence (README, "Final delivery sequence"): stage the
      reviewed deliverables; record the `contentId` values; refresh until
      `counts.divergent` and `counts.remaining` are 0, except for the narrow
@@ -557,9 +556,8 @@ remain unchanged.
    only: it must not appear in `items`, and Git must not be asked to read it
    (it is excluded from working-tree diffs and status by pathspec; a tracked
    secret-like file changed only in the working tree is not listed). Introduce a
-   submodule (gitlink), an intent-to-add entry, an unmerged path, a directory
-   where an include expects a file, and a link (symbolic link or junction) as a
-   discovered change or an include: each fails closed with `CHANGES_AMBIGUOUS`
+   submodule (gitlink), an intent-to-add entry, an unmerged path and a link
+   (symbolic link or junction) as a discovered change: each fails closed with `CHANGES_AMBIGUOUS`
    and no write. An assume-unchanged or skip-worktree flag on any index entry,
    including on a path unrelated to the change, fails every baseline capture
    and observation with `CHANGES_AMBIGUOUS`, even when Git discovery omits the
@@ -598,8 +596,7 @@ remain unchanged.
     `changeTracking`: an object instead of an array, an unknown key, a non-oid
     `base`, an invalid `baseBranch`, duplicate names, more than 16 entries,
     duplicate or secret-like `reviewed` paths, two `reviewed` entries for the
-    same scope and path, an unnormalized or duplicate include, an invalid
-    `scope`, or more than 2000 reviewed entries. Each copy must fail
+    same scope and path, an invalid `scope`, or more than 2000 reviewed entries. Each copy must fail
     `task_get`, `task_status`, `task_ready`, `task_validate`, `task_changes`, `task_apply` and
     `task_clean` with `INVALID_INPUT` and no write: a structural problem such
     as an unknown key reports `task schema is invalid`, and a value problem

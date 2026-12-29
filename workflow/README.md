@@ -593,20 +593,20 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
   staged revision followed by a different working-tree edit, an unstaged
   deletion, and a path removed from the index but still present on disk. It is
   `false` when the two are equal, including a staged deletion whose file is
-  gone. The relation flags (`changes`) do not decide it. An untracked path and an
-  explicitly included ignored path have no index entry and no `HEAD` entry
-  (`indexId` is `absent`); they are never `divergent`, because there is no
-  index entry to disagree with, and a commit of the index does not include them.
-  A consumer recognises that state from `indexId` being `absent` while
-  `contentId` is not, and must stage the path (for an ignored include, force-add
-  it) before it counts as a deliverable.
+  gone. The relation flags (`changes`) do not decide it. An untracked path has
+  no index entry and no `HEAD` entry (`indexId` is `absent`); it is never
+  `divergent`, because there is no index entry to disagree with, and a commit of
+  the index does not include it. A consumer recognises that state from `indexId`
+  being `absent` while `contentId` is not, and must stage the path before it
+  counts as a deliverable. A path that matches an ignore rule is never listed,
+  tracked or not; a deliverable that matches one must be un-ignored first.
 - Final delivery sequence. Reviewing the working tree is not a statement about
   the revision that is delivered. A consumer that delivers Git content uses
   this sequence in each clone, which reuses only `task_changes`, `record-review`
   and Git:
   1. Make every intended deliverable tracked: stage the files, and for an
-     untracked or ignored path stage it explicitly (`indexId` is `absent` until
-     then). A path that is not staged is not part of the next commit.
+     untracked path stage it explicitly (`indexId` is `absent` until then). A
+     path that is not staged is not part of the next commit.
   2. Review the working tree and record each `contentId` with `record-review`.
   3. Refresh with `task_changes` (view `remaining`). A `divergent` path means the
      index differs from the working tree: stage the reviewed bytes and refresh
