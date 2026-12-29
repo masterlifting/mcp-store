@@ -4714,9 +4714,12 @@ module private Domain =
                     let at = authority.IndexOf('@')
                     let host = if at < 0 then authority else authority.Substring(at + 1)
                     host.Length > 1
+                    && (host |> Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '.' || c = '-'))
                     && colon < value.Length - 1
                     && (slash < 0 || colon < slash)
                     && (at < 0 || (at > 0 && at = authority.LastIndexOf('@')))
+                    && not (value.Contains("::", StringComparison.Ordinal))
+                    && not (value.Substring(colon + 1).Contains('@'))
 
     let private validBaseRef (value: string) =
         not (String.IsNullOrWhiteSpace value)
@@ -8764,7 +8767,7 @@ let internal cloneName (url: string) : Result<string, RuntimeError> =
         else
             Ok name
 
-let internal clonePath taskDirectory name = Path.Combine(taskDirectory, "temp", ".repos", name)
+let internal clonePath taskDirectory name = Path.Combine(taskDirectory, "temp", ".src", name)
 let internal taskClonePath root id name =
     sidecarPath root id |> Result.map (fun (_, directory) -> clonePath directory name)
 
@@ -8875,7 +8878,7 @@ let private decideWithObservation
         | Ok(Clone(normalized, name)) ->
             withChangesObserver (fun active -> asyncResult {
                 let path = clonePath taskDirectory name
-                // A link at temp or temp/.repos would redirect the clone and its cleanup outside the task.
+                // A link at temp or temp/.src would redirect the clone and its cleanup outside the task.
                 // An entry without an assignment is left over from an interrupted allocation.
                 let cleanup =
                     try
@@ -9010,6 +9013,7 @@ let private applyCore profilesDirectory root id expectedRevision command (observ
                         else
                             match! decideWithObservation profiles taskDirectory task command observer with
                             | Error errors -> return Error(decisionFailure errors)
+                            | Ok [] -> return Ok task
                             | Ok events ->
                                 let next = evolve task events
                                 let next = { next with StateRevision = task.StateRevision + 1 }
@@ -9120,6 +9124,7 @@ let internal applyTrustedTask
                                             | Some context ->
                                                 match decideTrustedAt currentProfiles DateTimeOffset.UtcNow context current command with
                                                 | Error errors -> return Error(InvalidInput(errors |> List.map errorMessage |> String.concat "; "))
+                                                | Ok [] -> return Ok current
                                                 | Ok events ->
                                                     let next = evolve current events
                                                     let next = { next with StateRevision = current.StateRevision + 1 }

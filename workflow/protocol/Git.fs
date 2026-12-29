@@ -811,7 +811,7 @@ let private observeChanges (repository: Repository) (baseline: ChangeBaseline) :
             return Set.empty
         else
             let input = Encoding.UTF8.GetBytes(String.concat "\000" discovered + "\000")
-            let! outcome = git repository [ "check-ignore"; "--no-index"; "--stdin"; "-z" ] input
+            let! outcome = gitWith Arg.common repository [ "check-ignore"; "--no-index"; "--stdin"; "-z" ] input
             if outcome.Truncated then
                 return! fail Code.outputTooLarge "git check-ignore produced more output than the bound allows"
             elif outcome.ExitCode = 1 then

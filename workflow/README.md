@@ -76,7 +76,10 @@ behavior is unqualified and not claimed verified.
 
 Workflow coordinates participating processes with a task-specific named OS
 mutex. Mutations validate the expected `stateRevision` before applying; stale or
-rejected operations persist nothing. Sidecar writes use a same-directory
+rejected operations persist nothing. A successful apply with no final events
+returns the unchanged task without incrementing `stateRevision` or writing the
+sidecar; an apply with events persists the result and increments `stateRevision`
+once. Sidecar writes use a same-directory
 temporary file, flush it, then replace or move it into place. These mechanisms
 do not protect against hostile external filesystem writers or authorize edits
 outside Workflow operations.
@@ -472,8 +475,12 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
 
 - `establish-change-baseline {repository, baseBranch?}` assigns one
   repository to an open task. `repository` is a remote HTTPS, SSH, or scp-form URL of 1–2048
-  characters. Workflow clones it in full into
-  `.tasks/<ID>/temp/.repos/<name>/`, where `<name>` is the last URL segment
+  characters. The scp form is `[user@]host:path`: the optional nonempty user
+  contains no colon, slash, backslash or `@`; the host has at least two ASCII
+  letters, digits, dots or hyphens; and the nonempty path does not start with
+  `:` or contain `@` or `::`. The value contains no `://`, whitespace or
+  control characters. Workflow clones it in full into
+  `.tasks/<ID>/temp/.src/<name>/`, where `<name>` is the last URL segment
   without `.git`, and creates the branch `task/<lower-case ID>` from
   `origin/<baseBranch>`, or from `origin/HEAD` without `baseBranch`. That
   commit is the stored `base`. The checkout the request came from is never read
@@ -495,7 +502,7 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
   an assigned clone that is missing fails with `CHANGES_BASELINE_REQUIRED`
   naming its path. There is no baseline reset. An unassigned entry at the clone
   path is left over from an interrupted allocation and is deleted before the
-  clone; a link at `temp` or `temp/.repos` fails closed, so neither the clone nor
+  clone; a link at `temp` or `temp/.src` fails closed, so neither the clone nor
   that cleanup can reach outside the task. `task_preview` checks the request
   without cloning or deleting anything.
 - `.tasks` runtime state is never part of the inventory.

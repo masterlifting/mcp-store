@@ -395,7 +395,7 @@ These are candidate instructions, not execution evidence. Use a disposable
 project root, one or more disposable remote repositories with a committed
 baseline file and a Git identity configured locally, and the candidate build.
 Pass each remote URL to `establish-change-baseline`; edits below are made in the clone
-`.tasks/<ID>/temp/.repos/<name>/`, never in the source. Read the current revision
+`.tasks/<ID>/temp/.src/<name>/`, never in the source. Read the current revision
 before each `task_apply` and compare `runtime.json` bytes and `stateRevision`
 around every rejected call; both must remain unchanged. `task_changes` takes
 `projectRoot`, `taskId`, `repository` (the assigned name) and `scope` (for
@@ -427,12 +427,16 @@ an assigned repository and verify its existing behavior without a change
 observation. For each rejection verify `stateRevision` and `runtime.json` bytes
 remain unchanged.
 
-1. Allocation. Apply `{"type":"establish-change-baseline","repository":"<remote-url>"}`.
-   Verify `.tasks/<ID>/temp/.repos/<name>/` is a full clone on branch
+1. Allocation. Capture `runtime.json` bytes and `stateRevision`, then apply
+   `{"type":"establish-change-baseline","repository":"<remote-url>"}`.
+   Verify the bytes change and `stateRevision` increases by one.
+   Verify `.tasks/<ID>/temp/.src/<name>/` is a full clone on branch
    `task/<lower-case ID>` at the source's `origin/HEAD` commit, that `task_get`
    shows one `changeTracking` entry with `name`, `url`, `branch`, `baseline`
    (`base` equal to that commit, no `baseBranch`) and an empty
-   `reviewed` list, and no clone path. Repeat the request: nothing changes. Repeat it with different
+   `reviewed` list, and no clone path. Capture the bytes and revision and repeat
+   the request with that revision: nothing changes; verify the returned revision
+   and `runtime.json` bytes remain identical. Repeat it with different
    `baseBranch`: `CHANGES_BASELINE_EXISTS`. Delete the clone and
    repeat: `CHANGES_BASELINE_REQUIRED` naming the clone path.
 2. Baseline requests. Reject, each on a fresh task without persistence or a new
@@ -444,12 +448,14 @@ remain unchanged.
    assigned name in any letter case (`a/lib` and `b/Lib.git`,
    `CHANGES_BASELINE_EXISTS`, the first clone untouched); a seventeenth
    repository (`CHANGES_LIMIT`); local paths, `file://`, HTTP and other
-   unsupported URL schemes (`CHANGES_INVALID`). Verify ignored tracked and
+   unsupported URL schemes (`CHANGES_INVALID`); `ext::calc`, `word::data`, and
+   `user:pass@host:path` (`CHANGES_INVALID`, no write). Accept
+   `git@host:org/repo.git` and `ssh://user@host/path` as URL forms. Verify ignored tracked and
    untracked files and `.tasks` files are outside the inventory, and Git
    negation rules are respected. `task_preview` of each rejected request returns the same code and
    creates no directory. Recovery: leave an unassigned directory with a
    read-only file at the clone path and verify the next request deletes it and
-   clones; make `temp/.repos` a junction to an outside directory and verify the
+   clones; make `temp/.src` a junction to an outside directory and verify the
    request fails closed and the junction target is untouched. Isolation: assign
    two repositories, edit both clones, and verify `task_changes` and
    `record-review` for one name neither list nor change the other's paths, the
@@ -589,7 +595,7 @@ remain unchanged.
    reviewer read.
 9. Non-Git and ordinary tasks. In a root that is not a repository, create,
    start, complete, read and clean an ordinary task without assigning a
-   repository: all succeed, no `temp/.repos` exists and the sidecar has no
+   repository: all succeed, no `temp/.src` exists and the sidecar has no
    `changeTracking`. Archival of a task with clones follows the
    [cleanup qualification](Cleaner.md#manual-qualification).
 10. Persisted-state rejection. On disposable copies, tamper with
