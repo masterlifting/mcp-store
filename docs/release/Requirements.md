@@ -251,7 +251,9 @@ Current automated verification (package and static checks, plus the bounded Reso
   an in-memory changed copy must fail at the archive digest. It runs in the
   preparation job after every candidate is prepared and before any candidate
   upload (the job holds no credential), and on each hosted Unix leg after packing
-  and the Resolver build. It covers packaged launch and those two refusals only,
+  and the Resolver build. Before candidate upload, preparation verifies that the
+  Resolver candidate archive is byte-identical to the distribution archive
+  exercised by the smoke. It covers packaged launch and those two refusals only,
   not install, guard coordination, process lifetime or consumer acceptance.
 - Guards: `infrastructure/release/Check.ps1` (roster, trigger shape, job
   structure, action pins, artifact bindings, transfer roots, CLI paths, credential
