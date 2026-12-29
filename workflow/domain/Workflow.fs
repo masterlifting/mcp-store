@@ -100,7 +100,7 @@ type FileIdentity = { Path: string; ContentId: string }
 // The latest reviewed identity of a changed path, one per evidence-kind scope and path.
 type ReviewedChange = { ReviewScope: EvidenceKind; Identity: FileIdentity }
 
-type ChangeBaseline = { Base: string; BaseBranch: string option; Includes: string list }
+type ChangeBaseline = { Base: string; BaseBranch: string option }
 
 type ChangeTracking = {
     Name: string
@@ -110,7 +110,7 @@ type ChangeTracking = {
     Reviewed: ReviewedChange list
 }
 
-type ChangeBaselineRequest = { Repository: string; BaseBranch: string option; Includes: string list }
+type ChangeBaselineRequest = { Repository: string; BaseBranch: string option }
 
 type ReviewSubmission = { Repository: string; ReviewScope: EvidenceKind; Items: FileIdentity list }
 
@@ -771,7 +771,7 @@ type ChecklistRoundDto = {
 
 type ReviewedChangeDto = { ReviewScope: string; Identity: FileIdentityDto }
 
-type ChangeBaselineDto = { Base: string; BaseBranch: string; Includes: string list }
+type ChangeBaselineDto = { Base: string; BaseBranch: string }
 
 type ChangeTrackingDto = {
     Name: string
@@ -1249,6 +1249,7 @@ module internal RepositoryLayout =
     let runtimeRoot = ".tasks"
     let docsDirectory = "docs"
     let scriptsDirectory = "scripts"
+    let clonesDirectory = ".src"
     let gitDirectory = ".git"
 
 [<RequireQualifiedAccess>]
@@ -1274,7 +1275,6 @@ module internal ChecklistRules =
 [<RequireQualifiedAccess>]
 module internal ChangesCodes =
     let invalid = "CHANGES_INVALID"
-    let invalidInclude = "CHANGES_INVALID_INCLUDE"
     let invalidBaseRef = "CHANGES_INVALID_BASE_REF"
     let baselineRequired = "CHANGES_BASELINE_REQUIRED"
     let baselineExists = "CHANGES_BASELINE_EXISTS"
@@ -1294,7 +1294,6 @@ module internal ChangesCodes =
 
 [<RequireQualifiedAccess>]
 module internal ChangesRules =
-    let maxIncludes = 32
     let maxRepositories = 16
     let maxInventory = 1000
     let maxReviewed = 2000
@@ -1440,7 +1439,6 @@ module internal ChangePaths =
         || secretSuffixes |> List.exists (fun suffix -> name.EndsWith(suffix, StringComparison.Ordinal))
         || secretFragments |> List.exists (fun fragment -> name.Contains(fragment, StringComparison.Ordinal))
 
-    // Discovered runtime state is never part of the inventory; only explicit includes reach it.
     let runtimeState (path: string) =
         String.Equals(path.Split('/')[0], RepositoryLayout.runtimeRoot, StringComparison.OrdinalIgnoreCase)
 
@@ -1473,7 +1471,6 @@ module internal WireKeys =
     let ChangeName = "name"
     let ChangeUrl = "url"
     let ChangeBranch = "branch"
-    let Includes = "includes"
     let Reviewed = "reviewed"
     let Scope = "scope"
 
@@ -2745,7 +2742,6 @@ module private Dto =
                 ({
                     Base = baseline.Base
                     BaseBranch = baseline.BaseBranch |> Option.defaultValue ""
-                    Includes = baseline.Includes
                 }
                 : ChangeBaselineDto)
             Reviewed =
@@ -3004,7 +3000,6 @@ module private Dto =
                 writer.WriteStartObject WireKeys.Baseline
                 writeString writer WireKeys.Base tracking.Baseline.Base
                 writeIfPresent WireKeys.BaseBranch tracking.Baseline.BaseBranch
-                writeStrings WireKeys.Includes tracking.Baseline.Includes
                 writer.WriteEndObject()
                 writer.WriteStartArray WireKeys.Reviewed
 
@@ -3444,11 +3439,10 @@ module private Dto =
 
     let private parseChangeBaseline element : Result<ChangeBaselineDto, RuntimeError> = result {
         let! props = objectValue "change baseline" element
-        do! propertiesWithin "change baseline" [ WireKeys.Base; WireKeys.Includes ] [ WireKeys.BaseBranch ] props
+        do! propertiesWithin "change baseline" [ WireKeys.Base ] [ WireKeys.BaseBranch ] props
         let! baseOid = stringProperty WireKeys.Base props
         let! baseBranch = optionalStringProperty WireKeys.BaseBranch props
-        let! includes = stringsProperty WireKeys.Includes props
-        return ({ Base = baseOid; BaseBranch = baseBranch; Includes = includes }: ChangeBaselineDto)
+        return ({ Base = baseOid; BaseBranch = baseBranch }: ChangeBaselineDto)
     }
 
     let private parseReviewedChange element : Result<ReviewedChangeDto, RuntimeError> = result {
@@ -4645,8 +4639,6 @@ module private Domain =
 
     let private allDistinct (values: 'a list) = (Set.ofList values).Count = values.Length
 
-    // Includes are literal repository-relative paths: no pathspec magic, no escape
-    // from the repository, and no other task's runtime directory.
     let private normalizeIncludePath (taskIdText: string) (value: string) : Result<string, RuntimeError> =
         let fail reason = Error(codedInput ChecklistCodes.invalidInclude $"'{value}' {reason}")
 
@@ -4693,20 +4685,42 @@ module private Domain =
         return ({ Path = path; ContentId = dto.ContentId }: FileIdentity)
     }
 
-    // Change-tracking includes are literal file paths: the checklist path grammar plus the
-    // platform-alias and secret-name rules. Directories are refused by the Git observer.
-    let private normalizeChangeInclude (taskIdText: string) (value: string) : Result<string, RuntimeError> =
-        let invalid reason = Error(codedInput ChangesCodes.invalidInclude $"'{value}' {reason}")
-
-        if value.EndsWith('/') || value.EndsWith('\\') then
-            invalid "must name a file, not a directory"
+    let private validRepositoryUrl (value: string) =
+        if
+            String.IsNullOrWhiteSpace value
+            || (value |> Seq.exists (fun c -> Char.IsWhiteSpace c || Char.IsControl c))
+        then
+            false
         else
-            match normalizeIncludePath taskIdText value with
-            | Error(InvalidInput message) -> Error(InvalidInput(message.Replace(ChecklistCodes.invalidInclude, ChangesCodes.invalidInclude)))
-            | Error error -> Error error
-            | Ok path when not (ChangePaths.safe path) -> invalid "is not a safe repository-relative file path"
-            | Ok path when ChangePaths.secretLike path -> invalid "names a secret-like path and cannot be included"
-            | Ok path -> Ok path
+            let schemeEnd = value.IndexOf("://", StringComparison.Ordinal)
+            if schemeEnd >= 0 then
+                match Uri.TryCreate(value, UriKind.Absolute) with
+                | true, uri ->
+                    let scheme = value.Substring(0, schemeEnd)
+                    let authority = value.Substring(schemeEnd + 3).Split('/')[0]
+                    not (String.IsNullOrWhiteSpace uri.Host)
+                    && uri.AbsolutePath.Length > 1
+                    && not (value.Contains('\\'))
+                    && not (uri.UserInfo.Contains(':'))
+                    && (scheme.Equals("ssh", StringComparison.OrdinalIgnoreCase)
+                        || (scheme.Equals("https", StringComparison.OrdinalIgnoreCase) && not (authority.Contains('@'))))
+                | _ -> false
+            else
+                let colon = value.IndexOf(':')
+                let slash = value.IndexOfAny([| '/'; '\\' |])
+                if colon <= 0 then
+                    false
+                else
+                    let authority = value.Substring(0, colon)
+                    let at = authority.IndexOf('@')
+                    let host = if at < 0 then authority else authority.Substring(at + 1)
+                    host.Length > 1
+                    && (host |> Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '.' || c = '-'))
+                    && colon < value.Length - 1
+                    && (slash < 0 || colon < slash)
+                    && (at < 0 || (at > 0 && at = authority.LastIndexOf('@')))
+                    && not (value.Contains("::", StringComparison.Ordinal))
+                    && not (value.Substring(colon + 1).Contains('@'))
 
     let private validBaseRef (value: string) =
         not (String.IsNullOrWhiteSpace value)
@@ -4733,8 +4747,8 @@ module private Domain =
             || dto.Name.Contains('\\')
         then
             return! Error(InvalidInput "change tracking name must be a safe directory name")
-        if String.IsNullOrWhiteSpace dto.Url then
-            return! Error(InvalidInput "change tracking url must not be empty")
+        if not (validRepositoryUrl dto.Url) then
+            return! Error(InvalidInput "change tracking url must be a valid remote URL without credentials")
         if dto.Branch <> "task/" + taskIdText.ToLowerInvariant() then
             return! Error(InvalidInput "change tracking branch does not match task id")
 
@@ -4745,14 +4759,6 @@ module private Domain =
             if baseline.BaseBranch = "" then Ok None
             elif validBaseRef baseline.BaseBranch then Ok(Some baseline.BaseBranch)
             else Error(InvalidInput "change baseline baseBranch is invalid")
-
-        if baseline.Includes.Length > ChangesRules.maxIncludes then
-            return! Error(InvalidInput $"change baseline includes must not exceed {ChangesRules.maxIncludes}")
-
-        let! includes = baseline.Includes |> List.map (normalizeChangeInclude taskIdText) |> collectResults
-
-        if includes <> baseline.Includes || not (allDistinct includes) then
-            return! Error(InvalidInput "change baseline includes must be normalized and unique")
 
         let! reviewed =
             dto.Reviewed
@@ -4774,7 +4780,7 @@ module private Domain =
                 Name = dto.Name
                 Url = dto.Url
                 Branch = dto.Branch
-                Baseline = ({ Base = baseline.Base; BaseBranch = baseBranch; Includes = includes }: ChangeBaseline)
+                Baseline = ({ Base = baseline.Base; BaseBranch = baseBranch }: ChangeBaseline)
                 Reviewed = reviewed
             }
             : ChangeTracking)
@@ -6058,21 +6064,8 @@ module private Domain =
         if not (isTaskOpen task) then
             return! Error(codedTransition ChangesCodes.invalid "task is not open")
 
-        if String.IsNullOrWhiteSpace request.Repository then
-            return! Error(codedInput ChangesCodes.invalid "repository must not be empty")
-
-        // The URL is persisted and echoed, so it must not carry a credential.
-        let schemeEnd = request.Repository.IndexOf("://", StringComparison.Ordinal)
-        if schemeEnd > 0 then
-            let scheme = request.Repository.Substring(0, schemeEnd)
-            let authority = request.Repository.Substring(schemeEnd + 3).Split([| '/'; '\\' |])[0]
-            let at = authority.LastIndexOf '@'
-            if
-                at >= 0
-                && (authority.Substring(0, at).Contains ':'
-                    || scheme.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-            then
-                return! Error(codedInput ChangesCodes.invalid "repository URL must not contain credentials; use a credential helper")
+        if not (validRepositoryUrl request.Repository) then
+            return! Error(codedInput ChangesCodes.invalid "repository must be a valid remote URL without credentials")
 
         let! baseBranch =
             match request.BaseBranch with
@@ -6085,21 +6078,13 @@ module private Domain =
                         $"baseBranch must be 1..{ChangesRules.maxBaseRefLength} characters without whitespace, control characters or a leading '-'"
                 )
 
-        if request.Includes.Length > ChangesRules.maxIncludes then
-            return! Error(codedInput ChangesCodes.invalidInclude $"at most {ChangesRules.maxIncludes} includes are allowed")
-
-        let! includes = request.Includes |> List.map (normalizeChangeInclude task.Id) |> collectResults
-
-        if not (allDistinct includes) then
-            return! Error(codedInput ChangesCodes.invalidInclude "includes must be unique")
-
-        return ({ request with BaseBranch = baseBranch; Includes = ordinalSorted includes }: ChangeBaselineRequest)
+        return ({ request with BaseBranch = baseBranch }: ChangeBaselineRequest)
     }
 
     let existingBaseline (task: TaskModel) (request: ChangeBaselineRequest) =
         task.ChangeTracking
         |> List.tryFind (fun tracking -> tracking.Url = request.Repository)
-        |> Option.map (fun tracking -> tracking, tracking.Baseline.BaseBranch = request.BaseBranch && tracking.Baseline.Includes = request.Includes)
+        |> Option.map (fun tracking -> tracking, tracking.Baseline.BaseBranch = request.BaseBranch)
 
     // Checks a repository that is not tracked yet; the adapter runs it before cloning.
     let newRepositoryError (task: TaskModel) (name: string) =
@@ -8479,6 +8464,7 @@ let private validateTaskDirectory (taskDirectory: string) : Result<unit, Runtime
                 String.Equals(entryName, "docs", comparison)
                 || String.Equals(entryName, "scripts", comparison)
                 || String.Equals(entryName, "temp", comparison)
+                || String.Equals(entryName, RepositoryLayout.clonesDirectory, comparison)
             )
         else
             match FileKind.isRegularFile entryPath with
@@ -8732,7 +8718,7 @@ let private cleanContained (root: string) (path: string) =
         raise (IOException $"path escapes task directory: {fullPath}")
     fullPath
 
-// Deletes disposable temp content: a link is deleted as an entry and its target is never
+// Deletes disposable content: a link is deleted as an entry and its target is never
 // visited, and ReadOnly is cleared first because Git writes read-only object files.
 let rec private cleanTree (root: string) (path: string) =
     let path = cleanContained root path
@@ -8783,7 +8769,7 @@ let internal cloneName (url: string) : Result<string, RuntimeError> =
         else
             Ok name
 
-let internal clonePath taskDirectory name = Path.Combine(taskDirectory, "temp", "repos", name)
+let internal clonePath taskDirectory name = Path.Combine(taskDirectory, RepositoryLayout.clonesDirectory, name)
 let internal taskClonePath root id name =
     sidecarPath root id |> Result.map (fun (_, directory) -> clonePath directory name)
 
@@ -8894,16 +8880,15 @@ let private decideWithObservation
         | Ok(Clone(normalized, name)) ->
             withChangesObserver (fun active -> asyncResult {
                 let path = clonePath taskDirectory name
-                // A link at temp or temp/repos would redirect the clone and its cleanup outside the task.
+                // A link at the clone parent would redirect allocation and cleanup outside the task.
                 // An entry without an assignment is left over from an interrupted allocation.
                 let cleanup =
                     try
-                        let temp = Path.Combine(taskDirectory, "temp")
-                        for directory in [ temp; Path.GetDirectoryName path ] do
-                            if pathEntryExists directory then
-                                cleanAttributes directory |> ignore
+                        let parent = Path.GetDirectoryName path
+                        if pathEntryExists parent then
+                            cleanAttributes parent |> ignore
                         if pathEntryExists path then
-                            cleanTree temp path
+                            cleanTree parent path
                         Ok()
                     with
                     | :? IOException as error -> Error(codedTransition ChangesCodes.baselineRequired $"cannot remove clone {path}: {error.Message}")
@@ -8916,13 +8901,7 @@ let private decideWithObservation
                     Name = name
                     Url = normalized.Repository
                     Branch = branch
-                    Baseline =
-                        ({
-                            Base = baseCommit
-                            BaseBranch = normalized.BaseBranch
-                            Includes = normalized.Includes
-                        }
-                        : ChangeBaseline)
+                    Baseline = ({ Base = baseCommit; BaseBranch = normalized.BaseBranch }: ChangeBaseline)
                     Reviewed = []
                 }
                 return! decide { Domain.unobserved with Allocation = Some allocation }
@@ -9035,6 +9014,7 @@ let private applyCore profilesDirectory root id expectedRevision command (observ
                         else
                             match! decideWithObservation profiles taskDirectory task command observer with
                             | Error errors -> return Error(decisionFailure errors)
+                            | Ok [] -> return Ok task
                             | Ok events ->
                                 let next = evolve task events
                                 let next = { next with StateRevision = task.StateRevision + 1 }
@@ -9145,6 +9125,7 @@ let internal applyTrustedTask
                                             | Some context ->
                                                 match decideTrustedAt currentProfiles DateTimeOffset.UtcNow context current command with
                                                 | Error errors -> return Error(InvalidInput(errors |> List.map errorMessage |> String.concat "; "))
+                                                | Ok [] -> return Ok current
                                                 | Ok events ->
                                                     let next = evolve current events
                                                     let next = { next with StateRevision = current.StateRevision + 1 }
@@ -9456,11 +9437,7 @@ let private changesProjection
     let baseline = tracking.Baseline
 
     let baselineNode =
-        jsonObject [
-            "base", projectionNode baseline.Base
-            "baseBranch", nullableString baseline.BaseBranch
-            "includes", jsonStrings baseline.Includes
-        ]
+        jsonObject [ "base", projectionNode baseline.Base; "baseBranch", nullableString baseline.BaseBranch ]
 
     let nextOffset: JsonNode =
         if page.Length > 0 && offset + page.Length < total then
@@ -9549,8 +9526,12 @@ let rec private inspectCleanTree root path =
         for entry in Directory.EnumerateFileSystemEntries(path, "*", cleanEntryOptions) do
             inspectCleanTree root entry
 
+let private temporaryDirectories = [ "temp"; RepositoryLayout.clonesDirectory ]
+
 let private validateTaskRoot requireTemporaryAbsent (taskDirectory: string) =
-    let allowed = [ SidecarFileName; RepositoryLayout.docsDirectory; RepositoryLayout.scriptsDirectory; "temp" ]
+    let allowed =
+        [ SidecarFileName; RepositoryLayout.docsDirectory; RepositoryLayout.scriptsDirectory ]
+        @ temporaryDirectories
     let entries = Directory.EnumerateFileSystemEntries(taskDirectory, "*", cleanEntryOptions) |> Seq.toList
     for entry in entries do
         let name = Path.GetFileName entry
@@ -9570,24 +9551,32 @@ let private validateTaskRoot requireTemporaryAbsent (taskDirectory: string) =
     if
         requireTemporaryAbsent
         && entries
-           |> List.exists (fun path -> String.Equals(Path.GetFileName path, "temp", cleanPathComparison))
+           |> List.exists (fun path ->
+               temporaryDirectories
+               |> List.exists (fun name -> String.Equals(Path.GetFileName path, name, cleanPathComparison)))
     then
         raise (IOException "temporary directory remained after cleanup")
 
 let private inspectDurableTask taskDirectory =
     for entry in Directory.EnumerateFileSystemEntries(taskDirectory, "*", cleanEntryOptions) do
-        if not (String.Equals(Path.GetFileName entry, "temp", cleanPathComparison)) then
+        if
+            not (
+                temporaryDirectories
+                |> List.exists (fun name -> String.Equals(Path.GetFileName entry, name, cleanPathComparison))
+            )
+        then
             inspectCleanTree taskDirectory entry
 
 let private deleteTemporary taskDirectory =
-    let temp = Path.Combine(taskDirectory, "temp")
-    if Directory.Exists temp then
-        cleanAttributes temp |> ignore
-        for entry in Directory.EnumerateFileSystemEntries(temp, "*", cleanEntryOptions) do
-            cleanTree temp entry
-    elif File.Exists temp then
-        cleanAttributes temp |> ignore
-        raise (IOException "temporary entry is not a directory")
+    for name in temporaryDirectories do
+        let temp = Path.Combine(taskDirectory, name)
+        if Directory.Exists temp then
+            cleanAttributes temp |> ignore
+            for entry in Directory.EnumerateFileSystemEntries(temp, "*", cleanEntryOptions) do
+                cleanTree temp entry
+        elif File.Exists temp then
+            cleanAttributes temp |> ignore
+            raise (IOException "temporary entry is not a directory")
 
 let cleanTask root requestedTaskId operation : Async<Result<CleanResult, RuntimeError>> = async {
     match sidecarPath root requestedTaskId with
@@ -9641,12 +9630,13 @@ let cleanTask root requestedTaskId operation : Async<Result<CleanResult, Runtime
                                             ArchivePath = None
                                         }
                                 else
-                                    let temp = Path.Combine(taskDirectory, "temp")
-                                    if Directory.Exists temp then
-                                        cleanAttributes temp |> ignore
-                                        if Directory.EnumerateFileSystemEntries(temp, "*", cleanEntryOptions) |> Seq.isEmpty |> not then
-                                            raise (IOException "temporary directory is not empty after cleanup")
-                                        Directory.Delete(temp, false)
+                                    for name in temporaryDirectories do
+                                        let temp = Path.Combine(taskDirectory, name)
+                                        if Directory.Exists temp then
+                                            cleanAttributes temp |> ignore
+                                            if Directory.EnumerateFileSystemEntries(temp, "*", cleanEntryOptions) |> Seq.isEmpty |> not then
+                                                raise (IOException "temporary directory is not empty after cleanup")
+                                            Directory.Delete(temp, false)
                                     validateTaskRoot true taskDirectory
                                     if pathEntryExists destination then
                                         raise (IOException "archive destination already exists")

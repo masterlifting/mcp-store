@@ -467,7 +467,6 @@ module private ChangeArg =
     let status = [ "status"; "--porcelain=v2"; "-z"; "--no-renames"; "--ignore-submodules=none" ]
     let headCommit = [ "rev-parse"; "--verify"; "--quiet"; "--end-of-options"; "HEAD^{commit}" ]
     let untracked = [ "ls-files"; "--others"; "--exclude-standard"; "-z" ]
-    let ignored = [ "ls-files"; "--others"; "--ignored"; "--exclude-standard"; "-z"; "--" ]
     let indexEntries = [ "ls-files"; "-v"; "-z" ]
     let excludeMagic = ":(exclude,literal)"
 
@@ -743,11 +742,6 @@ let private worktreePathspecs (secrets: string list) : Result<string list, Runti
     else
         Ok("." :: excludes)
 
-let private rejectSecretIncludes (includes: string list) : Result<unit, RuntimeError> =
-    match includes |> List.tryFind ChangePaths.secretLike with
-    | Some path -> fail Code.ambiguous $"'{path}' is a secret-like include"
-    | None -> Ok()
-
 let private headCommit (repository: Repository) : Async<Result<string option, RuntimeError>> = asyncResult {
     let! outcome = git repository ChangeArg.headCommit [||]
     let oid = trimmed outcome.Output
@@ -762,17 +756,7 @@ let private headCommit (repository: Repository) : Async<Result<string option, Ru
         return Some oid
 }
 
-let private ignoredIncludes (repository: Repository) (includes: string list) : Async<Result<string list, RuntimeError>> = asyncResult {
-    let! outputs =
-        batches includes |> traverse (fun batch -> run repository (ChangeArg.ignored @ batch) [||])
-    let! tokens = outputs |> List.map strictTokens |> collectResults
-    return List.concat tokens
-}
-
 let private safeChangePath (path: string) = validRelativePath path && ChangePaths.safe path
-
-// Discovered runtime state stays out unless a path was explicitly included.
-let private inScope (includes: Set<string>) (path: string) = includes.Contains path || not (ChangePaths.runtimeState path)
 
 let private unsafeDiscovered (paths: string list) = paths |> List.tryFind (fun path -> not (safeChangePath path))
 
@@ -784,9 +768,7 @@ let private exceedsBound (code: string) (bound: int) (what: string) (paths: stri
 
 let private observeChanges (repository: Repository) (baseline: ChangeBaseline) : Async<Result<ChangeObservation, RuntimeError>> = asyncResult {
     let baseOid = baseline.Base
-    let includes = Set.ofList baseline.Includes
     let! head = headCommit repository
-    do! rejectSecretIncludes baseline.Includes
     let! secrets = trackedSecrets repository
     let! pathspecs = worktreePathspecs secrets
 
@@ -813,9 +795,7 @@ let private observeChanges (repository: Repository) (baseline: ChangeBaseline) :
     let! headChangedTracked = worktreeDiff [ head |> Option.defaultValue baseOid ]
     let! untrackedOutput = run repository ChangeArg.untracked [||]
     let! untracked = strictTokens untrackedOutput
-    let! ignored = ignoredIncludes repository baseline.Includes
-    // Untracked and explicitly included ignored files differ from the index and from HEAD by existing.
-    let created = untracked @ ignored
+    let created = untracked
     let stagedSet = Set.ofList staged
     let committedSet = Set.ofList committed
     let unstagedSet = Set.ofList (unstagedTracked @ created)
@@ -823,9 +803,26 @@ let private observeChanges (repository: Repository) (baseline: ChangeBaseline) :
 
     let discovered =
         Set.unionMany [ Set.ofList worktree; stagedSet; committedSet; unstagedSet; headChangedSet ]
-        |> Set.filter (inScope includes)
+        |> Set.filter (ChangePaths.runtimeState >> not)
         |> Set.toList
 
+    let! ignored = asyncResult {
+        if discovered.IsEmpty then
+            return Set.empty
+        else
+            let input = Encoding.UTF8.GetBytes(String.concat "\000" discovered + "\000")
+            let! outcome = gitWith Arg.common repository [ "check-ignore"; "--no-index"; "--stdin"; "-z" ] input
+            if outcome.Truncated then
+                return! fail Code.outputTooLarge "git check-ignore produced more output than the bound allows"
+            elif outcome.ExitCode = 1 then
+                return Set.empty
+            elif outcome.ExitCode <> 0 then
+                return! fail Code.failed $"git check-ignore exited {outcome.ExitCode}: {outcome.Diagnostics}"
+            else
+                let! paths = strictTokens outcome.Output
+                return Set.ofList paths
+    }
+    let discovered = discovered |> List.filter (ignored.Contains >> not)
     let excluded, candidates = discovered |> List.partition ChangePaths.secretLike
 
     do! exceedsBound ChangesCodes.inventoryTooLarge ChangesRules.maxInventory "the change inventory" candidates
@@ -836,8 +833,7 @@ let private observeChanges (repository: Repository) (baseline: ChangeBaseline) :
         let! statusOutput =
             runWith Arg.common repository (ChangeArg.status @ [ "--untracked-files=no"; "--" ] @ pathspecs) [||]
         let! status = parseStatus statusOutput
-        do! rejectStatusProblems status (candidates @ baseline.Includes |> List.distinct)
-        let! _ = inspectFiles repository baseline.Includes
+        do! rejectStatusProblems status candidates
         let! identities = identifyFiles repository candidates
         let! indexed = indexIdentities repository candidates
         let! committedIds = headIdentities repository head candidates
@@ -882,12 +878,10 @@ let observer (root: string) : PathObserver =
         Identify = fun paths -> inRepository (fun repository -> identifyPaths repository paths)
         Allocate =
             fun path request branch -> asyncResult {
-                do! rejectSecretIncludes request.Includes
                 let! baseCommit = async {
                     let! outcome = cloneRepository request.Repository path branch request.BaseBranch
                     return changeBoundary outcome
                 }
-                let! _ = inChanges path (fun repository -> identifyFiles repository request.Includes)
                 return baseCommit
             }
         ObserveChanges = fun path baseline -> inChanges path (fun repository -> observeChanges repository baseline)

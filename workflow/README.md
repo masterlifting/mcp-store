@@ -49,14 +49,18 @@ assigned repository has no such field. Before changing producer versions, finish
 that would be incompatible with the selected producer. Workflow does not
 migrate task records or restore previous revisions during a producer rollback.
 
-The task root permits only four entries: a regular `runtime.json` file and
-optional `docs/`, `scripts/`, and `temp/` directories. Their nested contents
+Workflow 14.0.0 rejects incompatible 13.x task records without migration. Before
+activating 14.0.0, complete or archive every active 13.x task with 13.x.
+
+The task root permits only five entries: a regular `runtime.json` file and
+optional `docs/`, `scripts/`, `temp/`, and `.src/` directories. Their nested contents
 are opaque to ordinary task operations.
 
 - `scripts/` holds all task-authored script sources, including one-off sources.
 - `docs/` holds durable supporting material and evidence, not authoritative
   contract.
 - `temp/` is a disposable execution workspace for results.
+- `.src/` holds the task's repository clones, removed by `task_clean`.
 
 Workflow does not run or classify scripts. `task_clean` removes temporary
 content or moves a completed task directory to the archive; see
@@ -73,7 +77,10 @@ behavior is unqualified and not claimed verified.
 
 Workflow coordinates participating processes with a task-specific named OS
 mutex. Mutations validate the expected `stateRevision` before applying; stale or
-rejected operations persist nothing. Sidecar writes use a same-directory
+rejected operations persist nothing. A successful apply with no final events
+returns the unchanged task without incrementing `stateRevision` or writing the
+sidecar; an apply with events persists the result and increments `stateRevision`
+once. Sidecar writes use a same-directory
 temporary file, flush it, then replace or move it into place. These mechanisms
 do not protect against hostile external filesystem writers or authorize edits
 outside Workflow operations.
@@ -467,49 +474,46 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
 `task_apply` commands. Operator procedure:
 [Verification.md](docs/Verification.md#change-tracking-disposable-only).
 
-- `establish-change-baseline {repository, baseBranch?, includes?}` assigns one
-  repository to an open task. `repository` is a Git URL or local path of 1–2048
-  characters. Workflow clones it in full into
-  `.tasks/<ID>/temp/repos/<name>/`, where `<name>` is the last URL segment
+- `establish-change-baseline {repository, baseBranch?}` assigns one
+  repository to an open task. `repository` is a remote HTTPS, SSH, or scp-form URL of 1–2048
+  characters. The scp form is `[user@]host:path`: the optional nonempty user
+  contains no colon, slash, backslash or `@`; the host has at least two ASCII
+  letters, digits, dots or hyphens; and the nonempty path does not start with
+  `:` or contain `@` or `::`. The value contains no `://`, whitespace or
+  control characters. Workflow clones it in full into
+  `.tasks/<ID>/.src/<name>/`, where `<name>` is the last URL segment
   without `.git`, and creates the branch `task/<lower-case ID>` from
   `origin/<baseBranch>`, or from `origin/HEAD` without `baseBranch`. That
   commit is the stored `base`. The checkout the request came from is never read
   or changed. Git runs non-interactively (`GIT_TERMINAL_PROMPT=0`), so a private
   remote needs a configured credential helper. The URL is persisted and
-  returned, so an `http(s)` URL with user information or any URL with a
+  returned, so an HTTPS URL with user information or any URL with a
   password fails with `CHANGES_INVALID`. The clone has a 10-minute
   deadline and does not clone submodules. `baseBranch` is a literal branch name
   of 1–256 characters without whitespace, control characters or a leading `-`;
   one that is not a branch of the remote fails with `CHANGES_INVALID_BASE_REF`.
   The persisted `changeTracking` entry holds `name`, `url`, `branch`, the
-  `baseline` (`base`, `baseBranch`, `includes`) and `reviewed`; the clone path
+  `baseline` (`base`, `baseBranch`) and `reviewed`; the clone path
   is derived from the task and the name and is never persisted.
 - A task tracks at most 16 repositories (`CHANGES_LIMIT`). A different URL with
   a name already assigned, compared without letter case, fails with
   `CHANGES_BASELINE_EXISTS` before any clone.
   Repeating the request for an assigned URL changes nothing; the same URL with
-  different `baseBranch` or `includes` fails with `CHANGES_BASELINE_EXISTS`, and
+  different `baseBranch` fails with `CHANGES_BASELINE_EXISTS`, and
   an assigned clone that is missing fails with `CHANGES_BASELINE_REQUIRED`
   naming its path. There is no baseline reset. An unassigned entry at the clone
   path is left over from an interrupted allocation and is deleted before the
-  clone; a link at `temp` or `temp/repos` fails closed, so neither the clone nor
+  clone; a link at `.src` fails closed, so neither the clone nor
   that cleanup can reach outside the task. `task_preview` checks the request
   without cloning or deleting anything.
-- `includes` is at most 32 unique literal repository-relative file paths,
-  following the checklist path grammar plus the platform-alias and secret-name
-  rules (no directories, wildcards, `:`, trailing dot or space, reserved device
-  names or 8.3 short names). It is the only way to add a Git-ignored file or a
-  `.tasks` file, which must lie under this task's `.tasks/<ID>/docs` or
-  `.tasks/<ID>/scripts` in the clone. Discovered `.tasks` runtime state is
-  otherwise never part of the inventory. Includes are stored with the baseline
-  and cannot be extended later.
+- `.tasks` runtime state is never part of the inventory.
 - `task_changes {projectRoot, taskId, repository, scope, view?, offset?, limit?}`
   is read-only. `repository` is the assigned name (1–255 characters); an unknown
   name fails with `CHANGES_BASELINE_REQUIRED`. `scope` is an evidence-kind
   identifier such as `review`. `view` is `remaining` (default) or `all`. Paging
   defaults to offset 0 and limit 25 with limits 1–100. It returns `repository`
-  (`name`, `url`, `branch`, `path`), `baseline` (`base`, `baseBranch`,
-  `includes`), `counts` (`total`, `reviewed`, `new`, `changed`, `removed`,
+  (`name`, `url`, `branch`, `path`), `baseline` (`base`, `baseBranch`),
+  `counts` (`total`, `reviewed`, `new`, `changed`, `removed`,
   `remaining`, `divergent`, `excluded`), `inventoryFingerprint`, up to 50
   `excluded` names, `items`, `total`, `offset`, `limit` and `nextOffset`,
   together with `stateRevision`. Each repository has its own inventory, review
@@ -517,7 +521,9 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
 - The inventory is the union of paths that differ from the base in the working
   tree, the index, the commits between base and `HEAD`, the working tree against
   the index and the working tree against `HEAD`, plus untracked non-ignored
-  files and ignored includes. Renames are reported as a deletion and an
+  files. Git ignore rules remove matching paths even when tracked, using
+  repository `.gitignore` files, `.git/info/exclude`, and `core.excludesFile`.
+  Renames are reported as a deletion and an
   addition. It holds at most 1000 paths (`CHANGES_INVENTORY_TOO_LARGE`). Each
   item has `path`, `contentId` (the working-tree identity), `indexId` (the
   staged identity, `absent` when the index holds no entry), `state`,
@@ -595,20 +601,20 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
   staged revision followed by a different working-tree edit, an unstaged
   deletion, and a path removed from the index but still present on disk. It is
   `false` when the two are equal, including a staged deletion whose file is
-  gone. The relation flags (`changes`) do not decide it. An untracked path and an
-  explicitly included ignored path have no index entry and no `HEAD` entry
-  (`indexId` is `absent`); they are never `divergent`, because there is no
-  index entry to disagree with, and a commit of the index does not include them.
-  A consumer recognises that state from `indexId` being `absent` while
-  `contentId` is not, and must stage the path (for an ignored include, force-add
-  it) before it counts as a deliverable.
+  gone. The relation flags (`changes`) do not decide it. An untracked path has
+  no index entry and no `HEAD` entry (`indexId` is `absent`); it is never
+  `divergent`, because there is no index entry to disagree with, and a commit of
+  the index does not include it. A consumer recognises that state from `indexId`
+  being `absent` while `contentId` is not, and must stage the path before it
+  counts as a deliverable. A path that matches an ignore rule is never listed,
+  tracked or not; a deliverable that matches one must be un-ignored first.
 - Final delivery sequence. Reviewing the working tree is not a statement about
   the revision that is delivered. A consumer that delivers Git content uses
   this sequence in each clone, which reuses only `task_changes`, `record-review`
   and Git:
   1. Make every intended deliverable tracked: stage the files, and for an
-     untracked or ignored path stage it explicitly (`indexId` is `absent` until
-     then). A path that is not staged is not part of the next commit.
+     untracked path stage it explicitly (`indexId` is `absent` until then). A
+     path that is not staged is not part of the next commit.
   2. Review the working tree and record each `contentId` with `record-review`.
   3. Refresh with `task_changes` (view `remaining`). A `divergent` path means the
      index differs from the working tree: stage the reviewed bytes and refresh
@@ -656,16 +662,15 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
   suffix and substring, names such as `secretary.ts` or `keyboard.key` are
   excluded too; the list above is a summary, and `ChangePaths.secretLike` is the
   rule. Content is never scanned. A matching discovered path is never read,
-  hashed or recorded and appears by name in `excluded`; an include that names
-  one fails with `CHANGES_INVALID_INCLUDE`, and a persisted path that does is
-  rejected. Tracked secret-like names are taken from the index before Git
+  hashed or recorded and appears by name in `excluded`; a persisted path that
+  matches is rejected. Tracked secret-like names are taken from the index before Git
   inspects any working-tree content and are excluded from the working-tree diffs
   and status by pathspec. A tracked secret-like file that changed only in the
   working tree is therefore not reported, and the name appears in `excluded` only
   when the index, a commit or an untracked listing reports it. More tracked
   secret-like paths than fit one command line fail with `CHANGES_AMBIGUOUS`.
 - A submodule (gitlink) change, an unmerged or intent-to-add entry, a link
-  (symbolic link or junction) as a discovered or included file, a directory
+  (symbolic link or junction) as a discovered file, a directory
   where a file is expected, an unsafe path or a path that is not valid UTF-8
   fails closed with `CHANGES_AMBIGUOUS`. Any assume-unchanged or skip-worktree
   index entry anywhere in the repository (including a sparse checkout) does too,
@@ -674,7 +679,7 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
   other Git failures, including a failed clone, report
   `CHANGES_GIT_UNAVAILABLE`, `CHANGES_GIT_FAILED`, `CHANGES_GIT_TIMEOUT`
   (observations have a 90-second deadline) and `CHANGES_OUTPUT_TOO_LARGE`.
-  `CHANGES_INVALID_BASE_REF`, `CHANGES_INVALID_INCLUDE`, `CHANGES_INVALID`,
+  `CHANGES_INVALID_BASE_REF`, `CHANGES_INVALID`,
   `CHANGES_LIMIT` and `CHANGES_OBSERVER_UNAVAILABLE` complete the
   set. A rejected call persists nothing; a failed clone can leave an unassigned
   directory, which the next request for that name deletes.
