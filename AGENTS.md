@@ -28,8 +28,8 @@ schemas, without migrations or compatibility aliases.
 
 ## Validation
 
-Select checks for the affected surfaces. For cross-component or release changes,
-qualify all affected release participants, using the canonical
+For .NET release qualification, use the following checks for all enrolled
+participants, following the canonical
 [roster](infrastructure/release/Participants.json) and
 [verification requirements](docs/release/Requirements.md#8-verification-gates-and-support-boundaries).
 
@@ -38,8 +38,8 @@ qualify all affected release participants, using the canonical
   pinned Fantomas and `.editorconfig`, but checks only the requested project or file.
 - Release builds: build `dotnet/Dotnet.fsproj`, `workflow/Workflow.fsproj`,
   `vm/Vm.fsproj`, `infrastructure/resolver/Resolver.fsproj` and
-  `infrastructure/release/Release.fsproj` in Release as applicable.
-- Package qualification, from the root, for each affected participant directory
+  `infrastructure/release/Release.fsproj` in Release.
+- Package qualification, from the root, for each participant directory
   (`dotnet`, `workflow`, `vm`, `infrastructure/resolver`): run
   `dotnet fsi <component>/release/Build.fsx`, then
   `dotnet fsi <component>/release/Pin.fsx`, then
