@@ -159,7 +159,8 @@ Each target `#load` directive forms a submission containing all its path
 arguments. Loaded files are checked in submission order, with dependencies
 ordered within each submission, followed by the target. A file that F#
 Interactive would evaluate in more than one submission yields `inconclusive`
-and identifies the repeated workspace-relative file. When reusable scripts
+and identifies the repeated file as `<file>` in the reason below, using a
+workspace-relative path with forward slashes. When reusable scripts
 share a transitive dependency, load them in one directive in dependency order,
 for example `#load "Producer.fsx" "Consumer.fsx"`. Keep each reusable script's
 own direct `#load` dependencies; separate entrypoint directives can create

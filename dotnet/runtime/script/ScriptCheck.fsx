@@ -3,7 +3,8 @@
 // Inconclusive reasons: invalid-input, outside-workspace, missing-file, invalid-file, reparse-point, source-limit, graph-limit,
 // load-cycle, repeated-load, unsupported-load, reference-directive, include-directive, unsupported-directive, editing-conditional,
 // sdk-reference, invalid-options, diagnostic-limit, module-name-conflict, io-error; checked results have null reason.
-// repeated-load carries a workspace-relative file after a colon.
+// repeated-load:<workspace-relative path> names a file F# Interactive would evaluate in more than one submission, using forward slashes.
+// Each target #load directive forms one submission with all its path arguments; load reusable scripts sharing a dependency in one directive.
 // Bounds: 128 files, depth 32, 256 load edges, 1 MiB per file, 4 MiB total, 4096 diagnostics, 4096 message characters,
 // 16 MiB serialized result; a larger checked result becomes inconclusive diagnostic-limit.
 // Exit codes: 0 checked without errors, 1 checked with errors, 3 inconclusive, 2 if no result can be written.

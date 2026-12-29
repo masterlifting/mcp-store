@@ -22,12 +22,13 @@ Keep declarative files aligned with current implementation and contracts. Remove
 
 ## Validation
 
-- The repository carries no automated behavioral test suite; the sole approved automated behavioral check is the packaged Resolver smoke (`infrastructure/resolver/tests/distribution/Smoke.fsx`). Do not add automated tests, test projects, test frameworks or test-only CI phases without explicit, specific approval for each addition.
+- The repository carries no automated behavioral test suite. Approved behavioral checks are the packaged Resolver smoke (`infrastructure/resolver/tests/distribution/Smoke.fsx`, automated in release preparation) and the manual Dotnet script-analysis regression (`dotnet/tests/script/Run.fsx`). Do not add automated tests, test projects, test frameworks or test-only CI phases without explicit, specific approval for each addition.
 - Release builds: build `dotnet/Dotnet.fsproj`, `workflow/Workflow.fsproj`, `vm/Vm.fsproj`, and `infrastructure/resolver/Resolver.fsproj` in Release.
 - For each component directory (`dotnet`, `workflow`, `vm`, `infrastructure/resolver`), run these commands in order from the repository root, replacing `<component>` with that directory: `dotnet fsi <component>/release/Build.fsx`, `dotnet fsi <component>/release/Pin.fsx`, then `dotnet fsi <component>/tests/distribution/Run.fsx`.
 - The package gates only read the freshly built and pinned `dist` (build and pin first; gates never build or regenerate). Release preparation runs build, pin and gate in order per component; they verify archive, manifest, pin and byte contracts and are not behavioral suites.
 - Release tooling: `pwsh infrastructure/release/Check.ps1 -Components '["dotnet","workflow","vm","resolver"]'` and `pwsh infrastructure/release/Typecheck.ps1`.
 - Manual smoke: extract each MCP distribution and start it through the Resolver contract by hand; this is not automated.
+- Dotnet script-analysis regression: after the Release build of `dotnet/Dotnet.fsproj`, run `dotnet fsi dotnet/tests/script/Run.fsx` from the repository root. It is manual and is not part of CI or the package gates.
 - Telegram: lint and format checks only (see below).
 
 ## Telegram package
