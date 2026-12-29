@@ -58,10 +58,11 @@ host/runtime prerequisite is independent of project SDK selection. Runtime
 version is not a manifest field. Supply the required typed launch inputs
 through the Resolver; no consumer-specific paths are authored by the producer.
 
-Consumers own pin selection, integration, workspace configuration, installation
-coordination, repair, update and stdio acceptance. Store neither changes a
-consumer repository nor provisions its agents. Consumers must qualify their
-own checkout-independent runtime and acceptance path.
+Consumers own pin selection and updates, integration, workspace configuration,
+and decisions to request installation or repair. Resolver owns the actual
+installation, cache verification, repair, retention and launch operations.
+Consumers qualify their own checkout-independent runtime and stdio acceptance.
+Store neither changes consumer repositories nor provisions their agents.
 
 ## Partial publication and recovery
 
