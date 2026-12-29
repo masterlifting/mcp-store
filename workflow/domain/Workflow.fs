@@ -6127,24 +6127,6 @@ module private Domain =
                     | Some allocation -> Ok allocation
                     | None -> Error changesObserverRequired
                 do! newRepositoryError task allocation.Name |> Option.map Error |> Option.defaultValue (Ok())
-                if
-                    allocation.Url <> normalized.Repository
-                    || allocation.Baseline.BaseBranch <> normalized.BaseBranch
-                    || allocation.Baseline.Includes <> normalized.Includes
-                then
-                    return! Error(codedTransition ChangesCodes.stale "the captured baseline does not match the request")
-                if
-                    String.IsNullOrWhiteSpace allocation.Name
-                    || allocation.Name = "."
-                    || allocation.Name = ".."
-                    || allocation.Name.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0
-                    || allocation.Name.Contains('/')
-                    || allocation.Name.Contains('\\')
-                    || allocation.Branch <> "task/" + task.Id.ToLowerInvariant()
-                    || not (commitIdRegex.IsMatch allocation.Baseline.Base)
-                    || not allocation.Reviewed.IsEmpty
-                then
-                    return! Error(codedTransition ChangesCodes.invalid "the captured baseline is not valid")
                 return [ ChangeBaselineEstablished allocation ]
         }
         |> Result.mapError List.singleton
@@ -8808,7 +8790,8 @@ let internal taskClonePath root id name =
 // Adapter-side repository facts. Identify returns current identities of declared paths.
 type internal PathObserver = {
     Identify: string list -> Async<Result<FileIdentity list, RuntimeError>>
-    Allocate: string -> ChangeBaselineRequest -> string -> Async<Result<ChangeTracking, RuntimeError>>
+    // Clones into the path on the branch and returns the base commit.
+    Allocate: string -> ChangeBaselineRequest -> string -> Async<Result<string, RuntimeError>>
     ObserveChanges: string -> ChangeBaseline -> Async<Result<ChangeObservation, RuntimeError>>
 }
 
@@ -8927,7 +8910,21 @@ let private decideWithObservation
                     | :? UnauthorizedAccessException as error ->
                         Error(codedTransition ChangesCodes.baselineRequired $"cannot remove clone {path}: {error.Message}")
                 do! cleanup |> Result.mapError List.singleton
-                let! allocation = lifted (active.Allocate path normalized task.Id)
+                let branch = "task/" + task.Id.ToLowerInvariant()
+                let! baseCommit = lifted (active.Allocate path normalized branch)
+                let allocation: ChangeTracking = {
+                    Name = name
+                    Url = normalized.Repository
+                    Branch = branch
+                    Baseline =
+                        ({
+                            Base = baseCommit
+                            BaseBranch = normalized.BaseBranch
+                            Includes = normalized.Includes
+                        }
+                        : ChangeBaseline)
+                    Reviewed = []
+                }
                 return! decide { Domain.unobserved with Allocation = Some allocation }
             })
     | RecordReview submission when

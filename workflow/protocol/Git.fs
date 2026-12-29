@@ -465,7 +465,6 @@ module private ChangeArg =
     ]
 
     let status = [ "status"; "--porcelain=v2"; "-z"; "--no-renames"; "--ignore-submodules=none" ]
-    let emptyTree = [ "hash-object"; "-t"; "tree"; "--stdin" ]
     let headCommit = [ "rev-parse"; "--verify"; "--quiet"; "--end-of-options"; "HEAD^{commit}" ]
     let untracked = [ "ls-files"; "--others"; "--exclude-standard"; "-z" ]
     let ignored = [ "ls-files"; "--others"; "--ignored"; "--exclude-standard"; "-z"; "--" ]
@@ -474,24 +473,17 @@ module private ChangeArg =
 
 let private objectIdPattern = Regex("^([0-9a-f]{40}|[0-9a-f]{64})$", RegexOptions.CultureInvariant)
 
-type RepositoryClone = {
-    Url: string
-    ClonePath: string
-    Branch: string
-    BaseCommit: string
-    BaseBranch: string option
-}
-
 let private invalidBaseRef (message: string) : Result<'a, RuntimeError> = Error(codedInput ChangesCodes.invalidBaseRef message)
 
-let cloneRepository (url: string) (clonePath: string) (taskId: string) (baseBranch: string option) : Async<Result<RepositoryClone, RuntimeError>> = asyncResult {
+// Returns the base commit the new branch starts from.
+let cloneRepository (url: string) (clonePath: string) (branch: string) (baseBranch: string option) : Async<Result<string, RuntimeError>> = asyncResult {
     if
         String.IsNullOrWhiteSpace url
         || String.IsNullOrWhiteSpace clonePath
         || not (Path.IsPathFullyQualified clonePath)
-        || String.IsNullOrWhiteSpace taskId
+        || String.IsNullOrWhiteSpace branch
     then
-        return! fail Code.ambiguous "clone requires a URL, an absolute path, and a task ID"
+        return! fail Code.ambiguous "clone requires a URL, an absolute path, and a branch"
 
     let! path, parent =
         try
@@ -541,7 +533,6 @@ let cloneRepository (url: string) (clonePath: string) (taskId: string) (baseBran
         return! fail Code.failed $"git clone exited {outcome.ExitCode}"
 
     let! repository = openRepositoryWithin path None
-    let branch = "task/" + taskId.ToLowerInvariant()
     let! _ = run repository [ "check-ref-format"; "refs/heads/" + branch ] [||]
     let! reference = asyncResult {
         match baseBranch with
@@ -563,13 +554,7 @@ let cloneRepository (url: string) (clonePath: string) (taskId: string) (baseBran
         return! invalidBaseRef $"base branch {reference} does not resolve to a commit"
 
     let! _ = run repository [ "switch"; "--no-track"; "-c"; branch; baseCommit ] [||]
-    return {
-        Url = url
-        ClonePath = path
-        Branch = branch
-        BaseCommit = baseCommit
-        BaseBranch = baseBranch
-    }
+    return baseCommit
 }
 
 let private gitlinkMode = "160000"
@@ -777,16 +762,6 @@ let private headCommit (repository: Repository) : Async<Result<string option, Ru
         return Some oid
 }
 
-// The empty tree is computed, never written, so an unborn repository is not modified.
-let private emptyTreeId (repository: Repository) : Async<Result<string, RuntimeError>> = asyncResult {
-    let! oid = hashObject repository ChangeArg.emptyTree [||]
-
-    if objectIdPattern.IsMatch oid then
-        return oid
-    else
-        return! fail Code.failed "git returned an unexpected empty tree object id"
-}
-
 let private ignoredIncludes (repository: Repository) (includes: string list) : Async<Result<string list, RuntimeError>> = asyncResult {
     let! outputs =
         batches includes |> traverse (fun batch -> run repository (ChangeArg.ignored @ batch) [||])
@@ -906,27 +881,14 @@ let observer (root: string) : PathObserver =
     {
         Identify = fun paths -> inRepository (fun repository -> identifyPaths repository paths)
         Allocate =
-            fun path request taskId -> asyncResult {
-                let! name = cloneName request.Repository
+            fun path request branch -> asyncResult {
                 do! rejectSecretIncludes request.Includes
-                let! clone = async {
-                    let! outcome = cloneRepository request.Repository path taskId request.BaseBranch
+                let! baseCommit = async {
+                    let! outcome = cloneRepository request.Repository path branch request.BaseBranch
                     return changeBoundary outcome
                 }
                 let! _ = inChanges path (fun repository -> identifyFiles repository request.Includes)
-                return
-                    ({
-                        Name = name
-                        Url = request.Repository
-                        Branch = clone.Branch
-                        Baseline = {
-                            Base = clone.BaseCommit
-                            BaseBranch = request.BaseBranch
-                            Includes = request.Includes
-                        }
-                        Reviewed = []
-                    }
-                    : ChangeTracking)
+                return baseCommit
             }
         ObserveChanges = fun path baseline -> inChanges path (fun repository -> observeChanges repository baseline)
     }

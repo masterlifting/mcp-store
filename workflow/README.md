@@ -693,11 +693,10 @@ number of repositories and review scopes, not inventory paths. Measured figures 
 **Limitations.** Only tasks that assign a repository use Git; an ordinary or
 read-only task, including one outside a repository, allocates nothing. A full
 clone costs the network transfer and disk space of the whole repository.
-Archival deletes `temp`, clones included, even when a clone has uncommitted or
-unpublished work; publish what must survive before archiving. Files a tool
-writes outside `.tasks/<ID>/temp` (the shared OS temporary directory or an
-explicit external path) are never scanned or deleted, so a consumer points
-`TEMP`, `TMP` and `TMPDIR` at the task's `temp` directory. Identities hash working-tree
+Archival deletes clones with uncommitted or unpublished work, so publish what
+must survive first; the deletion boundary is in [Cleaner.md](docs/Cleaner.md).
+A consumer points `TEMP`, `TMP` and `TMPDIR` at the task's `temp` directory,
+because files outside it are never deleted. Identities hash working-tree
 bytes with Git filters disabled, so they describe the bytes Workflow read; the
 Git commands that decide which paths changed still run under the repository's
 own configuration, so repository-configured clean filters and attributes remain

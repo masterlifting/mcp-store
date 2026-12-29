@@ -599,10 +599,8 @@ remain unchanged.
 9. Non-Git and ordinary tasks. In a root that is not a repository, create,
    start, complete, read and clean an ordinary task without assigning a
    repository: all succeed, no `temp/repos` exists and the sidecar has no
-   `changeTracking`. Archival of a task with clones deletes `temp`, including
-   read-only Git object files, and deletes a junction or symbolic link inside
-   `temp` as an entry while its outside target survives; a link inside `docs/`
-   makes archival fail closed and leaves the task in place.
+   `changeTracking`. Archival of a task with clones follows the
+   [cleanup qualification](Cleaner.md#manual-qualification).
 10. Persisted-state rejection. On disposable copies, tamper with
     `changeTracking`: an object instead of an array, an unknown key, a non-oid
     `base`, an invalid `baseBranch`, duplicate names, more than 16 entries,
