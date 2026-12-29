@@ -367,6 +367,7 @@ because it has no owner identity to differ from.
 
 A checklist records WorkItem-local criteria frozen before work starts, per
 mandate. It is evidence of submitted results, not proof that the work is correct.
+Criterion files are paths in the project root, never in a task clone.
 Operator procedure:
 [Verification.md](docs/Verification.md#frozen-checklists-disposable-only).
 
@@ -474,7 +475,9 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
   `origin/<baseBranch>`, or from `origin/HEAD` without `baseBranch`. That
   commit is the stored `base`. The checkout the request came from is never read
   or changed. Git runs non-interactively (`GIT_TERMINAL_PROMPT=0`), so a private
-  remote needs a configured credential helper; the clone has a 10-minute
+  remote needs a configured credential helper. The URL is persisted and
+  returned, so an `http(s)` URL with user information or any URL with a
+  password fails with `CHANGES_INVALID`. The clone has a 10-minute
   deadline and does not clone submodules. `baseBranch` is a literal branch name
   of 1–256 characters without whitespace, control characters or a leading `-`;
   one that is not a branch of the remote fails with `CHANGES_INVALID_BASE_REF`.
@@ -482,7 +485,8 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
   `baseline` (`base`, `baseBranch`, `includes`) and `reviewed`; the clone path
   is derived from the task and the name and is never persisted.
 - A task tracks at most 16 repositories (`CHANGES_LIMIT`). A different URL with
-  a name already assigned fails with `CHANGES_BASELINE_EXISTS` before any clone.
+  a name already assigned, compared without letter case, fails with
+  `CHANGES_BASELINE_EXISTS` before any clone.
   Repeating the request for an assigned URL changes nothing; the same URL with
   different `baseBranch` or `includes` fails with `CHANGES_BASELINE_EXISTS`, and
   an assigned clone that is missing fails with `CHANGES_BASELINE_REQUIRED`

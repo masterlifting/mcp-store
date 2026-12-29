@@ -440,11 +440,13 @@ remain unchanged.
    `baseBranch` or `includes`: `CHANGES_BASELINE_EXISTS`. Delete the clone and
    repeat: `CHANGES_BASELINE_REQUIRED` naming the clone path.
 2. Baseline requests. Reject, each on a fresh task without persistence or a new
-   directory: a `baseBranch` that is not a branch of the remote, is blank, is
-   over 256 characters, has whitespace or a leading `-`
-   (`CHANGES_INVALID_BASE_REF`); a `repository` over 2048 characters
-   (`INVALID_INPUT`); a second URL whose last segment gives an assigned name
-   (`a/lib` and `b/lib.git`, `CHANGES_BASELINE_EXISTS`); a seventeenth
+   directory: a `baseBranch` that is not a branch of the remote, has
+   whitespace or a leading `-` (`CHANGES_INVALID_BASE_REF`); a blank or
+   over-256-character `baseBranch` and a `repository` over 2048 characters
+   (`INVALID_INPUT`); an `https` URL with user information or any URL with a
+   password (`CHANGES_INVALID`); a second URL whose last segment gives an
+   assigned name in any letter case (`a/lib` and `b/Lib.git`,
+   `CHANGES_BASELINE_EXISTS`, the first clone untouched); a seventeenth
    repository (`CHANGES_LIMIT`); a directory, wildcard, rooted, `..`, `.git`,
    `:`-bearing, alias (trailing dot, device name, `NAME~1`), secret-like, other
    task's `.tasks` or duplicate include, or more than 32 includes

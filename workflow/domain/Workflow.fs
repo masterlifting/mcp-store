@@ -4921,7 +4921,7 @@ module private Domain =
         let! changeTracking = dto.ChangeTracking |> List.map (changeTrackingFromDto id) |> collectResults
         if
             changeTracking.Length > ChangesRules.maxRepositories
-            || not (allDistinct (changeTracking |> List.map _.Name))
+            || not (allDistinct (changeTracking |> List.map _.Name.ToUpperInvariant()))
         then
             return! Error(InvalidInput $"change tracking names must be unique and at most {ChangesRules.maxRepositories}")
         if acceptanceCriteria.IsEmpty then
@@ -6061,6 +6061,19 @@ module private Domain =
         if String.IsNullOrWhiteSpace request.Repository then
             return! Error(codedInput ChangesCodes.invalid "repository must not be empty")
 
+        // The URL is persisted and echoed, so it must not carry a credential.
+        let schemeEnd = request.Repository.IndexOf("://", StringComparison.Ordinal)
+        if schemeEnd > 0 then
+            let scheme = request.Repository.Substring(0, schemeEnd)
+            let authority = request.Repository.Substring(schemeEnd + 3).Split([| '/'; '\\' |])[0]
+            let at = authority.LastIndexOf '@'
+            if
+                at >= 0
+                && (authority.Substring(0, at).Contains ':'
+                    || scheme.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            then
+                return! Error(codedInput ChangesCodes.invalid "repository URL must not contain credentials; use a credential helper")
+
         let! baseBranch =
             match request.BaseBranch with
             | None -> Ok None
@@ -6090,7 +6103,11 @@ module private Domain =
 
     // Checks a repository that is not tracked yet; the adapter runs it before cloning.
     let newRepositoryError (task: TaskModel) (name: string) =
-        if task.ChangeTracking |> List.exists (fun entry -> entry.Name = name) then
+        // Clone directories compare case-insensitively on Windows and macOS.
+        if
+            task.ChangeTracking
+            |> List.exists (fun entry -> String.Equals(entry.Name, name, StringComparison.OrdinalIgnoreCase))
+        then
             Some(codedTransition ChangesCodes.baselineExists $"repository name '{name}' is already assigned")
         elif task.ChangeTracking.Length >= ChangesRules.maxRepositories then
             Some(codedTransition ChangesCodes.limit $"at most {ChangesRules.maxRepositories} repositories are allowed")
