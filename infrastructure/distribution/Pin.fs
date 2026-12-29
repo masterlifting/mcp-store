@@ -13,10 +13,11 @@ let private fields = [ "id"; "version"; "digest" ]
 let private digestPrefix = "sha256:"
 
 // The archive name and asset location derive from the identity and the trusted Store repository.
-type Pin =
-    { Id: string
-      Version: string
-      Digest: string }
+type Pin = {
+    Id: string
+    Version: string
+    Digest: string
+} with
 
     member pin.ArchiveName: string = DistributionContract.archiveNameFor pin.Version
     member pin.AssetUri: string = DistributionContract.assetUriFor pin.Id pin.Version
@@ -37,8 +38,7 @@ let toJsonNode (pin: Pin) : JsonNode =
     node["digest"] <- JsonValue.Create pin.Digest
     node
 
-let render (pin: Pin) : string =
-    (toJsonNode pin).ToJsonString(JsonSerializerOptions(WriteIndented = true))
+let render (pin: Pin) : string = (toJsonNode pin).ToJsonString(JsonSerializerOptions(WriteIndented = true))
 
 let private malformed (detail: string) : ReleaseError = MalformedArtifact("pin", detail)
 
@@ -65,13 +65,8 @@ let private parseRoot (root: JsonElement) : Result<Pin, ReleaseError> =
         | Ok id, Ok version, Ok digest ->
             match DistributionContract.validateIdentity id version with
             | Error error -> Error error
-            | Ok () when not (isDigest digest) ->
-                Error(malformed $"the pin 'digest' is not '{digestPrefix}' followed by 64 lowercase hexadecimal characters")
-            | Ok () ->
-                Ok
-                    { Id = id
-                      Version = version
-                      Digest = digest }
+            | Ok() when not (isDigest digest) -> Error(malformed $"the pin 'digest' is not '{digestPrefix}' followed by 64 lowercase hexadecimal characters")
+            | Ok() -> Ok { Id = id; Version = version; Digest = digest }
 
 // Unknown fields, duplicate keys, missing or null fields, malformed JSON, and malformed identities
 // or digests fail closed.
@@ -96,9 +91,11 @@ let parse (text: string) : Result<Pin, ReleaseError> =
 // re-upload is allowed; every field participates in identity.
 let compare (existing: Pin) (expected: Pin) : Result<unit, ReleaseError> =
     let differences =
-        [ "id", existing.Id, expected.Id
-          "version", existing.Version, expected.Version
-          "digest", existing.Digest, expected.Digest ]
+        [
+            "id", existing.Id, expected.Id
+            "version", existing.Version, expected.Version
+            "digest", existing.Digest, expected.Digest
+        ]
         |> List.filter (fun (_, left, right) -> left <> right)
         |> List.map (fun (name, left, right) -> $"{name} differs: existing={left} expected={right}")
 

@@ -5,11 +5,12 @@ open System.IO
 open System.Security.Cryptography
 open System.Text
 
-type AuthorizedPath =
-    { WorkspaceRoot: string
-      Target: string option
-      Operation: VerificationOperation
-      FormatCheck: bool }
+type AuthorizedPath = {
+    WorkspaceRoot: string
+    Target: string option
+    Operation: VerificationOperation
+    FormatCheck: bool
+}
 
 module PathAuthorization =
     let comparison =
@@ -30,13 +31,24 @@ module PathAuthorization =
             full
 
     let relativePath root (path: string) =
-        if String.IsNullOrWhiteSpace path then path
+        if String.IsNullOrWhiteSpace path then
+            path
         else
             try
-                let absolute = if Path.IsPathRooted path then Path.GetFullPath path else Path.GetFullPath(path, root)
+                let absolute =
+                    if Path.IsPathRooted path then
+                        Path.GetFullPath path
+                    else
+                        Path.GetFullPath(path, root)
                 let relative = Path.GetRelativePath(root, absolute)
-                if Path.IsPathRooted relative || relative = ".." || relative.StartsWith(".." + string Path.DirectorySeparatorChar, StringComparison.Ordinal) then path
-                else relative.Replace('\\', '/')
+                if
+                    Path.IsPathRooted relative
+                    || relative = ".."
+                    || relative.StartsWith(".." + string Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                then
+                    path
+                else
+                    relative.Replace('\\', '/')
             with
             | :? ArgumentException -> path
             | :? NotSupportedException -> path
@@ -70,8 +82,7 @@ module PathAuthorization =
             else
                 canonicalWorkspace
 
-        SHA256.HashData(Encoding.UTF8.GetBytes identity)
-        |> Convert.ToHexStringLower
+        SHA256.HashData(Encoding.UTF8.GetBytes identity) |> Convert.ToHexStringLower
 
     let private validateAncestors containmentRoot target =
         let mutable current =
@@ -86,10 +97,8 @@ module PathAuthorization =
             let currentPath = normalize current.FullName
 
             match containmentRoot with
-            | Some root when not (within root currentPath) ->
-                failure <- Some(UnauthorizedPath "target ancestor is outside the trusted workspace")
-            | _ when isReparse currentPath ->
-                failure <- Some(UnauthorizedPath "target or an ancestor is a reparse point")
+            | Some root when not (within root currentPath) -> failure <- Some(UnauthorizedPath "target ancestor is outside the trusted workspace")
+            | _ when isReparse currentPath -> failure <- Some(UnauthorizedPath "target or an ancestor is a reparse point")
             | Some root when currentPath.Equals(root, comparison) -> current <- null
             | _ -> current <- current.Parent
 
@@ -163,8 +172,7 @@ module PathAuthorization =
             }
         with
         | :? IOException as error -> Error(ArtifactFailure $"artifact root could not be created: {error.Message}")
-        | :? UnauthorizedAccessException as error ->
-            Error(ArtifactFailure $"artifact root could not be created: {error.Message}")
+        | :? UnauthorizedAccessException as error -> Error(ArtifactFailure $"artifact root could not be created: {error.Message}")
 
     let private authorizeTarget formatCheck operation root value : Result<AuthorizedPath, VerificationError> =
         try
@@ -180,16 +188,27 @@ module PathAuthorization =
                     let extension = Path.GetExtension fullTarget
 
                     let allowedExtension =
-                         (if operation = VerificationOperation.Run then
-                              [ ".cs"; ".fsx" ]
-                          elif operation = VerificationOperation.Analyze then
-                              [ ".sln"; ".slnx"; ".csproj"; ".fsproj"; ".vbproj"; ".cs"; ".fsx" ] @ (if formatCheck then [ ".fs" ] else [])
-                          else
+                        (if operation = VerificationOperation.Run then
+                             [ ".cs"; ".fsx" ]
+                         elif operation = VerificationOperation.Analyze then
+                             [ ".sln"; ".slnx"; ".csproj"; ".fsproj"; ".vbproj"; ".cs"; ".fsx" ]
+                             @ (if formatCheck then [ ".fs" ] else [])
+                         else
                              [ ".sln"; ".slnx"; ".csproj"; ".fsproj"; ".vbproj" ])
                         |> List.exists (fun item -> item.Equals(extension, StringComparison.OrdinalIgnoreCase))
 
                     if not allowedExtension then
-                        return! Error(InvalidInput (if operation = VerificationOperation.Run then "file must be a .cs or .fsx file" elif operation = VerificationOperation.Analyze then "target must be a .NET project, solution, .cs or .fsx file" else "target must be a .NET project or solution file"))
+                        return!
+                            Error(
+                                InvalidInput(
+                                    if operation = VerificationOperation.Run then
+                                        "file must be a .cs or .fsx file"
+                                    elif operation = VerificationOperation.Analyze then
+                                        "target must be a .NET project, solution, .cs or .fsx file"
+                                    else
+                                        "target must be a .NET project or solution file"
+                                )
+                            )
                     elif not (within root fullTarget) then
                         return! Error(UnauthorizedPath "target is outside the trusted workspace")
                     elif not (File.Exists fullTarget) || Directory.Exists fullTarget then
@@ -199,11 +218,12 @@ module PathAuthorization =
                     else
                         do! validateAncestors (Some root) fullTarget
 
-                        return
-                            { WorkspaceRoot = root
-                              Target = Some fullTarget
-                              Operation = operation
-                              FormatCheck = formatCheck }
+                        return {
+                            WorkspaceRoot = root
+                            Target = Some fullTarget
+                            Operation = operation
+                            FormatCheck = formatCheck
+                        }
             }
         with
         | :? IOException as error -> Error(InvalidInput $"target is invalid: {error.Message}")
@@ -241,26 +261,29 @@ module PathAuthorization =
         | :? ArgumentException
         | :? NotSupportedException -> false
 
-    let private authorizeWith formatCheck operation workspaceRoot target : Result<AuthorizedPath, VerificationError> =
-        result {
-            let! root = validateWorkspace workspaceRoot
+    let private authorizeWith formatCheck operation workspaceRoot target : Result<AuthorizedPath, VerificationError> = result {
+        let! root = validateWorkspace workspaceRoot
 
-            match target with
-            | None when operation = VerificationOperation.Run -> return! Error(InvalidInput "file is required")
-            | None -> return { WorkspaceRoot = root; Target = None; Operation = operation; FormatCheck = formatCheck }
-            | Some value -> return! authorizeTarget formatCheck operation root value
-        }
+        match target with
+        | None when operation = VerificationOperation.Run -> return! Error(InvalidInput "file is required")
+        | None ->
+            return {
+                WorkspaceRoot = root
+                Target = None
+                Operation = operation
+                FormatCheck = formatCheck
+            }
+        | Some value -> return! authorizeTarget formatCheck operation root value
+    }
 
     let authorize operation workspaceRoot target = authorizeWith false operation workspaceRoot target
 
     /// The format check of analyze additionally accepts .fs targets.
-    let authorizeFormat workspaceRoot target =
-        authorizeWith true VerificationOperation.Analyze workspaceRoot target
+    let authorizeFormat workspaceRoot target = authorizeWith true VerificationOperation.Analyze workspaceRoot target
 
     let revalidate authorized =
         let target =
-            authorized.Target
-            |> Option.map (fun path -> Path.GetRelativePath(authorized.WorkspaceRoot, path))
+            authorized.Target |> Option.map (fun path -> Path.GetRelativePath(authorized.WorkspaceRoot, path))
 
         authorizeWith authorized.FormatCheck authorized.Operation authorized.WorkspaceRoot target
         |> Result.bind (fun current ->

@@ -5,5 +5,4 @@ module ResolverDigest
 open System
 open System.Security.Cryptography
 
-let sha256 (bytes: byte[]) : string =
-    SHA256.HashData bytes |> Convert.ToHexStringLower
+let sha256 (bytes: byte[]) : string = SHA256.HashData bytes |> Convert.ToHexStringLower

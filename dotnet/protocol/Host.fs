@@ -9,40 +9,40 @@ open ModelContextProtocol
 open ModelContextProtocol.Protocol
 
 // System.Text.Json needs the public record constructor that private F# types do not have.
-type BuildArguments =
-    { Target: string option
-      Configuration: string option
-      NoRestore: bool option
-      TimeoutMs: int option }
+type BuildArguments = {
+    Target: string option
+    Configuration: string option
+    NoRestore: bool option
+    TimeoutMs: int option
+}
 
-type AnalyzeArguments =
-    { Target: string option
-      Configuration: string option
-      NoRestore: bool option
-      Checks: string list option
-      AnalyzersPath: string option
-      TimeoutMs: int option }
+type AnalyzeArguments = {
+    Target: string option
+    Configuration: string option
+    NoRestore: bool option
+    Checks: string list option
+    AnalyzersPath: string option
+    TimeoutMs: int option
+}
 
-type TestArguments =
-    { Target: string option
-      Configuration: string option
-      Filter: string option
-      NoBuild: bool option
-      TimeoutMs: int option }
+type TestArguments = {
+    Target: string option
+    Configuration: string option
+    Filter: string option
+    NoBuild: bool option
+    TimeoutMs: int option
+}
 
-type RunArguments =
-    { File: string
-      Args: string list option
-      Stdin: string option
-      Environment: Map<string, string> option
-      NoCache: bool option
-      TimeoutMs: int option }
+type RunArguments = {
+    File: string
+    Args: string list option
+    Stdin: string option
+    Environment: Map<string, string> option
+    NoCache: bool option
+    TimeoutMs: int option
+}
 
-type DetailsArguments =
-    { RunId: string
-      Kind: string
-      Offset: int option
-      Limit: int option }
+type DetailsArguments = { RunId: string; Kind: string; Offset: int option; Limit: int option }
 
 module private McpHost =
     let private buildSchema =
@@ -62,7 +62,10 @@ module private McpHost =
 
     let boundedMessage (message: string) =
         let value = if isNull message then "operation failed" else message
-        if value.Length <= Budgets.Defaults.MessageMaxLength then value else value.Substring(0, Budgets.Defaults.MessageMaxLength)
+        if value.Length <= Budgets.Defaults.MessageMaxLength then
+            value
+        else
+            value.Substring(0, Budgets.Defaults.MessageMaxLength)
 
     let private node (value: 'T) : JsonNode = JsonValue.Create<'T>(value)
     let private optional (value: 'T option) : JsonNode = value |> Option.map node |> Option.toObj
@@ -93,7 +96,10 @@ module private McpHost =
         | QueueTimeout _ -> "RUN_QUEUE_TIMEOUT"
 
     let private errorPayload code message =
-        payload [ "ok", node false; "error", payload [ "code", node code; "message", node (boundedMessage message) ] ]
+        payload [
+            "ok", node false
+            "error", payload [ "code", node code; "message", node (boundedMessage message) ]
+        ]
 
     let private wireSize (result: CallToolResult) =
         JsonSerializer.SerializeToUtf8Bytes(result, McpJsonUtilities.DefaultOptions).Length
@@ -123,7 +129,10 @@ module private McpHost =
                     let wasTruncated = item["messageTruncated"].GetValue<bool>()
                     let setPrefix length =
                         let length =
-                            if length > 0 && Char.IsHighSurrogate text[length - 1] then length - 1 else length
+                            if length > 0 && Char.IsHighSurrogate text[length - 1] then
+                                length - 1
+                            else
+                                length
                         item["message"] <- node (text.Substring(0, length))
                     item["messageTruncated"] <- node true
                     setPrefix 0
@@ -169,7 +178,10 @@ module private McpHost =
                     content[name + "Truncated"] <- node true
                     let setPrefix length =
                         let length =
-                            if length > 0 && Char.IsHighSurrogate text[length - 1] then length - 1 else length
+                            if length > 0 && Char.IsHighSurrogate text[length - 1] then
+                                length - 1
+                            else
+                                length
                         content[name] <- node (text.Substring(0, length))
 
                     setPrefix 0
@@ -185,11 +197,9 @@ module private McpHost =
                                 high <- middle - 1
                         setPrefix low
                     fit isError content
-                | None ->
-                    McpAdapter.result true (errorPayload "RESULT_BUDGET_EXCEEDED" "verification result exceeded the serialized tool-result budget")
+                | None -> McpAdapter.result true (errorPayload "RESULT_BUDGET_EXCEEDED" "verification result exceeded the serialized tool-result budget")
 
-    let private failure error =
-        fit true (errorPayload (errorCode error) (VerificationError.message error))
+    let private failure error = fit true (errorPayload (errorCode error) (VerificationError.message error))
 
     let private respond success verification =
         match verification with
@@ -197,80 +207,88 @@ module private McpHost =
         | Error error -> failure error
 
     let private buildResult (result: CompactBuildResult) =
-        payload
-            [ "ok", node true
-              "runId", node result.RunId
-              "operation", node "build"
-              "status", node (statusText result.Status)
-              "exitCode", optional result.ExitCode
-              "durationMs", node result.DurationMs
-              "errorCount", node result.ErrorCount
-              "warningCount", node result.WarningCount
-              "errors", strings result.Errors
-              "warnings", strings result.Warnings
-              "detailsAvailable", node result.DetailsAvailable ]
+        payload [
+            "ok", node true
+            "runId", node result.RunId
+            "operation", node "build"
+            "status", node (statusText result.Status)
+            "exitCode", optional result.ExitCode
+            "durationMs", node result.DurationMs
+            "errorCount", node result.ErrorCount
+            "warningCount", node result.WarningCount
+            "errors", strings result.Errors
+            "warnings", strings result.Warnings
+            "detailsAvailable", node result.DetailsAvailable
+        ]
 
     let private testResult (result: CompactTestResult) =
         let counts (value: TestCounts) : JsonNode =
-            payload
-                [ "total", node value.Total
-                  "passed", node value.Passed
-                  "failed", node value.Failed
-                  "skipped", node value.Skipped ]
+            payload [
+                "total", node value.Total
+                "passed", node value.Passed
+                "failed", node value.Failed
+                "skipped", node value.Skipped
+            ]
 
-        payload
-            [ "ok", node true
-              "runId", node result.RunId
-              "operation", node "test"
-              "status", node (statusText result.Status)
-              "exitCode", optional result.ExitCode
-              "durationMs", node result.DurationMs
-              "counts", result.Counts |> Option.map counts |> Option.toObj
-              "failedTests", strings result.FailedTests
-              "detailsAvailable", node result.DetailsAvailable
-              "trxAvailable", node result.TrxAvailable
-              "trxUnavailableReason", optional (result.TrxUnavailableReason |> Option.map boundedMessage) ]
+        payload [
+            "ok", node true
+            "runId", node result.RunId
+            "operation", node "test"
+            "status", node (statusText result.Status)
+            "exitCode", optional result.ExitCode
+            "durationMs", node result.DurationMs
+            "counts", result.Counts |> Option.map counts |> Option.toObj
+            "failedTests", strings result.FailedTests
+            "detailsAvailable", node result.DetailsAvailable
+            "trxAvailable", node result.TrxAvailable
+            "trxUnavailableReason", optional (result.TrxUnavailableReason |> Option.map boundedMessage)
+        ]
 
     let private runResult (result: CompactRunResult) =
         let summary = result.Summary
-        payload
-            [ "ok", node true
-              "runId", node summary.RunId
-              "operation", node "run"
-              "status", node (statusText summary.Status)
-              "exitCode", optional summary.ExitCode
-              "durationMs", node summary.DurationMs
-              "stdout", node result.Stdout
-              "stderr", node result.Stderr
-              "stdoutBytes", node result.StdoutBytes
-              "stderrBytes", node result.StderrBytes
-              "stdoutTruncated", node result.StdoutTruncated
-              "stderrTruncated", node result.StderrTruncated
-              "stdin", node (match result.Stdin with
-                             | StdinOutcome.None -> "none"
-                             | StdinOutcome.Written -> "written"
-                             | StdinOutcome.ClosedEarly -> "closedEarly"
-                             | StdinOutcome.Failed -> "failed"
-                             | StdinOutcome.Timeout -> "timeout")
-              "errorCount", node summary.ErrorCount
-              "warningCount", node summary.WarningCount
-              "errors", strings summary.Errors
-              "warnings", strings summary.Warnings
-              "detailsAvailable", node summary.DetailsAvailable ]
+        payload [
+            "ok", node true
+            "runId", node summary.RunId
+            "operation", node "run"
+            "status", node (statusText summary.Status)
+            "exitCode", optional summary.ExitCode
+            "durationMs", node summary.DurationMs
+            "stdout", node result.Stdout
+            "stderr", node result.Stderr
+            "stdoutBytes", node result.StdoutBytes
+            "stderrBytes", node result.StderrBytes
+            "stdoutTruncated", node result.StdoutTruncated
+            "stderrTruncated", node result.StderrTruncated
+            "stdin",
+            node (
+                match result.Stdin with
+                | StdinOutcome.None -> "none"
+                | StdinOutcome.Written -> "written"
+                | StdinOutcome.ClosedEarly -> "closedEarly"
+                | StdinOutcome.Failed -> "failed"
+                | StdinOutcome.Timeout -> "timeout"
+            )
+            "errorCount", node summary.ErrorCount
+            "warningCount", node summary.WarningCount
+            "errors", strings summary.Errors
+            "warnings", strings summary.Warnings
+            "detailsAvailable", node summary.DetailsAvailable
+        ]
 
-    let private findingFields (finding: AnalysisFinding) =
-        [ "checker", node (finding.Checker.ToString().ToLowerInvariant())
-          "severity", node (DiagnosticSeverity.name finding.Severity)
-          "code", optional finding.Code
-          "project", optional finding.Project
-          "targetFramework", optional finding.TargetFramework
-          "file", optional finding.File
-          "startLine", optional finding.StartLine
-          "startColumn", optional finding.StartColumn
-          "endLine", optional finding.EndLine
-          "endColumn", optional finding.EndColumn
-          "message", node finding.Message
-          "messageTruncated", node finding.MessageTruncated ]
+    let private findingFields (finding: AnalysisFinding) = [
+        "checker", node (finding.Checker.ToString().ToLowerInvariant())
+        "severity", node (DiagnosticSeverity.name finding.Severity)
+        "code", optional finding.Code
+        "project", optional finding.Project
+        "targetFramework", optional finding.TargetFramework
+        "file", optional finding.File
+        "startLine", optional finding.StartLine
+        "startColumn", optional finding.StartColumn
+        "endLine", optional finding.EndLine
+        "endColumn", optional finding.EndColumn
+        "message", node finding.Message
+        "messageTruncated", node finding.MessageTruncated
+    ]
 
     let private analyzeResult (result: CompactAnalyzeResult) =
         let verdict, reason =
@@ -278,22 +296,33 @@ module private McpHost =
             | Clean -> "clean", None
             | Findings -> "findings", None
             | AnalysisVerdict.Inconclusive value -> "inconclusive", Some value
-        payload
-            [ "ok", node true
-              "runId", optional result.RunId
-              "operation", node "analyze"
-              "status", node (statusText result.Status)
-              "exitCode", optional result.ExitCode
-              "durationMs", node result.DurationMs
-              "verdict", node verdict
-              "reason", optional reason
-              "errorCount", node result.ErrorCount
-              "warningCount", node result.WarningCount
-              "observedFindings", node result.ObservedFindings
-              "retainedFindings", node result.RetainedFindings
-              "coverage", payload [ "observed", node result.Coverage.Observed; "skipped", node result.Coverage.Skipped; "unknown", node result.Coverage.Unknown ]
-              "findings", JsonArray(result.Findings |> List.map (findingFields >> payload >> (fun value -> value :> JsonNode)) |> Array.ofList)
-              "detailsAvailable", node result.DetailsAvailable ]
+        payload [
+            "ok", node true
+            "runId", optional result.RunId
+            "operation", node "analyze"
+            "status", node (statusText result.Status)
+            "exitCode", optional result.ExitCode
+            "durationMs", node result.DurationMs
+            "verdict", node verdict
+            "reason", optional reason
+            "errorCount", node result.ErrorCount
+            "warningCount", node result.WarningCount
+            "observedFindings", node result.ObservedFindings
+            "retainedFindings", node result.RetainedFindings
+            "coverage",
+            payload [
+                "observed", node result.Coverage.Observed
+                "skipped", node result.Coverage.Skipped
+                "unknown", node result.Coverage.Unknown
+            ]
+            "findings",
+            JsonArray(
+                result.Findings
+                |> List.map (findingFields >> payload >> (fun value -> value :> JsonNode))
+                |> Array.ofList
+            )
+            "detailsAvailable", node result.DetailsAvailable
+        ]
 
     let private detailsResult (page: DetailPage) =
         let items =
@@ -303,149 +332,157 @@ module private McpHost =
                 entries
                 |> List.map (function
                     | AnalysisEntry.Coverage coverage ->
-                        payload [ "type", node "coverage"; "project", node coverage.Project; "targetFramework", optional coverage.TargetFramework; "state", node (coverage.State.ToString().ToLowerInvariant()) ]
+                        payload [
+                            "type", node "coverage"
+                            "project", node coverage.Project
+                            "targetFramework", optional coverage.TargetFramework
+                            "state", node (coverage.State.ToString().ToLowerInvariant())
+                        ]
                     | AnalysisEntry.Finding finding -> payload (("type", node "finding") :: findingFields finding))
                 |> List.map (fun value -> value :> JsonNode)
                 |> Array.ofList
                 |> JsonArray
                 :> JsonNode
         let content =
-            payload
-                [ "ok", node true
-                  "runId", node page.RunId
-                  "kind", node (DetailKind.name page.Kind)
-                  "offset", node page.Offset
-                  "limit", node page.Limit
-                  "total", node page.Total
-                  "items", items
-                  "hasMore", node page.HasMore ]
+            payload [
+                "ok", node true
+                "runId", node page.RunId
+                "kind", node (DetailKind.name page.Kind)
+                "offset", node page.Offset
+                "limit", node page.Limit
+                "total", node page.Total
+                "items", items
+                "hasMore", node page.HasMore
+            ]
         match page.Stream with
         | Some stream ->
-            content["stream"] <- payload [ "observedBytes", node stream.ObservedBytes
-                                           "retainedBytes", node stream.RetainedBytes
-                                           "quotaTruncated", node stream.QuotaTruncated
-                                           "drainIncomplete", node stream.DrainIncomplete ]
+            content["stream"] <-
+                payload [
+                    "observedBytes", node stream.ObservedBytes
+                    "retainedBytes", node stream.RetainedBytes
+                    "quotaTruncated", node stream.QuotaTruncated
+                    "drainIncomplete", node stream.DrainIncomplete
+                ]
         | None -> ()
         content
 
     // The SDK would report a thrown exception without the structured error contract; cancellation propagates.
-    let private guarded (work: unit -> Task<CallToolResult>) : Task<CallToolResult> =
-        task {
-            try
-                return! work ()
-            with error when not (error :? OperationCanceledException) ->
-                eprintfn "dotnet operation failed: %s" (boundedMessage error.Message)
-                return failure (InternalFailure "dotnet operation failed")
-        }
+    let private guarded (work: unit -> Task<CallToolResult>) : Task<CallToolResult> = task {
+        try
+            return! work ()
+        with error when not (error :? OperationCanceledException) ->
+            eprintfn "dotnet operation failed: %s" (boundedMessage error.Message)
+            return failure (InternalFailure "dotnet operation failed")
+    }
 
-    let private timeout (milliseconds: int option) =
-        milliseconds |> Option.map (float >> TimeSpan.FromMilliseconds)
+    let private timeout (milliseconds: int option) = milliseconds |> Option.map (float >> TimeSpan.FromMilliseconds)
 
-    let tools (service: DotnetService) =
-        [ McpAdapter.tool<BuildArguments>
-              "build"
-              "Run the capability-controlled dotnet build and return a bounded semantic result."
-              buildSchema
-              (fun arguments cancellationToken ->
-                  guarded (fun () ->
-                      task {
-                          match arguments with
-                          | Error message -> return failure (InvalidInput message)
-                          | Ok arguments ->
-                              let options: BuildOptions =
-                                  { Target = arguments.Target
-                                    Configuration = arguments.Configuration
-                                    NoRestore = arguments.NoRestore
-                                    Timeout = timeout arguments.TimeoutMs }
+    let tools (service: DotnetService) = [
+        McpAdapter.tool<BuildArguments>
+            "build"
+            "Run the capability-controlled dotnet build and return a bounded semantic result."
+            buildSchema
+            (fun arguments cancellationToken ->
+                guarded (fun () -> task {
+                    match arguments with
+                    | Error message -> return failure (InvalidInput message)
+                    | Ok arguments ->
+                        let options: BuildOptions = {
+                            Target = arguments.Target
+                            Configuration = arguments.Configuration
+                            NoRestore = arguments.NoRestore
+                            Timeout = timeout arguments.TimeoutMs
+                        }
 
-                              let! verification = service.VerifyBuild(options, cancellationToken = cancellationToken)
-                              return respond buildResult verification
-                      }))
-          McpAdapter.tool<AnalyzeArguments>
-              "analyze"
-              "Run a fresh non-incremental dotnet build of a project, solution or .cs file-based app and return structured compiler and analyzer diagnostics with coverage and a verdict. With default diagnostics an .fsx target is type-checked with its in-workspace #load closure by the SDK F# compiler service, without building or executing it; loaded files are checked in F# Interactive #load order, a file evaluated in more than one #load submission gives inconclusive, and the target's declarations are checked after all loaded files. With checks [\"format\"] it reports formatting violations without writing sources: dotnet format for C#/VB and Fantomas for F# sources. With checks [\"analyzers\"] it runs workspace-supplied F# analyzers on one .fsproj or .fsx; the SDK script closure check does not apply. For .fsproj targets, the project file must not declare a non-empty TargetFrameworks; imports and conditions are not evaluated, and findings have no per-framework attribution."
-              analyzeSchema
-              (fun arguments cancellationToken ->
-                  guarded (fun () ->
-                      task {
-                          match arguments with
-                          | Error message -> return failure (InvalidInput message)
-                          | Ok arguments ->
-                              let options: AnalyzeOptions =
-                                  { Target = arguments.Target
-                                    Configuration = arguments.Configuration
-                                    NoRestore = arguments.NoRestore
-                                    Checks = arguments.Checks
-                                    AnalyzersPath = arguments.AnalyzersPath
-                                    Timeout = timeout arguments.TimeoutMs }
+                        let! verification = service.VerifyBuild(options, cancellationToken = cancellationToken)
+                        return respond buildResult verification
+                }))
+        McpAdapter.tool<AnalyzeArguments>
+            "analyze"
+            "Run a fresh non-incremental dotnet build of a project, solution or .cs file-based app and return structured compiler and analyzer diagnostics with coverage and a verdict. With default diagnostics an .fsx target is type-checked with its in-workspace #load closure by the SDK F# compiler service, without building or executing it; loaded files are checked in F# Interactive #load order, a file evaluated in more than one #load submission gives inconclusive, and the target's declarations are checked after all loaded files. With checks [\"format\"] it reports formatting violations without writing sources: dotnet format for C#/VB and Fantomas for F# sources. With checks [\"analyzers\"] it runs workspace-supplied F# analyzers on one .fsproj or .fsx; the SDK script closure check does not apply. For .fsproj targets, the project file must not declare a non-empty TargetFrameworks; imports and conditions are not evaluated, and findings have no per-framework attribution."
+            analyzeSchema
+            (fun arguments cancellationToken ->
+                guarded (fun () -> task {
+                    match arguments with
+                    | Error message -> return failure (InvalidInput message)
+                    | Ok arguments ->
+                        let options: AnalyzeOptions = {
+                            Target = arguments.Target
+                            Configuration = arguments.Configuration
+                            NoRestore = arguments.NoRestore
+                            Checks = arguments.Checks
+                            AnalyzersPath = arguments.AnalyzersPath
+                            Timeout = timeout arguments.TimeoutMs
+                        }
 
-                              let! verification = service.VerifyAnalyze(options, cancellationToken = cancellationToken)
-                              return respond analyzeResult verification
-                      }))
-          McpAdapter.tool<TestArguments>
-              "test"
-              "Run the capability-controlled dotnet test and return bounded counts and failures."
-              testSchema
-              (fun arguments cancellationToken ->
-                  guarded (fun () ->
-                      task {
-                          match arguments with
-                          | Error message -> return failure (InvalidInput message)
-                          | Ok arguments ->
-                              let options: TestOptions =
-                                  { Target = arguments.Target
-                                    Configuration = arguments.Configuration
-                                    Filter = arguments.Filter
-                                    NoBuild = arguments.NoBuild
-                                    Timeout = timeout arguments.TimeoutMs }
+                        let! verification = service.VerifyAnalyze(options, cancellationToken = cancellationToken)
+                        return respond analyzeResult verification
+                }))
+        McpAdapter.tool<TestArguments>
+            "test"
+            "Run the capability-controlled dotnet test and return bounded counts and failures."
+            testSchema
+            (fun arguments cancellationToken ->
+                guarded (fun () -> task {
+                    match arguments with
+                    | Error message -> return failure (InvalidInput message)
+                    | Ok arguments ->
+                        let options: TestOptions = {
+                            Target = arguments.Target
+                            Configuration = arguments.Configuration
+                            Filter = arguments.Filter
+                            NoBuild = arguments.NoBuild
+                            Timeout = timeout arguments.TimeoutMs
+                        }
 
-                              let! verification = service.VerifyTest(options, cancellationToken = cancellationToken)
-                              return respond testResult verification
-                      }))
-          McpAdapter.tool<RunArguments>
-              "run"
-              "Run a workspace .cs file or .fsx script with a deadline and stdin outcome. environment sets or overrides child-only variables: at most 32 entries, names 1-256 characters without '=' or NUL, values at most 32768 characters without NUL; Windows names are case-insensitive. stdoutTruncated and stderrTruncated indicate incomplete inline output; details stdout/stderr provide retained bytes subject to retention."
-              runSchema
-              (fun arguments cancellationToken ->
-                  guarded (fun () ->
-                      task {
-                          match arguments with
-                          | Error message -> return failure (InvalidInput message)
-                          | Ok arguments when isNull arguments.File -> return failure (InvalidInput "file is required")
-                          | Ok arguments ->
-                              let options: RunOptions =
-                                  { File = arguments.File
-                                    Args = arguments.Args |> Option.defaultValue []
-                                    Stdin = arguments.Stdin |> Option.defaultValue ""
-                                    Environment = arguments.Environment |> Option.defaultValue Map.empty
-                                    NoCache = arguments.NoCache |> Option.defaultValue false
-                                    Timeout = timeout arguments.TimeoutMs }
-                              let! verification = service.VerifyRun(options, cancellationToken = cancellationToken)
-                              return respond runResult verification
-                      }))
-          McpAdapter.tool<DetailsArguments>
-              "details"
-              "Read one bounded page of retained evidence or base64 stdout/stderr bytes by opaque run ID."
-              detailsSchema
-              (fun arguments _ ->
-                  guarded (fun () ->
-                      task {
-                          match arguments with
-                          | Error message -> return failure (InvalidInput message)
-                          | Ok arguments when isNull arguments.RunId -> return failure (InvalidInput "runId is required")
-                          | Ok arguments ->
-                              match DetailKind.tryParse arguments.Kind with
-                              | None -> return failure (InvalidInput "kind must be one of: errors, warnings, failed-tests, output, stdout, stderr, analysis")
-                              | Some kind ->
-                                  let! page =
-                                      service.Details
-                                          { RunId = arguments.RunId
-                                            Kind = kind
-                                            Offset = arguments.Offset |> Option.defaultValue 0
-                                            Limit = arguments.Limit }
+                        let! verification = service.VerifyTest(options, cancellationToken = cancellationToken)
+                        return respond testResult verification
+                }))
+        McpAdapter.tool<RunArguments>
+            "run"
+            "Run a workspace .cs file or .fsx script with a deadline and stdin outcome. environment sets or overrides child-only variables: at most 32 entries, names 1-256 characters without '=' or NUL, values at most 32768 characters without NUL; Windows names are case-insensitive. stdoutTruncated and stderrTruncated indicate incomplete inline output; details stdout/stderr provide retained bytes subject to retention."
+            runSchema
+            (fun arguments cancellationToken ->
+                guarded (fun () -> task {
+                    match arguments with
+                    | Error message -> return failure (InvalidInput message)
+                    | Ok arguments when isNull arguments.File -> return failure (InvalidInput "file is required")
+                    | Ok arguments ->
+                        let options: RunOptions = {
+                            File = arguments.File
+                            Args = arguments.Args |> Option.defaultValue []
+                            Stdin = arguments.Stdin |> Option.defaultValue ""
+                            Environment = arguments.Environment |> Option.defaultValue Map.empty
+                            NoCache = arguments.NoCache |> Option.defaultValue false
+                            Timeout = timeout arguments.TimeoutMs
+                        }
+                        let! verification = service.VerifyRun(options, cancellationToken = cancellationToken)
+                        return respond runResult verification
+                }))
+        McpAdapter.tool<DetailsArguments>
+            "details"
+            "Read one bounded page of retained evidence or base64 stdout/stderr bytes by opaque run ID."
+            detailsSchema
+            (fun arguments _ ->
+                guarded (fun () -> task {
+                    match arguments with
+                    | Error message -> return failure (InvalidInput message)
+                    | Ok arguments when isNull arguments.RunId -> return failure (InvalidInput "runId is required")
+                    | Ok arguments ->
+                        match DetailKind.tryParse arguments.Kind with
+                        | None -> return failure (InvalidInput "kind must be one of: errors, warnings, failed-tests, output, stdout, stderr, analysis")
+                        | Some kind ->
+                            let! page =
+                                service.Details {
+                                    RunId = arguments.RunId
+                                    Kind = kind
+                                    Offset = arguments.Offset |> Option.defaultValue 0
+                                    Limit = arguments.Limit
+                                }
 
-                                  return respond detailsResult page
-                      })) ]
+                            return respond detailsResult page
+                }))
+    ]
 
 module Program =
     [<EntryPoint>]
@@ -469,7 +506,10 @@ module Program =
                     0
                 with error ->
                     startupFailure (
-                        if isNull error.Message then "dotnet MCP host could not start" else McpHost.boundedMessage error.Message
+                        if isNull error.Message then
+                            "dotnet MCP host could not start"
+                        else
+                            McpHost.boundedMessage error.Message
                     )
 
         match args with

@@ -6,8 +6,9 @@ open System
 open System.IO
 open SharedFailure
 
-type Lock =
-    private { Handle: FileStream }
+type Lock = private {
+    Handle: FileStream
+} with
 
     interface IDisposable with
         member this.Dispose() = this.Handle.Dispose()
@@ -20,11 +21,10 @@ type private Attempt =
     | Busy of string
     | Refused of ReleaseError
 
-let private admit (path: string) : Async<Result<unit, ReleaseError>> =
-    async {
+let private admit (path: string) : Async<Result<unit, ReleaseError>> = async {
     match ResolverDisk.chain path with
     | Error error -> return Error error
-    | Ok () ->
+    | Ok() ->
         let full = Path.GetFullPath path
         let root = Path.GetPathRoot full
         let parent = Path.GetDirectoryName full
@@ -32,9 +32,11 @@ let private admit (path: string) : Async<Result<unit, ReleaseError>> =
         let ancestors =
             parent.Substring(root.Length).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
             |> Array.filter (fun segment -> segment <> "")
-            |> Array.fold (fun (current, paths) segment ->
-                let next = Path.Combine(current, segment)
-                next, paths @ [ next ]) (root, [])
+            |> Array.fold
+                (fun (current, paths) segment ->
+                    let next = Path.Combine(current, segment)
+                    next, paths @ [ next ])
+                (root, [])
             |> snd
 
         let mutable failure: ReleaseError option = None
@@ -57,13 +59,12 @@ let private admit (path: string) : Async<Result<unit, ReleaseError>> =
                 | Ok ResolverKind.Regular -> return Ok()
                 | Ok kind -> return Error(FileFailure("lock", full, $"the coordination entry is a {ResolverKind.name kind}, not a regular file"))
                 | Error error -> return Error error
-    }
+}
 
-let private openFile (path: string) : Async<Attempt> =
-    async {
+let private openFile (path: string) : Async<Attempt> = async {
     match! admit path with
     | Error error -> return Refused error
-    | Ok () ->
+    | Ok() ->
         try
             return Acquired(new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None))
         with
@@ -72,7 +73,7 @@ let private openFile (path: string) : Async<Attempt> =
         | :? UnauthorizedAccessException as error -> return Refused(FileFailure("lock", path, error.Message))
         | :? NotSupportedException as error -> return Refused(FileFailure("lock", path, error.Message))
         | :? ArgumentException as error -> return Refused(FileFailure("lock", path, error.Message))
-    }
+}
 
 // The second open detects filesystems that silently skip the exclusivity contract.
 let private proven (path: string) : Result<unit, string> =
@@ -84,24 +85,23 @@ let private proven (path: string) : Result<unit, string> =
     | error -> Error $"the exclusivity probe failed: {error.GetType().Name}: {error.Message}"
 
 let exclusive (path: string) : Async<Result<Lock, ReleaseError>> =
-    let rec step (remaining: int) (last: string) =
-        async {
-            match! openFile path with
-            | Acquired stream ->
-                match proven path with
-                | Ok () -> return Ok { Handle = stream }
-                | Error detail ->
-                    stream.Dispose()
-                    return Error(CoordinationUnsupported(path, detail))
-            | Refused error -> return Error error
-            | Busy message ->
-                if remaining <= 0 then
-                    let bound = attemptLimit * retryDelay
-                    return Error(InstallInUse(path, $"the exclusive install guard was not available within {bound} ms and is held by another process: {last}"))
-                else
-                    do! Async.Sleep retryDelay
-                    return! step (remaining - 1) message
-        }
+    let rec step (remaining: int) (last: string) = async {
+        match! openFile path with
+        | Acquired stream ->
+            match proven path with
+            | Ok() -> return Ok { Handle = stream }
+            | Error detail ->
+                stream.Dispose()
+                return Error(CoordinationUnsupported(path, detail))
+        | Refused error -> return Error error
+        | Busy message ->
+            if remaining <= 0 then
+                let bound = attemptLimit * retryDelay
+                return Error(InstallInUse(path, $"the exclusive install guard was not available within {bound} ms and is held by another process: {last}"))
+            else
+                do! Async.Sleep retryDelay
+                return! step (remaining - 1) message
+    }
 
     // A missing parent cannot become available by retrying the lock.
     if not (Directory.Exists(Path.GetDirectoryName path)) then

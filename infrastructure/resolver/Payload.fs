@@ -6,31 +6,25 @@ open System
 open System.Collections.Generic
 open SharedFailure
 
-type Member =
-    { Path: string
-      Sha256: string
-      Bytes: byte[] }
+type Member = { Path: string; Sha256: string; Bytes: byte[] }
 
-type Verified =
-    { Manifest: DistributionContract.DistributionManifest
-      Members: Member list
-      Runtime: DistributionContract.RuntimeRequirement }
+type Verified = {
+    Manifest: DistributionContract.DistributionManifest
+    Members: Member list
+    Runtime: DistributionContract.RuntimeRequirement
+}
 
 let private describe (names: string list) =
     let shown = names |> List.truncate 5 |> String.concat ", "
 
     if names.Length > 5 then $"{shown} (+{names.Length - 5} more)" else shown
 
-let private entriesNamed (name: string) (archive: DistributionArchive.Archive) =
-    archive.Entries |> List.filter (fun entry -> entry.Name = name)
+let private entriesNamed (name: string) (archive: DistributionArchive.Archive) = archive.Entries |> List.filter (fun entry -> entry.Name = name)
 
 // The manifest is trusted only because the whole archive was authenticated against the pin digest first.
-let private verifiedManifest
-    (archive: DistributionArchive.Archive)
-    : Result<DistributionContract.DistributionManifest, ReleaseError> =
+let private verifiedManifest (archive: DistributionArchive.Archive) : Result<DistributionContract.DistributionManifest, ReleaseError> =
     match entriesNamed DistributionContract.manifestEntryName archive with
-    | [] ->
-        Error(MalformedArtifact(DistributionContract.manifestEntryName, "the archive does not contain the distribution manifest"))
+    | [] -> Error(MalformedArtifact(DistributionContract.manifestEntryName, "the archive does not contain the distribution manifest"))
     | [ entry ] ->
         match DistributionArchive.decompress entry with
         | Error error -> Error error
@@ -38,19 +32,10 @@ let private verifiedManifest
             match DistributionContract.parseBytes manifestBytes with
             | Error error -> Error error
             | Ok manifest -> Ok manifest
-    | _ ->
-        Error(
-            MalformedArtifact(
-                DistributionContract.manifestEntryName,
-                "the archive contains more than one distribution manifest"
-            )
-        )
+    | _ -> Error(MalformedArtifact(DistributionContract.manifestEntryName, "the archive contains more than one distribution manifest"))
 
 // Exact membership rejects extra or missing entries before any member payload is trusted.
-let private verifiedMembership
-    (manifest: DistributionContract.DistributionManifest)
-    (archive: DistributionArchive.Archive)
-    : Result<unit, ReleaseError> =
+let private verifiedMembership (manifest: DistributionContract.DistributionManifest) (archive: DistributionArchive.Archive) : Result<unit, ReleaseError> =
     let actual = archive.Entries |> List.map (fun entry -> entry.Name) |> DistributionContract.sortOrdinal
     let expected = DistributionContract.archiveMemberNames manifest
 
@@ -69,10 +54,7 @@ let private verifiedMembership
             )
         )
 
-let private verifiedMembers
-    (manifest: DistributionContract.DistributionManifest)
-    (archive: DistributionArchive.Archive)
-    : Result<Member list, ReleaseError> =
+let private verifiedMembers (manifest: DistributionContract.DistributionManifest) (archive: DistributionArchive.Archive) : Result<Member list, ReleaseError> =
     let members = ResizeArray<Member>()
     let mutable failure: ReleaseError option = None
 
@@ -88,14 +70,8 @@ let private verifiedMembers
                     if actual <> file.Sha256 then
                         failure <- Some(IdentityMismatch(file.Path, file.Sha256, actual))
                     else
-                        members.Add(
-                            { Path = file.Path
-                              Sha256 = file.Sha256
-                              Bytes = bytes }
-                        )
-            | _ ->
-                failure <-
-                    Some(MalformedArtifact(file.Path, "the archive does not contain exactly this declared member"))
+                        members.Add({ Path = file.Path; Sha256 = file.Sha256; Bytes = bytes })
+            | _ -> failure <- Some(MalformedArtifact(file.Path, "the archive does not contain exactly this declared member"))
 
     match failure with
     | Some error -> Error error
@@ -107,10 +83,10 @@ let private verifiedPayload (pin: DistributionPin.Pin) (archive: DistributionArc
     | Ok manifest ->
         match ResolverIdentity.compare pin manifest with
         | Error error -> Error error
-        | Ok () ->
+        | Ok() ->
             match verifiedMembership manifest archive with
             | Error error -> Error error
-            | Ok () ->
+            | Ok() ->
                 match verifiedMembers manifest archive with
                 | Error error -> Error error
                 | Ok members -> Ok(manifest, members)
@@ -118,13 +94,15 @@ let private verifiedPayload (pin: DistributionPin.Pin) (archive: DistributionArc
 let internal authenticate (pin: DistributionPin.Pin) (archiveBytes: byte[]) : Result<unit, ReleaseError> =
     let actual = DistributionPin.digestFor (ResolverDigest.sha256 archiveBytes)
 
-    if actual = pin.Digest then Ok()
-    else Error(IdentityMismatch("digest", pin.Digest, actual))
+    if actual = pin.Digest then
+        Ok()
+    else
+        Error(IdentityMismatch("digest", pin.Digest, actual))
 
 let verify (pin: DistributionPin.Pin) (archiveBytes: byte[]) : Result<Verified, ReleaseError> =
     match authenticate pin archiveBytes with
     | Error error -> Error error
-    | Ok () ->
+    | Ok() ->
         match DistributionArchive.parse pin.ArchiveName archiveBytes with
         | Error error -> Error error
         | Ok archive ->
@@ -135,25 +113,15 @@ let verify (pin: DistributionPin.Pin) (archiveBytes: byte[]) : Result<Verified, 
                 // descriptor from being retained, staged, published, or reported as an MCP launch target.
                 match ResolverLaunch.requireMcpTarget manifest with
                 | Error error -> Error error
-                | Ok () ->
+                | Ok() ->
                     let configName = DistributionContract.runtimeConfigNameFor manifest.Launch.Entrypoint
 
                     match members |> List.tryFind (fun memberFile -> memberFile.Path = configName) with
-                    | None ->
-                        Error(
-                            MalformedArtifact(
-                                configName,
-                                "the packaged runtime configuration of 'launch.entrypoint' is not a verified member"
-                            )
-                        )
+                    | None -> Error(MalformedArtifact(configName, "the packaged runtime configuration of 'launch.entrypoint' is not a verified member"))
                     | Some config ->
                         match ResolverRuntime.requirement manifest config.Bytes with
                         | Error error -> Error error
-                        | Ok runtime ->
-                            Ok
-                                { Manifest = manifest
-                                  Members = members
-                                  Runtime = runtime }
+                        | Ok runtime -> Ok { Manifest = manifest; Members = members; Runtime = runtime }
 
 // The first differing path or digest identifies why the installed inventory is not verified.
 let difference (verified: Verified) (present: (string * string) list) : string option =
@@ -171,7 +139,8 @@ let difference (verified: Verified) (present: (string * string) list) : string o
             else
                 Some $"the member '{memberFile.Path}' does not match the trusted pin"
 
-    let approved = HashSet<string>(verified.Members |> List.map (fun memberFile -> memberFile.Path), StringComparer.Ordinal)
+    let approved =
+        HashSet<string>(verified.Members |> List.map (fun memberFile -> memberFile.Path), StringComparer.Ordinal)
 
     match verified.Members |> List.tryPick mismatch with
     | Some detail -> Some detail

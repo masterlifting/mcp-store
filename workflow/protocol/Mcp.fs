@@ -26,7 +26,7 @@ let private objectProperties label (element: JsonElement) allowed required =
         let duplicates = names |> List.groupBy id |> List.tryFind (fun (_, values) -> values.Length > 1)
 
         match duplicates with
-        | Some (name, _) -> invalid $"{label} contains duplicate property '{name}'"
+        | Some(name, _) -> invalid $"{label} contains duplicate property '{name}'"
         | None ->
             match names |> List.tryFind (fun name -> not (List.contains name allowed)) with
             | Some name -> invalid $"{label} contains unknown property '{name}'"
@@ -39,7 +39,6 @@ let private property name (element: JsonElement) =
     match element.EnumerateObject() |> Seq.tryFind (fun item -> item.Name = name) with
     | Some item -> Some item.Value
     | None -> None
-
 
 let private requiredString label name element =
     match property name element with
@@ -55,7 +54,10 @@ let private optionalString label name element =
     | Some value when value.ValueKind <> JsonValueKind.String -> invalid $"property '{name}' must be a string"
     | Some value ->
         let text = value.GetString()
-        if isNull text then invalid $"property '{name}' must be a string" else Ok(Some text)
+        if isNull text then
+            invalid $"property '{name}' must be a string"
+        else
+            Ok(Some text)
 
 let private requiredInteger label name element =
     match property name element with
@@ -95,7 +97,10 @@ let private optionalArray name element =
     | Some value -> Ok(value.EnumerateArray() |> Seq.toList)
 
 let private pathComparison =
-    if OperatingSystem.IsWindows() then StringComparison.OrdinalIgnoreCase else StringComparison.Ordinal
+    if OperatingSystem.IsWindows() then
+        StringComparison.OrdinalIgnoreCase
+    else
+        StringComparison.Ordinal
 
 let private normalizePath (path: string) =
     let fullPath = Path.GetFullPath path
@@ -113,8 +118,7 @@ let private pathIsWithin (root: string) (candidate: string) =
         else
             root + string Path.DirectorySeparatorChar
 
-    candidate.Equals(root, pathComparison)
-    || candidate.StartsWith(prefix, pathComparison)
+    candidate.Equals(root, pathComparison) || candidate.StartsWith(prefix, pathComparison)
 
 let private isReparsePoint (path: string) =
     (File.Exists path || Directory.Exists path)
@@ -176,51 +180,71 @@ let private parseKind value =
     | "research" -> Ok Research
     | _ -> invalid "kind must be 'execution' or 'research'"
 
-let private parseCreateAcceptance element =
-    result {
-        let! item = objectProperties "acceptance criterion" element [ "id"; "text" ] [ "id"; "text" ]
-        let! id = requiredString "acceptance criterion" "id" item
-        let! text = requiredString "acceptance criterion" "text" item
-        return id, text
-    }
+let private parseCreateAcceptance element = result {
+    let! item = objectProperties "acceptance criterion" element [ "id"; "text" ] [ "id"; "text" ]
+    let! id = requiredString "acceptance criterion" "id" item
+    let! text = requiredString "acceptance criterion" "text" item
+    return id, text
+}
 
-let rec private parseWorkSpec element =
-    result {
-        let! item = objectProperties "work item" element [ "id"; "title"; "children"; "dependsOn" ] [ "id"; "title"; "children" ]
-        let! id = requiredString "work item" "id" item
-        let! title = requiredString "work item" "title" item
-        let! dependenciesJson = optionalArray "dependsOn" item
-        let! dependsOn = strings "dependsOn" dependenciesJson
-        let! childrenJson = requiredArray "work item" "children" item
-        let! children = childrenJson |> List.map parseWorkSpec |> collectResults
-        return { Id = id; Title = title; DependsOn = dependsOn; Children = children }
-    }
+let rec private parseWorkSpec element = result {
+    let! item =
+        objectProperties "work item" element [ "id"; "title"; "children"; "dependsOn" ] [ "id"; "title"; "children" ]
+    let! id = requiredString "work item" "id" item
+    let! title = requiredString "work item" "title" item
+    let! dependenciesJson = optionalArray "dependsOn" item
+    let! dependsOn = strings "dependsOn" dependenciesJson
+    let! childrenJson = requiredArray "work item" "children" item
+    let! children = childrenJson |> List.map parseWorkSpec |> collectResults
+    return { Id = id; Title = title; DependsOn = dependsOn; Children = children }
+}
 
-let private parseCreate element =
-    result {
-        let! args = objectProperties "task_create arguments" element [ "projectRoot"; "taskId"; "title"; "kind"; "profile"; "acceptanceCriteria"; "workItems" ] [ "projectRoot"; "taskId"; "title"; "kind"; "acceptanceCriteria"; "workItems" ]
-        let! rootText = requiredString "task_create arguments" "projectRoot" args
-        let! root = validateProjectRoot rootText
-        let! id = requiredString "task_create arguments" "taskId" args
-        let! title = requiredString "task_create arguments" "title" args
-        let! kindText = requiredString "task_create arguments" "kind" args
-        let! kind = parseKind kindText
-        let! profile = optionalString "task_create arguments" "profile" args
-        let! acceptanceJson = requiredArray "task_create arguments" "acceptanceCriteria" args
-        let! acceptance = acceptanceJson |> List.map parseCreateAcceptance |> collectResults
-        let! workJson = requiredArray "task_create arguments" "workItems" args
-        let! work = workJson |> List.map parseWorkSpec |> collectResults
-        return CreateTask { Root = root; ProfileId = profile; Request = { Id = id; Title = title; Kind = kind; AcceptanceCriteria = acceptance; WorkItems = work } }
-    }
+let private parseCreate element = result {
+    let! args =
+        objectProperties "task_create arguments" element [ "projectRoot"; "taskId"; "title"; "kind"; "profile"; "acceptanceCriteria"; "workItems" ] [
+            "projectRoot"
+            "taskId"
+            "title"
+            "kind"
+            "acceptanceCriteria"
+            "workItems"
+        ]
+    let! rootText = requiredString "task_create arguments" "projectRoot" args
+    let! root = validateProjectRoot rootText
+    let! id = requiredString "task_create arguments" "taskId" args
+    let! title = requiredString "task_create arguments" "title" args
+    let! kindText = requiredString "task_create arguments" "kind" args
+    let! kind = parseKind kindText
+    let! profile = optionalString "task_create arguments" "profile" args
+    let! acceptanceJson = requiredArray "task_create arguments" "acceptanceCriteria" args
+    let! acceptance = acceptanceJson |> List.map parseCreateAcceptance |> collectResults
+    let! workJson = requiredArray "task_create arguments" "workItems" args
+    let! work = workJson |> List.map parseWorkSpec |> collectResults
+    return
+        CreateTask {
+            Root = root
+            ProfileId = profile
+            Request = {
+                Id = id
+                Title = title
+                Kind = kind
+                AcceptanceCriteria = acceptance
+                WorkItems = work
+            }
+        }
+}
 
-let private parseDecisionRef name element =
-    optionalString "command" name element |> Result.map (Option.map DecisionRef)
+let private parseDecisionRef name element = optionalString "command" name element |> Result.map (Option.map DecisionRef)
 
 let private commandObject commandType element allowed required =
     objectProperties "task_apply command" element ("type" :: allowed) ("type" :: required)
     |> Result.bind (fun command ->
         requiredString "task_apply command" "type" command
-        |> Result.bind (fun actual -> if actual = commandType then Ok command else invalid $"task_apply command type must be '{commandType}'"))
+        |> Result.bind (fun actual ->
+            if actual = commandType then
+                Ok command
+            else
+                invalid $"task_apply command type must be '{commandType}'"))
 
 let private parseGuardRequirement
     (requirementText: string option)
@@ -232,494 +256,642 @@ let private parseGuardRequirement
     match requirementText with
     | None
     | Some WireKeys.EvidenceRequired ->
-        Ok(EvidenceRequired { Kind = kind; MinimumCount = minimumCount; ProducerRole = producerRole; RequireIndependentProducer = independent })
-    | Some WireKeys.ChecklistRequired when minimumCount = 1 && producerRole.IsNone && not independent ->
-        Ok(ChecklistRequired kind)
+        Ok(
+            EvidenceRequired {
+                Kind = kind
+                MinimumCount = minimumCount
+                ProducerRole = producerRole
+                RequireIndependentProducer = independent
+            }
+        )
+    | Some WireKeys.ChecklistRequired when minimumCount = 1 && producerRole.IsNone && not independent -> Ok(ChecklistRequired kind)
     | Some WireKeys.ChecklistRequired ->
         invalid $"a {WireKeys.ChecklistRequired} guard has a fixed minimumCount of 1 and no producerRole or independent constraint"
     | Some other -> invalid $"requirement '{other}' is not supported"
 
-let private parsePlanException label element =
-    result {
-        let! entry = objectProperties label element [ "guardId"; "reason" ] [ "guardId"; "reason" ]
-        let! guardId = requiredString label "guardId" entry
-        let! reason = requiredString label "reason" entry
-        return { GuardId = guardId; Reason = reason }
-    }
+let private parsePlanException label element = result {
+    let! entry = objectProperties label element [ "guardId"; "reason" ] [ "guardId"; "reason" ]
+    let! guardId = requiredString label "guardId" entry
+    let! reason = requiredString label "reason" entry
+    return { GuardId = guardId; Reason = reason }
+}
 
-let private parseChecklistCriterion element =
-    result {
-        let label = "checklist criterion"
-        let! criterion = objectProperties label element [ WireKeys.CriterionId; WireKeys.CriterionText; WireKeys.Files ] [ WireKeys.CriterionId; WireKeys.CriterionText ]
-        let! id = requiredString label WireKeys.CriterionId criterion
-        let! text = requiredString label WireKeys.CriterionText criterion
-        let! filesJson = optionalArray WireKeys.Files criterion
-        let! files = strings WireKeys.Files filesJson
-        return ({ Id = id; Text = text; Files = files }: ChecklistCriterion)
-    }
+let private parseChecklistCriterion element = result {
+    let label = "checklist criterion"
+    let! criterion =
+        objectProperties label element [ WireKeys.CriterionId; WireKeys.CriterionText; WireKeys.Files ] [ WireKeys.CriterionId; WireKeys.CriterionText ]
+    let! id = requiredString label WireKeys.CriterionId criterion
+    let! text = requiredString label WireKeys.CriterionText criterion
+    let! filesJson = optionalArray WireKeys.Files criterion
+    let! files = strings WireKeys.Files filesJson
+    return ({ Id = id; Text = text; Files = files }: ChecklistCriterion)
+}
 
-let private parseChecklistResult element =
-    result {
-        let label = "checklist result"
-        let! resultObject = objectProperties label element [ WireKeys.CriterionId; WireKeys.Outcome; WireKeys.EvidenceRefs; WireKeys.Reason ] [ WireKeys.CriterionId; WireKeys.Outcome ]
-        let! id = requiredString label WireKeys.CriterionId resultObject
-        let! outcomeText = requiredString label WireKeys.Outcome resultObject
-        let! refsJson = optionalArray WireKeys.EvidenceRefs resultObject
-        let! refs = strings WireKeys.EvidenceRefs refsJson
-        let! reason = optionalString label WireKeys.Reason resultObject
-        let! outcome =
-            match outcomeText, reason, refs with
-            | WireKeys.Passed, None, _ -> Ok(Passed refs)
-            | WireKeys.Failed, None, _ -> Ok(Failed refs)
-            | WireKeys.Passed, Some _, _ -> invalid $"a {WireKeys.Passed} result cannot carry a reason"
-            | WireKeys.Failed, Some _, _ -> invalid $"a {WireKeys.Failed} result cannot carry a reason"
-            | WireKeys.NotApplicable, Some text, [] -> Ok(NotApplicableCriterion text)
-            | WireKeys.NotApplicable, _, _ -> invalid $"{WireKeys.NotApplicable} requires a reason and cannot carry evidence references"
-            | _ -> invalid $"outcome must be '{WireKeys.Passed}', '{WireKeys.Failed}' or '{WireKeys.NotApplicable}'"
-        return id, outcome
-    }
+let private parseChecklistResult element = result {
+    let label = "checklist result"
+    let! resultObject =
+        objectProperties label element [ WireKeys.CriterionId; WireKeys.Outcome; WireKeys.EvidenceRefs; WireKeys.Reason ] [
+            WireKeys.CriterionId
+            WireKeys.Outcome
+        ]
+    let! id = requiredString label WireKeys.CriterionId resultObject
+    let! outcomeText = requiredString label WireKeys.Outcome resultObject
+    let! refsJson = optionalArray WireKeys.EvidenceRefs resultObject
+    let! refs = strings WireKeys.EvidenceRefs refsJson
+    let! reason = optionalString label WireKeys.Reason resultObject
+    let! outcome =
+        match outcomeText, reason, refs with
+        | WireKeys.Passed, None, _ -> Ok(Passed refs)
+        | WireKeys.Failed, None, _ -> Ok(Failed refs)
+        | WireKeys.Passed, Some _, _ -> invalid $"a {WireKeys.Passed} result cannot carry a reason"
+        | WireKeys.Failed, Some _, _ -> invalid $"a {WireKeys.Failed} result cannot carry a reason"
+        | WireKeys.NotApplicable, Some text, [] -> Ok(NotApplicableCriterion text)
+        | WireKeys.NotApplicable, _, _ -> invalid $"{WireKeys.NotApplicable} requires a reason and cannot carry evidence references"
+        | _ -> invalid $"outcome must be '{WireKeys.Passed}', '{WireKeys.Failed}' or '{WireKeys.NotApplicable}'"
+    return id, outcome
+}
 
-let private parseReviewItem element =
-    result {
-        let! item = objectProperties "review item" element [ "path"; "contentId" ] [ "path"; "contentId" ]
-        let! path = requiredString "review item" "path" item
-        let! contentId = requiredString "review item" "contentId" item
-        return ({ Path = path; ContentId = contentId }: FileIdentity)
-    }
+let private parseReviewItem element = result {
+    let! item = objectProperties "review item" element [ "path"; "contentId" ] [ "path"; "contentId" ]
+    let! path = requiredString "review item" "path" item
+    let! contentId = requiredString "review item" "contentId" item
+    return ({ Path = path; ContentId = contentId }: FileIdentity)
+}
 
-let private parseContractPatch element =
-    result {
-        let! typeObject =
-            objectProperties
-                "contract patch"
-                element
-                [ "type"; "id"; "text"; "target"; "checkpoint"; "kind"; WireKeys.Requirement; "minimumCount"; "producerRole"; "independent"; "applicability"; "waiver"; "title"; "parentId"; "dependsOn" ]
-                [ "type" ]
-        let! patchType = requiredString "contract patch" "type" typeObject
-        let! patch =
-            match patchType with
-            | "addAcceptanceCriterion"
-            | "updateAcceptanceCriterion" ->
-                objectProperties "contract patch" element [ "type"; "id"; "text" ] [ "type"; "id"; "text" ]
-            | "addGuard" ->
-                objectProperties
-                    "contract patch"
-                    element
-                    [ "type"; "id"; "target"; "checkpoint"; "kind"; WireKeys.Requirement; "minimumCount"; "producerRole"; "independent"; "applicability"; "waiver" ]
-                    [ "type"; "id"; "target"; "checkpoint"; "kind" ]
-            | "removeGuard"
-            | "removeAcceptanceCriterion" ->
-                objectProperties "contract patch" element [ "type"; "id" ] [ "type"; "id" ]
-            | "setObjective"
-            | "setScope"
-            | "setNonGoals" ->
-                objectProperties "contract patch" element [ "type"; "text" ] [ "type"; "text" ]
-            | "addWorkItem" ->
-                objectProperties "contract patch" element [ "type"; "id"; "title"; "parentId"; "dependsOn" ] [ "type"; "id"; "title" ]
-            | "updateWorkItem" ->
-                objectProperties "contract patch" element [ "type"; "id"; "title" ] [ "type"; "id"; "title" ]
-            | "removeWorkItem" ->
-                objectProperties "contract patch" element [ "type"; "id" ] [ "type"; "id" ]
-            | "setDependencies" ->
-                objectProperties "contract patch" element [ "type"; "id"; "dependsOn" ] [ "type"; "id"; "dependsOn" ]
-            | _ -> invalid $"contract patch type '{patchType}' is not supported"
-
+let private parseContractPatch element = result {
+    let! typeObject =
+        objectProperties "contract patch" element [
+            "type"
+            "id"
+            "text"
+            "target"
+            "checkpoint"
+            "kind"
+            WireKeys.Requirement
+            "minimumCount"
+            "producerRole"
+            "independent"
+            "applicability"
+            "waiver"
+            "title"
+            "parentId"
+            "dependsOn"
+        ] [ "type" ]
+    let! patchType = requiredString "contract patch" "type" typeObject
+    let! patch =
         match patchType with
-        | "addAcceptanceCriterion" ->
-            let! id = requiredString "contract patch" "id" patch
-            let! text = requiredString "contract patch" "text" patch
-            return ContractPatch.AddAcceptanceCriterion { Id = id; Text = text }
+        | "addAcceptanceCriterion"
+        | "updateAcceptanceCriterion" -> objectProperties "contract patch" element [ "type"; "id"; "text" ] [ "type"; "id"; "text" ]
         | "addGuard" ->
-            let! id = requiredString "contract patch" "id" patch
-            let! targetText = requiredString "contract patch" "target" patch
-            let! checkpointText = requiredString "contract patch" "checkpoint" patch
-            let! kindText = requiredString "contract patch" "kind" patch
-            let! target = parseGuardTarget targetText |> Result.mapError renderError
-            let! checkpoint = parseGuardCheckpoint checkpointText |> Result.mapError renderError
-            let! kind = parseEvidenceKind kindText |> Result.mapError renderError
-            let! requirementText = optionalString "contract patch" WireKeys.Requirement patch
-            let! minimumCount = optionalInteger "minimumCount" patch 1
-            let! producerRole = optionalString "contract patch" "producerRole" patch
-            let! independent = optionalBoolean "independent" patch false
-            let! requirement = parseGuardRequirement requirementText kind minimumCount producerRole independent
-            let! applicabilityText = optionalString "contract patch" "applicability" patch
-            let! waiverText = optionalString "contract patch" "waiver" patch
-            let! applicability = applicabilityText |> Option.map parseApplicability |> Option.defaultValue (Ok Always) |> Result.mapError renderError
-            let! waiver = waiverText |> Option.map parseWaiver |> Option.defaultValue (Ok NotWaivable) |> Result.mapError renderError
-            return ContractPatch.AddGuard { Id = id; Target = target; Checkpoint = checkpoint; Requirement = requirement; Applicability = applicability; Waiver = waiver }
-        | "removeGuard" ->
-            let! id = requiredString "contract patch" "id" patch
-            return ContractPatch.RemoveGuard id
-        | "updateAcceptanceCriterion" ->
-            let! id = requiredString "contract patch" "id" patch
-            let! text = requiredString "contract patch" "text" patch
-            return ContractPatch.UpdateAcceptanceCriterion(id, text)
-        | "removeAcceptanceCriterion" ->
-            let! id = requiredString "contract patch" "id" patch
-            return ContractPatch.RemoveAcceptanceCriterion id
-        | "setObjective" ->
-            let! text = requiredString "contract patch" "text" patch
-            return ContractPatch.SetObjective text
-        | "setScope" ->
-            let! text = requiredString "contract patch" "text" patch
-            return ContractPatch.SetScope text
-        | "setNonGoals" ->
-            let! text = requiredString "contract patch" "text" patch
-            return ContractPatch.SetNonGoals text
-        | "addWorkItem" ->
-            let! id = requiredString "contract patch" "id" patch
-            let! title = requiredString "contract patch" "title" patch
-            let! parentId = optionalString "contract patch" "parentId" patch
-            let! dependenciesJson = optionalArray "dependsOn" patch
-            let! dependencies = strings "dependsOn" dependenciesJson
-            return ContractPatch.AddWorkItem { Id = id; Title = title; ParentId = parentId; DependsOn = dependencies }
-        | "updateWorkItem" ->
-            let! id = requiredString "contract patch" "id" patch
-            let! title = requiredString "contract patch" "title" patch
-            return ContractPatch.UpdateWorkItem(id, title)
-        | "removeWorkItem" ->
-            let! id = requiredString "contract patch" "id" patch
-            return ContractPatch.RemoveWorkItem id
-        | "setDependencies" ->
-            let! id = requiredString "contract patch" "id" patch
-            let! dependenciesJson = requiredArray "contract patch" "dependsOn" patch
-            let! dependencies = strings "dependsOn" dependenciesJson
-            return ContractPatch.SetDependencies(id, dependencies)
-        | _ -> return! invalid $"contract patch type '{patchType}' is not supported"
-    }
+            objectProperties "contract patch" element [
+                "type"
+                "id"
+                "target"
+                "checkpoint"
+                "kind"
+                WireKeys.Requirement
+                "minimumCount"
+                "producerRole"
+                "independent"
+                "applicability"
+                "waiver"
+            ] [ "type"; "id"; "target"; "checkpoint"; "kind" ]
+        | "removeGuard"
+        | "removeAcceptanceCriterion" -> objectProperties "contract patch" element [ "type"; "id" ] [ "type"; "id" ]
+        | "setObjective"
+        | "setScope"
+        | "setNonGoals" -> objectProperties "contract patch" element [ "type"; "text" ] [ "type"; "text" ]
+        | "addWorkItem" -> objectProperties "contract patch" element [ "type"; "id"; "title"; "parentId"; "dependsOn" ] [ "type"; "id"; "title" ]
+        | "updateWorkItem" -> objectProperties "contract patch" element [ "type"; "id"; "title" ] [ "type"; "id"; "title" ]
+        | "removeWorkItem" -> objectProperties "contract patch" element [ "type"; "id" ] [ "type"; "id" ]
+        | "setDependencies" -> objectProperties "contract patch" element [ "type"; "id"; "dependsOn" ] [ "type"; "id"; "dependsOn" ]
+        | _ -> invalid $"contract patch type '{patchType}' is not supported"
 
-let private parseCommand element =
-    result {
-        let! rawType = requiredString "task_apply command" "type" element
-        match rawType with
-        | "start" ->
-            let! command = commandObject "start" element [ "workItemId" ] [ "workItemId" ]
-            let! id = requiredString "task_apply command" "workItemId" command
-            return StartWorkItem id
-        | "complete-work" ->
-            let! command = commandObject "complete-work" element [ "workItemId"; "result"; "evidenceRefs" ] [ "workItemId"; "result" ]
-            let! id = requiredString "task_apply command" "workItemId" command
-            let! resultText = requiredString "task_apply command" "result" command
-            let! evidenceJson = optionalArray "evidenceRefs" command
-            let! evidenceRefs = strings "evidenceRefs" evidenceJson
-            return CompleteWorkItem(id, { Result = resultText; EvidenceRefs = evidenceRefs })
-        | "wait" ->
-            let! command = commandObject "wait" element [ "workItemId"; "resumeCondition" ] [ "workItemId"; "resumeCondition" ]
-            let! id = requiredString "task_apply command" "workItemId" command
-            let! condition = requiredString "task_apply command" "resumeCondition" command
-            return WaitWorkItem(id, ResumeCondition condition)
-        | "block" ->
-            let! command = commandObject "block" element [ "workItemId"; "blocker" ] [ "workItemId"; "blocker" ]
-            let! id = requiredString "task_apply command" "workItemId" command
-            let! blocker = requiredString "task_apply command" "blocker" command
-            return BlockWorkItem(id, Blocker blocker)
-        | "resume" ->
-            let! command = commandObject "resume" element [ "workItemId"; "observationRef" ] [ "workItemId" ]
-            let! id = requiredString "task_apply command" "workItemId" command
-            let! observation = optionalString "task_apply command" "observationRef" command
-            return ResumeWorkItem(id, observation |> Option.map ObservationRef)
-        | "rebind-owner" ->
-            let! command = commandObject "rebind-owner" element [ "workItemId"; "role"; "agentId"; "reason" ] [ "workItemId"; "role"; "reason" ]
-            let! id = requiredString "task_apply command" "workItemId" command
-            let! role = requiredString "task_apply command" "role" command
-            let! agentId = optionalString "task_apply command" "agentId" command
-            let! reason = requiredString "task_apply command" "reason" command
-            return RebindOwner(id, { Role = role; AgentId = agentId }, reason)
-        | "add-evidence" ->
-            let! command = commandObject "add-evidence" element [ "id"; "kind"; "source"; "summary"; "subject"; "producerRole"; "producerId"; "reference" ] [ "id"; "kind"; "source"; "summary" ]
-            let! id = requiredString "task_apply command" "id" command
-            let! kindText = requiredString "task_apply command" "kind" command
-            let! kind = parseEvidenceKind kindText |> Result.mapError renderError
-            let! source = requiredString "task_apply command" "source" command
-            let! summary = requiredString "task_apply command" "summary" command
-            let! subject = optionalString "task_apply command" "subject" command
-            let! producerRole = optionalString "task_apply command" "producerRole" command
-            let! producerId = optionalString "task_apply command" "producerId" command
-            let! reference = optionalString "task_apply command" "reference" command
-            return AddEvidence { Id = id; Kind = kind; Source = EvidenceSource source; Subject = subject; ProducerRole = producerRole; ProducerId = producerId; Reference = reference; Summary = summary }
-        | "supersede-evidence" ->
-            let! command = commandObject "supersede-evidence" element [ "evidenceId"; "reason" ] [ "evidenceId"; "reason" ]
-            let! id = requiredString "task_apply command" "evidenceId" command
-            let! reason = requiredString "task_apply command" "reason" command
-            return SupersedeEvidence(id, reason)
-        | "verify" ->
-            let! command = commandObject "verify" element [ "acceptanceId"; "evidenceRefs" ] [ "acceptanceId"; "evidenceRefs" ]
-            let! id = requiredString "task_apply command" "acceptanceId" command
-            let! refsJson = requiredArray "task_apply command" "evidenceRefs" command
-            let! refs = strings "evidenceRefs" refsJson
-            return VerifyAcceptanceCriterion(id, refs)
-        | "add-guard" ->
-            let! command = commandObject "add-guard" element [ "id"; "target"; "checkpoint"; "kind"; WireKeys.Requirement; "minimumCount"; "producerRole"; "independent"; "applicability"; "waiver" ] [ "id"; "target"; "checkpoint"; "kind" ]
-            let! id = requiredString "task_apply command" "id" command
-            let! targetText = requiredString "task_apply command" "target" command
-            let! checkpointText = requiredString "task_apply command" "checkpoint" command
-            let! kindText = requiredString "task_apply command" "kind" command
-            let! target = parseGuardTarget targetText |> Result.mapError renderError
-            let! checkpoint = parseGuardCheckpoint checkpointText |> Result.mapError renderError
-            let! kind = parseEvidenceKind kindText |> Result.mapError renderError
-            let! requirementText = optionalString "task_apply command" WireKeys.Requirement command
-            let! minimumCount = optionalInteger "minimumCount" command 1
-            let! producerRole = optionalString "task_apply command" "producerRole" command
-            let! independent = optionalBoolean "independent" command false
-            let! requirement = parseGuardRequirement requirementText kind minimumCount producerRole independent
-            let! applicabilityText = optionalString "task_apply command" "applicability" command
-            let! waiverText = optionalString "task_apply command" "waiver" command
-            let! applicability = applicabilityText |> Option.map parseApplicability |> Option.defaultValue (Ok Always) |> Result.mapError renderError
-            let! waiver = waiverText |> Option.map parseWaiver |> Option.defaultValue (Ok NotWaivable) |> Result.mapError renderError
-            return AddGuard { Id = id; Target = target; Checkpoint = checkpoint; Requirement = requirement; Applicability = applicability; Waiver = waiver }
-        | "register-checklist" ->
-            let! command = commandObject "register-checklist" element [ WireKeys.WorkItemId; WireKeys.Mandate; WireKeys.Criteria ] [ WireKeys.WorkItemId; WireKeys.Mandate; WireKeys.Criteria ]
-            let! workItemId = requiredString "task_apply command" WireKeys.WorkItemId command
-            let! mandateText = requiredString "task_apply command" WireKeys.Mandate command
-            let! mandate = parseEvidenceKind mandateText |> Result.mapError renderError
-            let! criteriaJson = requiredArray "task_apply command" WireKeys.Criteria command
-            let! criteria = criteriaJson |> List.map parseChecklistCriterion |> collectResults
-            return RegisterChecklist { WorkItemId = workItemId; Mandate = mandate; Criteria = criteria }
-        | "record-checklist-results" ->
-            let! command = commandObject "record-checklist-results" element [ WireKeys.WorkItemId; WireKeys.Mandate; WireKeys.ProducerRole; WireKeys.ProducerId; WireKeys.Results ] [ WireKeys.WorkItemId; WireKeys.Mandate; WireKeys.Results ]
-            let! workItemId = requiredString "task_apply command" WireKeys.WorkItemId command
-            let! mandateText = requiredString "task_apply command" WireKeys.Mandate command
-            let! mandate = parseEvidenceKind mandateText |> Result.mapError renderError
-            let! producerRole = optionalString "task_apply command" WireKeys.ProducerRole command
-            let! producerId = optionalString "task_apply command" WireKeys.ProducerId command
-            let! resultsJson = requiredArray "task_apply command" WireKeys.Results command
-            let! results = resultsJson |> List.map parseChecklistResult |> collectResults
-            return RecordChecklistResults { WorkItemId = workItemId; Mandate = mandate; ProducerRole = producerRole; ProducerId = producerId; Results = results }
-        | "establish-change-baseline" ->
-            let! command = commandObject "establish-change-baseline" element [ "baseRef"; "includes" ] []
-            let! baseRef = optionalString "task_apply command" "baseRef" command
-            let! includesJson = optionalArray "includes" command
-            let! includes = strings "includes" includesJson
-            return EstablishChangeBaseline({ BaseRef = baseRef; Includes = includes }: ChangeBaselineRequest)
-        | "record-review" ->
-            let! command = commandObject "record-review" element [ "scope"; "items" ] [ "scope"; "items" ]
-            let! scopeText = requiredString "task_apply command" "scope" command
-            let! scope = parseEvidenceKind scopeText |> Result.mapError renderError
-            let! itemsJson = requiredArray "task_apply command" "items" command
-            let! items = itemsJson |> List.map parseReviewItem |> collectResults
-            return RecordReview({ ReviewScope = scope; Items = items }: ReviewSubmission)
-        | "approve-plan" ->
-            let! command = commandObject "approve-plan" element [ "notApplicable"; "waive" ] []
-            let! notApplicableJson = optionalArray "notApplicable" command
-            let! notApplicable = notApplicableJson |> List.map (parsePlanException "notApplicable") |> collectResults
-            let! waiveJson = optionalArray "waive" command
-            let! waive = waiveJson |> List.map (parsePlanException "waive") |> collectResults
-            return ApprovePlan { NotApplicable = notApplicable; Waived = waive }
-        | "mark-not-applicable" ->
-            let! command = commandObject "mark-not-applicable" element [ "guardId"; "decisionRef" ] [ "guardId" ]
-            let! id = requiredString "task_apply command" "guardId" command
-            let! reference = parseDecisionRef "decisionRef" command
-            return MarkGuardNotApplicable(id, reference)
-        | "waive-guard" ->
-            let! command = commandObject "waive-guard" element [ "guardId"; "decisionRef" ] [ "guardId" ]
-            let! id = requiredString "task_apply command" "guardId" command
-            let! reference = parseDecisionRef "decisionRef" command
-            return WaiveGuard(id, reference)
-        | "add-decision" ->
-            let! command = commandObject "add-decision" element [ "kind"; "targets"; "rationale" ] [ "kind"; "targets"; "rationale" ]
-            let! kindText = requiredString "task_apply command" "kind" command
-            let! kind = parseDecisionKind kindText |> Result.mapError renderError
-            let! targetsJson = requiredArray "task_apply command" "targets" command
-            let! targetsText = strings "targets" targetsJson
-            let! targets = targetsText |> List.map parseDecisionTarget |> List.map (Result.mapError renderError) |> collectResults
-            let! rationale = requiredString "task_apply command" "rationale" command
-            return AddDecision { Kind = kind; Targets = targets; Rationale = rationale }
-        | "add-question" ->
-            let! command = commandObject "add-question" element [ "id"; "text"; "impact" ] [ "id"; "text"; "impact" ]
-            let! id = requiredString "task_apply command" "id" command
-            let! text = requiredString "task_apply command" "text" command
-            let! impactText = requiredString "task_apply command" "impact" command
-            let! impact = parseQuestionImpact impactText |> Result.mapError renderError
-            return AddQuestion { Id = id; Text = text; Impact = impact }
-        | "resolve-question" ->
-            let! command = commandObject "resolve-question" element [ "questionId"; "decisionRef" ] [ "questionId"; "decisionRef" ]
-            let! id = requiredString "task_apply command" "questionId" command
-            let! reference = requiredString "task_apply command" "decisionRef" command
-            return ResolveQuestion(id, DecisionRef reference)
-        | "reopen" ->
-            let! command = commandObject "reopen" element [ "reason"; "targets"; "decisionRef" ] [ "reason"; "targets" ]
-            let! reason = requiredString "task_apply command" "reason" command
-            let! targetsJson = requiredArray "task_apply command" "targets" command
-            let! targetsText = strings "targets" targetsJson
-            let! targets = targetsText |> List.map parseReopenTarget |> List.map (Result.mapError renderError) |> collectResults
-            let! decisionRef = parseDecisionRef "decisionRef" command
-            return ReopenTask { Reason = reason; DecisionRef = decisionRef; Targets = targets }
-        | "apply-contract-patch" ->
-            let! command = commandObject "apply-contract-patch" element [ "patch"; "decisionRef" ] [ "patch" ]
-            let! patchJson = match property "patch" command with Some value -> Ok value | None -> invalid "task_apply command is missing property 'patch'"
-            let! patch = parseContractPatch patchJson
-            let! decisionRef = parseDecisionRef "decisionRef" command
-            return ApplyContractPatch(patch, decisionRef)
-        | "reconcile-contract-drift" ->
-            let! command = commandObject "reconcile-contract-drift" element [ "plan" ] [ "plan" ]
-            let! planJson = match property "plan" command with Some value -> Ok value | None -> invalid "task_apply command is missing property 'plan'"
-            let! typeObject =
-                objectProperties
-                    "reconciliation plan"
-                    planJson
-                    [ "type"; "objective"; "scope"; "nonGoals"; "acceptanceCriteria" ]
-                    [ "type" ]
-            let! planType = requiredString "reconciliation plan" "type" typeObject
-            let! planObject =
-                match planType with
-                | "acceptExternalContract" ->
-                    objectProperties "reconciliation plan" planJson [ "type" ] [ "type" ]
-                | "restoreCanonicalContract" ->
-                    objectProperties
-                        "reconciliation plan"
-                        planJson
-                        [ "type"; "objective"; "scope"; "nonGoals"; "acceptanceCriteria" ]
-                        [ "type"; "objective"; "scope"; "nonGoals"; "acceptanceCriteria" ]
-                | _ -> invalid $"reconciliation plan type '{planType}' is not supported"
-            let! plan =
-                if planType = "acceptExternalContract" then
-                    Ok ReconciliationPlan.AcceptExternalContract
-                elif planType = "restoreCanonicalContract" then
-                    result {
-                        let! objective = requiredString "reconciliation plan" "objective" planObject
-                        let! scope = requiredString "reconciliation plan" "scope" planObject
-                        let! nonGoals = requiredString "reconciliation plan" "nonGoals" planObject
-                        let! criteriaJson = requiredArray "reconciliation plan" "acceptanceCriteria" planObject
-                        let! criteria = criteriaJson |> List.map parseCreateAcceptance |> collectResults
-                        return ReconciliationPlan.RestoreCanonicalContract { Objective = objective; Scope = scope; NonGoals = nonGoals; AcceptanceCriteria = criteria }
-                    }
-                else
-                    invalid $"reconciliation plan type '{planType}' is not supported"
-            return ReconcileContractDrift plan
-        | "reclassify-task" ->
-            let! command = commandObject "reclassify-task" element [ "kind"; "profile"; "reason" ] [ "reason" ]
-            let! kindText = optionalString "task_apply command" "kind" command
-            let! kind =
-                match kindText with
-                | None -> Ok None
-                | Some value -> parseKind value |> Result.map Some
-            let! profile = optionalString "task_apply command" "profile" command
-            let! reason = requiredString "task_apply command" "reason" command
-            return ReclassifyTask { Kind = kind; Profile = profile; Reason = reason }
-        | "reconcile-profile-drift" ->
-            let! _ = commandObject "reconcile-profile-drift" element [] []
-            return ReconcileProfileDrift
-        | "complete-task" ->
-            let! command = commandObject "complete-task" element [ "state"; "evidenceSummary"; "next" ] [ "state"; "evidenceSummary"; "next" ]
-            let! state = requiredString "task_apply command" "state" command
-            let! evidenceSummary = requiredString "task_apply command" "evidenceSummary" command
-            let! next = requiredString "task_apply command" "next" command
-            return CompleteTask { State = state; EvidenceSummary = evidenceSummary; Next = next }
-        | _ -> return! invalid $"task_apply command type '{rawType}' is not supported"
-    }
+    match patchType with
+    | "addAcceptanceCriterion" ->
+        let! id = requiredString "contract patch" "id" patch
+        let! text = requiredString "contract patch" "text" patch
+        return ContractPatch.AddAcceptanceCriterion { Id = id; Text = text }
+    | "addGuard" ->
+        let! id = requiredString "contract patch" "id" patch
+        let! targetText = requiredString "contract patch" "target" patch
+        let! checkpointText = requiredString "contract patch" "checkpoint" patch
+        let! kindText = requiredString "contract patch" "kind" patch
+        let! target = parseGuardTarget targetText |> Result.mapError renderError
+        let! checkpoint = parseGuardCheckpoint checkpointText |> Result.mapError renderError
+        let! kind = parseEvidenceKind kindText |> Result.mapError renderError
+        let! requirementText = optionalString "contract patch" WireKeys.Requirement patch
+        let! minimumCount = optionalInteger "minimumCount" patch 1
+        let! producerRole = optionalString "contract patch" "producerRole" patch
+        let! independent = optionalBoolean "independent" patch false
+        let! requirement = parseGuardRequirement requirementText kind minimumCount producerRole independent
+        let! applicabilityText = optionalString "contract patch" "applicability" patch
+        let! waiverText = optionalString "contract patch" "waiver" patch
+        let! applicability =
+            applicabilityText
+            |> Option.map parseApplicability
+            |> Option.defaultValue (Ok Always)
+            |> Result.mapError renderError
+        let! waiver =
+            waiverText
+            |> Option.map parseWaiver
+            |> Option.defaultValue (Ok NotWaivable)
+            |> Result.mapError renderError
+        return
+            ContractPatch.AddGuard {
+                Id = id
+                Target = target
+                Checkpoint = checkpoint
+                Requirement = requirement
+                Applicability = applicability
+                Waiver = waiver
+            }
+    | "removeGuard" ->
+        let! id = requiredString "contract patch" "id" patch
+        return ContractPatch.RemoveGuard id
+    | "updateAcceptanceCriterion" ->
+        let! id = requiredString "contract patch" "id" patch
+        let! text = requiredString "contract patch" "text" patch
+        return ContractPatch.UpdateAcceptanceCriterion(id, text)
+    | "removeAcceptanceCriterion" ->
+        let! id = requiredString "contract patch" "id" patch
+        return ContractPatch.RemoveAcceptanceCriterion id
+    | "setObjective" ->
+        let! text = requiredString "contract patch" "text" patch
+        return ContractPatch.SetObjective text
+    | "setScope" ->
+        let! text = requiredString "contract patch" "text" patch
+        return ContractPatch.SetScope text
+    | "setNonGoals" ->
+        let! text = requiredString "contract patch" "text" patch
+        return ContractPatch.SetNonGoals text
+    | "addWorkItem" ->
+        let! id = requiredString "contract patch" "id" patch
+        let! title = requiredString "contract patch" "title" patch
+        let! parentId = optionalString "contract patch" "parentId" patch
+        let! dependenciesJson = optionalArray "dependsOn" patch
+        let! dependencies = strings "dependsOn" dependenciesJson
+        return ContractPatch.AddWorkItem { Id = id; Title = title; ParentId = parentId; DependsOn = dependencies }
+    | "updateWorkItem" ->
+        let! id = requiredString "contract patch" "id" patch
+        let! title = requiredString "contract patch" "title" patch
+        return ContractPatch.UpdateWorkItem(id, title)
+    | "removeWorkItem" ->
+        let! id = requiredString "contract patch" "id" patch
+        return ContractPatch.RemoveWorkItem id
+    | "setDependencies" ->
+        let! id = requiredString "contract patch" "id" patch
+        let! dependenciesJson = requiredArray "contract patch" "dependsOn" patch
+        let! dependencies = strings "dependsOn" dependenciesJson
+        return ContractPatch.SetDependencies(id, dependencies)
+    | _ -> return! invalid $"contract patch type '{patchType}' is not supported"
+}
+
+let private parseCommand element = result {
+    let! rawType = requiredString "task_apply command" "type" element
+    match rawType with
+    | "start" ->
+        let! command = commandObject "start" element [ "workItemId" ] [ "workItemId" ]
+        let! id = requiredString "task_apply command" "workItemId" command
+        return StartWorkItem id
+    | "complete-work" ->
+        let! command =
+            commandObject "complete-work" element [ "workItemId"; "result"; "evidenceRefs" ] [ "workItemId"; "result" ]
+        let! id = requiredString "task_apply command" "workItemId" command
+        let! resultText = requiredString "task_apply command" "result" command
+        let! evidenceJson = optionalArray "evidenceRefs" command
+        let! evidenceRefs = strings "evidenceRefs" evidenceJson
+        return CompleteWorkItem(id, { Result = resultText; EvidenceRefs = evidenceRefs })
+    | "wait" ->
+        let! command =
+            commandObject "wait" element [ "workItemId"; "resumeCondition" ] [ "workItemId"; "resumeCondition" ]
+        let! id = requiredString "task_apply command" "workItemId" command
+        let! condition = requiredString "task_apply command" "resumeCondition" command
+        return WaitWorkItem(id, ResumeCondition condition)
+    | "block" ->
+        let! command = commandObject "block" element [ "workItemId"; "blocker" ] [ "workItemId"; "blocker" ]
+        let! id = requiredString "task_apply command" "workItemId" command
+        let! blocker = requiredString "task_apply command" "blocker" command
+        return BlockWorkItem(id, Blocker blocker)
+    | "resume" ->
+        let! command = commandObject "resume" element [ "workItemId"; "observationRef" ] [ "workItemId" ]
+        let! id = requiredString "task_apply command" "workItemId" command
+        let! observation = optionalString "task_apply command" "observationRef" command
+        return ResumeWorkItem(id, observation |> Option.map ObservationRef)
+    | "rebind-owner" ->
+        let! command =
+            commandObject "rebind-owner" element [ "workItemId"; "role"; "agentId"; "reason" ] [ "workItemId"; "role"; "reason" ]
+        let! id = requiredString "task_apply command" "workItemId" command
+        let! role = requiredString "task_apply command" "role" command
+        let! agentId = optionalString "task_apply command" "agentId" command
+        let! reason = requiredString "task_apply command" "reason" command
+        return RebindOwner(id, { Role = role; AgentId = agentId }, reason)
+    | "add-evidence" ->
+        let! command =
+            commandObject "add-evidence" element [ "id"; "kind"; "source"; "summary"; "subject"; "producerRole"; "producerId"; "reference" ] [
+                "id"
+                "kind"
+                "source"
+                "summary"
+            ]
+        let! id = requiredString "task_apply command" "id" command
+        let! kindText = requiredString "task_apply command" "kind" command
+        let! kind = parseEvidenceKind kindText |> Result.mapError renderError
+        let! source = requiredString "task_apply command" "source" command
+        let! summary = requiredString "task_apply command" "summary" command
+        let! subject = optionalString "task_apply command" "subject" command
+        let! producerRole = optionalString "task_apply command" "producerRole" command
+        let! producerId = optionalString "task_apply command" "producerId" command
+        let! reference = optionalString "task_apply command" "reference" command
+        return
+            AddEvidence {
+                Id = id
+                Kind = kind
+                Source = EvidenceSource source
+                Subject = subject
+                ProducerRole = producerRole
+                ProducerId = producerId
+                Reference = reference
+                Summary = summary
+            }
+    | "supersede-evidence" ->
+        let! command =
+            commandObject "supersede-evidence" element [ "evidenceId"; "reason" ] [ "evidenceId"; "reason" ]
+        let! id = requiredString "task_apply command" "evidenceId" command
+        let! reason = requiredString "task_apply command" "reason" command
+        return SupersedeEvidence(id, reason)
+    | "verify" ->
+        let! command =
+            commandObject "verify" element [ "acceptanceId"; "evidenceRefs" ] [ "acceptanceId"; "evidenceRefs" ]
+        let! id = requiredString "task_apply command" "acceptanceId" command
+        let! refsJson = requiredArray "task_apply command" "evidenceRefs" command
+        let! refs = strings "evidenceRefs" refsJson
+        return VerifyAcceptanceCriterion(id, refs)
+    | "add-guard" ->
+        let! command =
+            commandObject "add-guard" element [
+                "id"
+                "target"
+                "checkpoint"
+                "kind"
+                WireKeys.Requirement
+                "minimumCount"
+                "producerRole"
+                "independent"
+                "applicability"
+                "waiver"
+            ] [ "id"; "target"; "checkpoint"; "kind" ]
+        let! id = requiredString "task_apply command" "id" command
+        let! targetText = requiredString "task_apply command" "target" command
+        let! checkpointText = requiredString "task_apply command" "checkpoint" command
+        let! kindText = requiredString "task_apply command" "kind" command
+        let! target = parseGuardTarget targetText |> Result.mapError renderError
+        let! checkpoint = parseGuardCheckpoint checkpointText |> Result.mapError renderError
+        let! kind = parseEvidenceKind kindText |> Result.mapError renderError
+        let! requirementText = optionalString "task_apply command" WireKeys.Requirement command
+        let! minimumCount = optionalInteger "minimumCount" command 1
+        let! producerRole = optionalString "task_apply command" "producerRole" command
+        let! independent = optionalBoolean "independent" command false
+        let! requirement = parseGuardRequirement requirementText kind minimumCount producerRole independent
+        let! applicabilityText = optionalString "task_apply command" "applicability" command
+        let! waiverText = optionalString "task_apply command" "waiver" command
+        let! applicability =
+            applicabilityText
+            |> Option.map parseApplicability
+            |> Option.defaultValue (Ok Always)
+            |> Result.mapError renderError
+        let! waiver =
+            waiverText
+            |> Option.map parseWaiver
+            |> Option.defaultValue (Ok NotWaivable)
+            |> Result.mapError renderError
+        return
+            AddGuard {
+                Id = id
+                Target = target
+                Checkpoint = checkpoint
+                Requirement = requirement
+                Applicability = applicability
+                Waiver = waiver
+            }
+    | "register-checklist" ->
+        let! command =
+            commandObject "register-checklist" element [ WireKeys.WorkItemId; WireKeys.Mandate; WireKeys.Criteria ] [
+                WireKeys.WorkItemId
+                WireKeys.Mandate
+                WireKeys.Criteria
+            ]
+        let! workItemId = requiredString "task_apply command" WireKeys.WorkItemId command
+        let! mandateText = requiredString "task_apply command" WireKeys.Mandate command
+        let! mandate = parseEvidenceKind mandateText |> Result.mapError renderError
+        let! criteriaJson = requiredArray "task_apply command" WireKeys.Criteria command
+        let! criteria = criteriaJson |> List.map parseChecklistCriterion |> collectResults
+        return RegisterChecklist { WorkItemId = workItemId; Mandate = mandate; Criteria = criteria }
+    | "record-checklist-results" ->
+        let! command =
+            commandObject "record-checklist-results" element [
+                WireKeys.WorkItemId
+                WireKeys.Mandate
+                WireKeys.ProducerRole
+                WireKeys.ProducerId
+                WireKeys.Results
+            ] [ WireKeys.WorkItemId; WireKeys.Mandate; WireKeys.Results ]
+        let! workItemId = requiredString "task_apply command" WireKeys.WorkItemId command
+        let! mandateText = requiredString "task_apply command" WireKeys.Mandate command
+        let! mandate = parseEvidenceKind mandateText |> Result.mapError renderError
+        let! producerRole = optionalString "task_apply command" WireKeys.ProducerRole command
+        let! producerId = optionalString "task_apply command" WireKeys.ProducerId command
+        let! resultsJson = requiredArray "task_apply command" WireKeys.Results command
+        let! results = resultsJson |> List.map parseChecklistResult |> collectResults
+        return
+            RecordChecklistResults {
+                WorkItemId = workItemId
+                Mandate = mandate
+                ProducerRole = producerRole
+                ProducerId = producerId
+                Results = results
+            }
+    | "establish-change-baseline" ->
+        let! command = commandObject "establish-change-baseline" element [ "baseRef"; "includes" ] []
+        let! baseRef = optionalString "task_apply command" "baseRef" command
+        let! includesJson = optionalArray "includes" command
+        let! includes = strings "includes" includesJson
+        return EstablishChangeBaseline({ BaseRef = baseRef; Includes = includes }: ChangeBaselineRequest)
+    | "record-review" ->
+        let! command = commandObject "record-review" element [ "scope"; "items" ] [ "scope"; "items" ]
+        let! scopeText = requiredString "task_apply command" "scope" command
+        let! scope = parseEvidenceKind scopeText |> Result.mapError renderError
+        let! itemsJson = requiredArray "task_apply command" "items" command
+        let! items = itemsJson |> List.map parseReviewItem |> collectResults
+        return RecordReview({ ReviewScope = scope; Items = items }: ReviewSubmission)
+    | "approve-plan" ->
+        let! command = commandObject "approve-plan" element [ "notApplicable"; "waive" ] []
+        let! notApplicableJson = optionalArray "notApplicable" command
+        let! notApplicable = notApplicableJson |> List.map (parsePlanException "notApplicable") |> collectResults
+        let! waiveJson = optionalArray "waive" command
+        let! waive = waiveJson |> List.map (parsePlanException "waive") |> collectResults
+        return ApprovePlan { NotApplicable = notApplicable; Waived = waive }
+    | "mark-not-applicable" ->
+        let! command = commandObject "mark-not-applicable" element [ "guardId"; "decisionRef" ] [ "guardId" ]
+        let! id = requiredString "task_apply command" "guardId" command
+        let! reference = parseDecisionRef "decisionRef" command
+        return MarkGuardNotApplicable(id, reference)
+    | "waive-guard" ->
+        let! command = commandObject "waive-guard" element [ "guardId"; "decisionRef" ] [ "guardId" ]
+        let! id = requiredString "task_apply command" "guardId" command
+        let! reference = parseDecisionRef "decisionRef" command
+        return WaiveGuard(id, reference)
+    | "add-decision" ->
+        let! command =
+            commandObject "add-decision" element [ "kind"; "targets"; "rationale" ] [ "kind"; "targets"; "rationale" ]
+        let! kindText = requiredString "task_apply command" "kind" command
+        let! kind = parseDecisionKind kindText |> Result.mapError renderError
+        let! targetsJson = requiredArray "task_apply command" "targets" command
+        let! targetsText = strings "targets" targetsJson
+        let! targets =
+            targetsText
+            |> List.map parseDecisionTarget
+            |> List.map (Result.mapError renderError)
+            |> collectResults
+        let! rationale = requiredString "task_apply command" "rationale" command
+        return AddDecision { Kind = kind; Targets = targets; Rationale = rationale }
+    | "add-question" ->
+        let! command = commandObject "add-question" element [ "id"; "text"; "impact" ] [ "id"; "text"; "impact" ]
+        let! id = requiredString "task_apply command" "id" command
+        let! text = requiredString "task_apply command" "text" command
+        let! impactText = requiredString "task_apply command" "impact" command
+        let! impact = parseQuestionImpact impactText |> Result.mapError renderError
+        return AddQuestion { Id = id; Text = text; Impact = impact }
+    | "resolve-question" ->
+        let! command =
+            commandObject "resolve-question" element [ "questionId"; "decisionRef" ] [ "questionId"; "decisionRef" ]
+        let! id = requiredString "task_apply command" "questionId" command
+        let! reference = requiredString "task_apply command" "decisionRef" command
+        return ResolveQuestion(id, DecisionRef reference)
+    | "reopen" ->
+        let! command =
+            commandObject "reopen" element [ "reason"; "targets"; "decisionRef" ] [ "reason"; "targets" ]
+        let! reason = requiredString "task_apply command" "reason" command
+        let! targetsJson = requiredArray "task_apply command" "targets" command
+        let! targetsText = strings "targets" targetsJson
+        let! targets =
+            targetsText
+            |> List.map parseReopenTarget
+            |> List.map (Result.mapError renderError)
+            |> collectResults
+        let! decisionRef = parseDecisionRef "decisionRef" command
+        return ReopenTask { Reason = reason; DecisionRef = decisionRef; Targets = targets }
+    | "apply-contract-patch" ->
+        let! command = commandObject "apply-contract-patch" element [ "patch"; "decisionRef" ] [ "patch" ]
+        let! patchJson =
+            match property "patch" command with
+            | Some value -> Ok value
+            | None -> invalid "task_apply command is missing property 'patch'"
+        let! patch = parseContractPatch patchJson
+        let! decisionRef = parseDecisionRef "decisionRef" command
+        return ApplyContractPatch(patch, decisionRef)
+    | "reconcile-contract-drift" ->
+        let! command = commandObject "reconcile-contract-drift" element [ "plan" ] [ "plan" ]
+        let! planJson =
+            match property "plan" command with
+            | Some value -> Ok value
+            | None -> invalid "task_apply command is missing property 'plan'"
+        let! typeObject =
+            objectProperties "reconciliation plan" planJson [ "type"; "objective"; "scope"; "nonGoals"; "acceptanceCriteria" ] [ "type" ]
+        let! planType = requiredString "reconciliation plan" "type" typeObject
+        let! planObject =
+            match planType with
+            | "acceptExternalContract" -> objectProperties "reconciliation plan" planJson [ "type" ] [ "type" ]
+            | "restoreCanonicalContract" ->
+                objectProperties "reconciliation plan" planJson [ "type"; "objective"; "scope"; "nonGoals"; "acceptanceCriteria" ] [
+                    "type"
+                    "objective"
+                    "scope"
+                    "nonGoals"
+                    "acceptanceCriteria"
+                ]
+            | _ -> invalid $"reconciliation plan type '{planType}' is not supported"
+        let! plan =
+            if planType = "acceptExternalContract" then
+                Ok ReconciliationPlan.AcceptExternalContract
+            elif planType = "restoreCanonicalContract" then
+                result {
+                    let! objective = requiredString "reconciliation plan" "objective" planObject
+                    let! scope = requiredString "reconciliation plan" "scope" planObject
+                    let! nonGoals = requiredString "reconciliation plan" "nonGoals" planObject
+                    let! criteriaJson = requiredArray "reconciliation plan" "acceptanceCriteria" planObject
+                    let! criteria = criteriaJson |> List.map parseCreateAcceptance |> collectResults
+                    return
+                        ReconciliationPlan.RestoreCanonicalContract {
+                            Objective = objective
+                            Scope = scope
+                            NonGoals = nonGoals
+                            AcceptanceCriteria = criteria
+                        }
+                }
+            else
+                invalid $"reconciliation plan type '{planType}' is not supported"
+        return ReconcileContractDrift plan
+    | "reclassify-task" ->
+        let! command = commandObject "reclassify-task" element [ "kind"; "profile"; "reason" ] [ "reason" ]
+        let! kindText = optionalString "task_apply command" "kind" command
+        let! kind =
+            match kindText with
+            | None -> Ok None
+            | Some value -> parseKind value |> Result.map Some
+        let! profile = optionalString "task_apply command" "profile" command
+        let! reason = requiredString "task_apply command" "reason" command
+        return ReclassifyTask { Kind = kind; Profile = profile; Reason = reason }
+    | "reconcile-profile-drift" ->
+        let! _ = commandObject "reconcile-profile-drift" element [] []
+        return ReconcileProfileDrift
+    | "complete-task" ->
+        let! command =
+            commandObject "complete-task" element [ "state"; "evidenceSummary"; "next" ] [ "state"; "evidenceSummary"; "next" ]
+        let! state = requiredString "task_apply command" "state" command
+        let! evidenceSummary = requiredString "task_apply command" "evidenceSummary" command
+        let! next = requiredString "task_apply command" "next" command
+        return CompleteTask { State = state; EvidenceSummary = evidenceSummary; Next = next }
+    | _ -> return! invalid $"task_apply command type '{rawType}' is not supported"
+}
 
 let private isFingerprint (text: string) =
     text.Length = 64 && text |> Seq.forall (fun c -> Char.IsAsciiDigit c || (c >= 'a' && c <= 'f'))
 
 // task_apply and task_preview take the same command; only task_apply may carry a preview fingerprint.
-let private parseCommandRequest name (arguments: JsonElement) =
-    result {
-        let label = $"{name} arguments"
-        let required = [ "projectRoot"; "taskId"; "expectedStateRevision"; "command" ]
-        let allowed = if name = "task_apply" then required @ [ "previewFingerprint" ] else required
-        let! args = objectProperties label arguments allowed required
-        let! rootText = requiredString label "projectRoot" args
-        let! root = validateProjectRoot rootText
-        let! id = requiredString label "taskId" args
-        let! revision = requiredInteger label "expectedStateRevision" args
-        if revision < 0 then
-            return! invalid "property 'expectedStateRevision' must be non-negative"
-        let! commandJson =
-            match property "command" args with
-            | Some value -> Ok value
-            | None -> invalid $"{label} is missing property 'command'"
-        let! command = parseCommand commandJson
-        let! fingerprint = optionalString label "previewFingerprint" args
-        if fingerprint |> Option.exists (isFingerprint >> not) then
-            return! invalid "property 'previewFingerprint' must be a 64-character lowercase hexadecimal string"
-        return { Root = root; TaskId = id; ExpectedStateRevision = revision; Command = command; PreviewFingerprint = fingerprint }
+let private parseCommandRequest name (arguments: JsonElement) = result {
+    let label = $"{name} arguments"
+    let required = [ "projectRoot"; "taskId"; "expectedStateRevision"; "command" ]
+    let allowed = if name = "task_apply" then required @ [ "previewFingerprint" ] else required
+    let! args = objectProperties label arguments allowed required
+    let! rootText = requiredString label "projectRoot" args
+    let! root = validateProjectRoot rootText
+    let! id = requiredString label "taskId" args
+    let! revision = requiredInteger label "expectedStateRevision" args
+    if revision < 0 then
+        return! invalid "property 'expectedStateRevision' must be non-negative"
+    let! commandJson =
+        match property "command" args with
+        | Some value -> Ok value
+        | None -> invalid $"{label} is missing property 'command'"
+    let! command = parseCommand commandJson
+    let! fingerprint = optionalString label "previewFingerprint" args
+    if fingerprint |> Option.exists (isFingerprint >> not) then
+        return! invalid "property 'previewFingerprint' must be a 64-character lowercase hexadecimal string"
+    return {
+        Root = root
+        TaskId = id
+        ExpectedStateRevision = revision
+        Command = command
+        PreviewFingerprint = fingerprint
     }
+}
 
 let private parseOperation name (arguments: JsonElement) =
     match name with
     | "task_create" -> parseCreate arguments
-    | "task_get" ->
-        result {
-            let! args = objectProperties "task_get arguments" arguments [ "projectRoot"; "taskId" ] [ "projectRoot"; "taskId" ]
-            let! rootText = requiredString "task_get arguments" "projectRoot" args
-            let! root = validateProjectRoot rootText
-            let! id = requiredString "task_get arguments" "taskId" args
-            return GetTask { Root = root; TaskId = id }
-        }
-    | "task_validate" ->
-        result {
-            let! args = objectProperties "task_validate arguments" arguments [ "projectRoot"; "taskId" ] [ "projectRoot"; "taskId" ]
-            let! rootText = requiredString "task_validate arguments" "projectRoot" args
-            let! root = validateProjectRoot rootText
-            let! id = requiredString "task_validate arguments" "taskId" args
-            return ValidateTask { Root = root; TaskId = id }
-        }
+    | "task_get" -> result {
+        let! args =
+            objectProperties "task_get arguments" arguments [ "projectRoot"; "taskId" ] [ "projectRoot"; "taskId" ]
+        let! rootText = requiredString "task_get arguments" "projectRoot" args
+        let! root = validateProjectRoot rootText
+        let! id = requiredString "task_get arguments" "taskId" args
+        return GetTask { Root = root; TaskId = id }
+      }
+    | "task_validate" -> result {
+        let! args =
+            objectProperties "task_validate arguments" arguments [ "projectRoot"; "taskId" ] [ "projectRoot"; "taskId" ]
+        let! rootText = requiredString "task_validate arguments" "projectRoot" args
+        let! root = validateProjectRoot rootText
+        let! id = requiredString "task_validate arguments" "taskId" args
+        return ValidateTask { Root = root; TaskId = id }
+      }
     | "task_apply" -> parseCommandRequest "task_apply" arguments |> Result.map ApplyTask
     | _ -> invalid $"tool '{name}' is not registered"
 
-let private parseProjection name (arguments: JsonElement) =
-    result {
-        let pagination = if name = "task_ready" then [ "offset"; "limit" ] else []
-        let! args = objectProperties $"{name} arguments" arguments ([ "projectRoot"; "taskId" ] @ pagination) [ "projectRoot"; "taskId" ]
-        let! rootText = requiredString $"{name} arguments" "projectRoot" args
-        let! root = validateProjectRoot rootText
-        let! id = requiredString $"{name} arguments" "taskId" args
-        let! offset = optionalInteger "offset" args 0
-        let! limit = optionalInteger "limit" args 25
-        if offset < 0 then return! invalid "property 'offset' must be non-negative"
-        if limit < 1 || limit > 100 then return! invalid "property 'limit' must be between 1 and 100"
-        return { Root = root; TaskId = id; Ready = name = "task_ready"; Offset = offset; Limit = limit }
+let private parseProjection name (arguments: JsonElement) = result {
+    let pagination = if name = "task_ready" then [ "offset"; "limit" ] else []
+    let! args =
+        objectProperties $"{name} arguments" arguments ([ "projectRoot"; "taskId" ] @ pagination) [ "projectRoot"; "taskId" ]
+    let! rootText = requiredString $"{name} arguments" "projectRoot" args
+    let! root = validateProjectRoot rootText
+    let! id = requiredString $"{name} arguments" "taskId" args
+    let! offset = optionalInteger "offset" args 0
+    let! limit = optionalInteger "limit" args 25
+    if offset < 0 then
+        return! invalid "property 'offset' must be non-negative"
+    if limit < 1 || limit > 100 then
+        return! invalid "property 'limit' must be between 1 and 100"
+    return {
+        Root = root
+        TaskId = id
+        Ready = name = "task_ready"
+        Offset = offset
+        Limit = limit
     }
+}
 
-let private parseChanges (arguments: JsonElement) =
-    result {
-        let label = "task_changes arguments"
-        let! args = objectProperties label arguments [ "projectRoot"; "taskId"; "scope"; "view"; "offset"; "limit" ] [ "projectRoot"; "taskId"; "scope" ]
-        let! rootText = requiredString label "projectRoot" args
-        let! root = validateProjectRoot rootText
-        let! id = requiredString label "taskId" args
-        let! scope = requiredString label "scope" args
-        let! _ = parseEvidenceKind scope |> Result.mapError renderError
-        let! viewText = optionalString label "view" args
-        let! viewAll =
-            match viewText with
-            | None
-            | Some "remaining" -> Ok false
-            | Some "all" -> Ok true
-            | Some _ -> invalid "view must be 'remaining' or 'all'"
-        let! offset = optionalInteger "offset" args 0
-        let! limit = optionalInteger "limit" args 25
-        if offset < 0 then return! invalid "property 'offset' must be non-negative"
-        if limit < 1 || limit > 100 then return! invalid "property 'limit' must be between 1 and 100"
-        return ({ Root = root; TaskId = id; Scope = scope; ViewAll = viewAll; Offset = offset; Limit = limit }: ChangesOperation)
-    }
+let private parseChanges (arguments: JsonElement) = result {
+    let label = "task_changes arguments"
+    let! args =
+        objectProperties label arguments [ "projectRoot"; "taskId"; "scope"; "view"; "offset"; "limit" ] [ "projectRoot"; "taskId"; "scope" ]
+    let! rootText = requiredString label "projectRoot" args
+    let! root = validateProjectRoot rootText
+    let! id = requiredString label "taskId" args
+    let! scope = requiredString label "scope" args
+    let! _ = parseEvidenceKind scope |> Result.mapError renderError
+    let! viewText = optionalString label "view" args
+    let! viewAll =
+        match viewText with
+        | None
+        | Some "remaining" -> Ok false
+        | Some "all" -> Ok true
+        | Some _ -> invalid "view must be 'remaining' or 'all'"
+    let! offset = optionalInteger "offset" args 0
+    let! limit = optionalInteger "limit" args 25
+    if offset < 0 then
+        return! invalid "property 'offset' must be non-negative"
+    if limit < 1 || limit > 100 then
+        return! invalid "property 'limit' must be between 1 and 100"
+    return
+        ({
+            Root = root
+            TaskId = id
+            Scope = scope
+            ViewAll = viewAll
+            Offset = offset
+            Limit = limit
+        }
+        : ChangesOperation)
+}
 
-let private parseProfileQuery name (arguments: JsonElement) =
-    result {
-        let fields = if name = "profile_get" then [ "projectRoot"; "profile" ] else [ "projectRoot" ]
-        let! args = objectProperties $"{name} arguments" arguments fields fields
-        let! rootText = requiredString $"{name} arguments" "projectRoot" args
-        let! root = validateProjectRoot rootText
-        let! profileId =
-            if name = "profile_get" then requiredString $"{name} arguments" "profile" args |> Result.map Some
-            else Ok None
-        return root, profileId
-    }
+let private parseProfileQuery name (arguments: JsonElement) = result {
+    let fields = if name = "profile_get" then [ "projectRoot"; "profile" ] else [ "projectRoot" ]
+    let! args = objectProperties $"{name} arguments" arguments fields fields
+    let! rootText = requiredString $"{name} arguments" "projectRoot" args
+    let! root = validateProjectRoot rootText
+    let! profileId =
+        if name = "profile_get" then
+            requiredString $"{name} arguments" "profile" args |> Result.map Some
+        else
+            Ok None
+    return root, profileId
+}
 
-let private parseClean (arguments: JsonElement) =
-    result {
-        let! args = objectProperties "task_clean arguments" arguments [ "projectRoot"; "taskId"; "operation" ] [ "projectRoot"; "taskId"; "operation" ]
-        let! rootText = requiredString "task_clean arguments" "projectRoot" args
-        let! root = validateProjectRoot rootText
-        let! taskId = requiredString "task_clean arguments" "taskId" args
-        let! operationText = requiredString "task_clean arguments" "operation" args
-        let! operation =
-            match operationText with
-            | "cleanup" -> Ok CleanOperation.Cleanup
-            | "archive" -> Ok CleanOperation.Archive
-            | _ -> invalid "operation must be 'cleanup' or 'archive'"
-        return { Root = root; TaskId = taskId; Operation = operation }
-    }
+let private parseClean (arguments: JsonElement) = result {
+    let! args =
+        objectProperties "task_clean arguments" arguments [ "projectRoot"; "taskId"; "operation" ] [ "projectRoot"; "taskId"; "operation" ]
+    let! rootText = requiredString "task_clean arguments" "projectRoot" args
+    let! root = validateProjectRoot rootText
+    let! taskId = requiredString "task_clean arguments" "taskId" args
+    let! operationText = requiredString "task_clean arguments" "operation" args
+    let! operation =
+        match operationText with
+        | "cleanup" -> Ok CleanOperation.Cleanup
+        | "archive" -> Ok CleanOperation.Archive
+        | _ -> invalid "operation must be 'cleanup' or 'archive'"
+    return { Root = root; TaskId = taskId; Operation = operation }
+}
 
 let private errorCode error =
     match error with
@@ -810,10 +982,15 @@ let private confirm (server: McpServer) (cancellationToken: CancellationToken) (
             let schema = ElicitRequestParams.RequestSchema()
             schema.Properties["confirm"] <- ElicitRequestParams.BooleanSchema()
             schema.Required <- [| "confirm" |]
-            let! response = server.ElicitAsync(ElicitRequestParams(Message = message, RequestedSchema = schema), cancellationToken)
+            let! response =
+                server.ElicitAsync(ElicitRequestParams(Message = message, RequestedSchema = schema), cancellationToken)
             // The answer can arrive after the call was cancelled or stdin closed; that also denies.
             cancellationToken.ThrowIfCancellationRequested()
-            return if isConfirmed response then Some("workflow-server:" + Guid.NewGuid().ToString("N")) else None
+            return
+                if isConfirmed response then
+                    Some("workflow-server:" + Guid.NewGuid().ToString("N"))
+                else
+                    None
         with _ ->
             return None
     }
@@ -831,7 +1008,7 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
             if name = "profile_list" || name = "profile_get" then
                 match parseProfileQuery name arguments with
                 | Error message -> return failure (InvalidInput message)
-                | Ok (root, profileId) ->
+                | Ok(root, profileId) ->
                     let! resolved = resolveProfiles profilesDirectory root
                     match resolved with
                     | Error error -> return failure error
@@ -879,11 +1056,11 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
             elif name = "task_get" then
                 match parseOperation name arguments with
                 | Error message -> return failure (InvalidInput message)
-                | Ok (GetTask parsed) ->
+                | Ok(GetTask parsed) ->
                     let! result = executeGet parsed
                     match result with
                     | Error error -> return failure error
-                    | Ok (task, statuses) ->
+                    | Ok(task, statuses) ->
                         let payload = JsonObject()
                         payload["ok"] <- node true
                         payload["task"] <- JsonNode.Parse(serialize task)
@@ -891,19 +1068,23 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
                             payload["checklistStatus"] <-
                                 JsonSerializer.SerializeToNode(
                                     statuses
-                                    |> List.map (fun status ->
-                                        {| workItemId = status.WorkItemId
-                                           mandate = evidenceKindToString status.Mandate
-                                           completeness =
+                                    |> List.map (fun status -> {|
+                                        workItemId = status.WorkItemId
+                                        mandate = evidenceKindToString status.Mandate
+                                        completeness =
                                             if status.Assessed = 0 then "none"
                                             elif status.Missing.IsEmpty && status.Stale.IsEmpty then "complete"
                                             else "partial"
-                                           outcome =
-                                            if not status.Failed.IsEmpty then "defects"
-                                            elif status.Assessed > 0 && status.Missing.IsEmpty && status.Stale.IsEmpty then "noDefects"
-                                            else "notAssessed"
-                                           missing = status.Missing
-                                           stale = status.Stale |})
+                                        outcome =
+                                            if not status.Failed.IsEmpty then
+                                                "defects"
+                                            elif status.Assessed > 0 && status.Missing.IsEmpty && status.Stale.IsEmpty then
+                                                "noDefects"
+                                            else
+                                                "notAssessed"
+                                        missing = status.Missing
+                                        stale = status.Stale
+                                    |})
                                 )
                         return McpAdapter.result false payload
                 | Ok _ -> return failure (InternalFailure "invalid task_get operation")
@@ -913,7 +1094,7 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
                 | Ok operation ->
                     let! result =
                         match operation with
-                        | ApplyTask (apply: ApplyOperation) ->
+                        | ApplyTask(apply: ApplyOperation) ->
                             executeApplyWithTrustedConfirmation
                                 profilesDirectory
                                 apply
@@ -978,8 +1159,7 @@ let main args =
     let profilesDirectory =
         match args with
         | [||] -> Ok None
-        | [| "--profiles-directory"; path |] when Path.IsPathFullyQualified path && Directory.Exists path ->
-            Ok(Some(Path.GetFullPath path))
+        | [| "--profiles-directory"; path |] when Path.IsPathFullyQualified path && Directory.Exists path -> Ok(Some(Path.GetFullPath path))
         | _ -> Error "expected no arguments or --profiles-directory <existing absolute directory>"
 
     match profilesDirectory with

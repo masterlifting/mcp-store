@@ -19,11 +19,7 @@ type VmError =
     | BaseRequired of string
     | Busy of string
 
-type Guest =
-    { Provider: Provider
-      Id: Guid
-      Created: DateTimeOffset
-      Connected: bool }
+type Guest = { Provider: Provider; Id: Guid; Created: DateTimeOffset; Connected: bool }
 
 type Reconciliation =
     | Ready
@@ -70,11 +66,9 @@ module Vm =
         | Ok true, Some true -> Ready
         | _ -> Unknown
 
-    let commandArguments name (value: string) =
-        $"/d /s /c \"md {name} && cd {name} && {value} 1>stdout 2>stderr\""
+    let commandArguments name (value: string) = $"/d /s /c \"md {name} && cd {name} && {value} 1>stdout 2>stderr\""
 
-    let command name value =
-        "cmd.exe " + commandArguments name value
+    let command name value = "cmd.exe " + commandArguments name value
 
     let private responseProperty (name: string) (text: string) (parse: JsonElement -> Result<'a, VmError>) =
         try

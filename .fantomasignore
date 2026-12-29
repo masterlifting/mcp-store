@@ -1,0 +1,4 @@
+# Build and release outputs carry generated copies of F# sources.
+**/bin/
+**/obj/
+**/dist/

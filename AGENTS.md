@@ -22,6 +22,7 @@ Keep declarative files aligned with current implementation and contracts. Remove
 
 ## Validation
 
+- Format check: run `dotnet tool restore`, then `dotnet fantomas --check .` from the repository root. It checks every F# source with the Fantomas version pinned in `.config/dotnet-tools.json` and the style in `.editorconfig`. The Dotnet MCP `analyze` format check uses the same pinned Fantomas and `.editorconfig`, but checks only its target: the F# sources of a project, or one `.fs` or `.fsx` file.
 - The repository carries no automated behavioral test suite. Approved behavioral checks are the packaged Resolver smoke (`infrastructure/resolver/tests/distribution/Smoke.fsx`, automated in release preparation) and the manual Dotnet script-analysis regression (`dotnet/tests/script/Run.fsx`). Do not add automated tests, test projects, test frameworks or test-only CI phases without explicit, specific approval for each addition.
 - Release builds: build `dotnet/Dotnet.fsproj`, `workflow/Workflow.fsproj`, `vm/Vm.fsproj`, and `infrastructure/resolver/Resolver.fsproj` in Release.
 - For each component directory (`dotnet`, `workflow`, `vm`, `infrastructure/resolver`), run these commands in order from the repository root, replacing `<component>` with that directory: `dotnet fsi <component>/release/Build.fsx`, `dotnet fsi <component>/release/Pin.fsx`, then `dotnet fsi <component>/tests/distribution/Run.fsx`.

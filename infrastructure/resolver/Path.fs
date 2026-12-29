@@ -21,12 +21,9 @@ let isAbsolute (value: string) : bool =
 
 // Windows device names remain special even with extensions, so path-like names can escape installs.
 let private deviceNames =
-    let numbered prefix = [ for index in 0 .. 9 -> $"{prefix}{index}" ]
+    let numbered prefix = [ for index in 0..9 -> $"{prefix}{index}" ]
 
-    HashSet<string>(
-        [ "CON"; "PRN"; "AUX"; "NUL" ] @ numbered "COM" @ numbered "LPT",
-        StringComparer.OrdinalIgnoreCase
-    )
+    HashSet<string>([ "CON"; "PRN"; "AUX"; "NUL" ] @ numbered "COM" @ numbered "LPT", StringComparer.OrdinalIgnoreCase)
 
 let private invalidCharacters = [| '"'; '*'; '<'; '>'; '?'; '|' |]
 
@@ -72,7 +69,7 @@ let portableSet (paths: string list) : Result<unit, ReleaseError> =
         | path :: rest ->
             match portablePath path with
             | Error error -> Error error
-            | Ok () ->
+            | Ok() ->
                 let segments = path.Split '/'
 
                 for index in 0 .. segments.Length - 2 do
@@ -85,8 +82,7 @@ let portableSet (paths: string list) : Result<unit, ReleaseError> =
 
     match collect paths with
     | Error error -> Error error
-    | Ok () ->
+    | Ok() ->
         match members |> Seq.tryFind (fun memberName -> directories.Contains memberName) with
-        | Some conflict ->
-            Error(MalformedArtifact(conflict, "the member is both a file and a directory of another member"))
+        | Some conflict -> Error(MalformedArtifact(conflict, "the member is both a file and a directory of another member"))
         | None -> Ok()

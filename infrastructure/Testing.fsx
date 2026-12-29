@@ -22,45 +22,46 @@ open BuildProvenance
 // descriptor is asserted structurally rather than re-declared here, and the launch kind
 // crosses as its contract wire name so entrypoints that already load the contract keep a
 // single contract type identity per script session.
-type Producer =
-    { ComponentId: string
-      Version: string
-      SdkVersion: string
-      RuntimeVersion: string
-      Platform: string
-      EntryDll: string
-      ArchiveName: string
-      PublishedFiles: string list
-      LaunchKind: string }
+type Producer = {
+    ComponentId: string
+    Version: string
+    SdkVersion: string
+    RuntimeVersion: string
+    Platform: string
+    EntryDll: string
+    ArchiveName: string
+    PublishedFiles: string list
+    LaunchKind: string
+}
 
-type Layout =
-    { RepoRoot: string
-      DistributionDirectory: string
-      ArchivePath: string
-      ManifestPath: string
-      PinsPath: string }
+type Layout = {
+    RepoRoot: string
+    DistributionDirectory: string
+    ArchivePath: string
+    ManifestPath: string
+    PinsPath: string
+}
 
 let manifestEntryName = "distribution.json"
 let noticeEntryName = "NOTICE.txt"
 
 let assertTrue name condition =
-    if not condition then failwithf "%s: expected true" name
+    if not condition then
+        failwithf "%s: expected true" name
 
 let assertEqual name expected actual =
-    if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
+    if expected <> actual then
+        failwithf "%s: expected %A, got %A" name expected actual
 
 let assertExactFiles (name: string) (expected: string list) (actual: string list) =
     assertEqual $"{name} has no duplicate entries" actual.Length (actual |> Set.ofList |> Set.count)
     assertEqual name expected (actual |> List.sort)
 
-let assertExactKeys (name: string) (expected: string list) (actual: string list) =
-    assertEqual name (expected |> List.sort) (actual |> List.sort)
+let assertExactKeys (name: string) (expected: string list) (actual: string list) = assertEqual name (expected |> List.sort) (actual |> List.sort)
 
 let assertNoCaseInsensitiveDuplicates name (values: string list) =
     let duplicates =
-        values
-        |> List.groupBy _.ToLowerInvariant()
-        |> List.filter (fun (_, entries) -> entries.Length > 1)
+        values |> List.groupBy _.ToLowerInvariant() |> List.filter (fun (_, entries) -> entries.Length > 1)
 
     assertTrue name duplicates.IsEmpty
 
@@ -72,36 +73,33 @@ let assertConsumerRelativePath label (path: string) =
     assertEqual $"{label} uses slash separators" normalized path
     assertTrue $"{label} is not rooted" (not (normalized.StartsWith("/", StringComparison.Ordinal)))
     assertTrue $"{label} is not drive-qualified" (not driveQualified)
-    assertTrue $"{label} has no traversal or empty segments"
-        (segments |> Array.forall (fun segment -> segment <> "" && segment <> "." && segment <> ".."))
+    assertTrue $"{label} has no traversal or empty segments" (segments |> Array.forall (fun segment -> segment <> "" && segment <> "." && segment <> ".."))
 
-let private hashStreamAsync (stream: Stream) : Async<string> =
-    async {
-        let! bytes = SHA256.HashDataAsync(stream, CancellationToken.None).AsTask() |> Async.AwaitTask
-        return bytes |> Convert.ToHexString |> fun value -> value.ToLowerInvariant()
-    }
+let private hashStreamAsync (stream: Stream) : Async<string> = async {
+    let! bytes = SHA256.HashDataAsync(stream, CancellationToken.None).AsTask() |> Async.AwaitTask
+    return bytes |> Convert.ToHexString |> fun value -> value.ToLowerInvariant()
+}
 
-let sha256Async (path: string) : Async<string> =
-    async {
-        use stream = File.OpenRead path
-        return! hashStreamAsync stream
-    }
+let sha256Async (path: string) : Async<string> = async {
+    use stream = File.OpenRead path
+    return! hashStreamAsync stream
+}
 
 let private isLowerHex (length: int) (value: string) =
     not (isNull value)
     && value.Length = length
-    && value |> Seq.forall (fun character -> (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f'))
+    && value
+       |> Seq.forall (fun character -> (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f'))
 
 let private keysOf (node: JsonObject) = node |> Seq.map (fun pair -> pair.Key) |> Seq.toList
 
 // Converts the typed provenance failure into the test-framework assertion
 // exception that this helper reports to its callers.
-let private headRevisionAsync (repoRoot: string) : Async<string> =
-    async {
-        match! BuildProvenance.committedHead repoRoot with
-        | Ok value -> return value
-        | Error error -> return failwith (ReleaseError.message error)
-    }
+let private headRevisionAsync (repoRoot: string) : Async<string> = async {
+    match! BuildProvenance.committedHead repoRoot with
+    | Ok value -> return value
+    | Error error -> return failwith (ReleaseError.message error)
+}
 
 let private assertString (label: string) (expected: string) (node: JsonNode) =
     assertTrue $"{label} is a JSON string" (not (isNull node) && node.GetValueKind() = JsonValueKind.String)
@@ -109,160 +107,150 @@ let private assertString (label: string) (expected: string) (node: JsonNode) =
 
 let private launchArgumentTypes = [ "absolute-file"; "absolute-directory" ]
 
-let assertDistributionContract (producer: Producer) (layout: Layout) : Async<unit> =
-    async {
-        let manifestMembers = producer.PublishedFiles @ [ noticeEntryName ] |> List.sort
-        let archiveMembers = manifestMembers @ [ manifestEntryName ] |> List.sort
-        let runtimeConfigName = Path.ChangeExtension(producer.EntryDll, ".runtimeconfig.json")
+let assertDistributionContract (producer: Producer) (layout: Layout) : Async<unit> = async {
+    let manifestMembers = producer.PublishedFiles @ [ noticeEntryName ] |> List.sort
+    let archiveMembers = manifestMembers @ [ manifestEntryName ] |> List.sort
+    let runtimeConfigName = Path.ChangeExtension(producer.EntryDll, ".runtimeconfig.json")
 
-        for path in [ layout.DistributionDirectory; layout.ArchivePath; layout.ManifestPath; layout.PinsPath ] do
-            assertTrue ($"required release artifact exists: {path}") (File.Exists path || Directory.Exists path)
+    for path in [ layout.DistributionDirectory; layout.ArchivePath; layout.ManifestPath; layout.PinsPath ] do
+        assertTrue ($"required release artifact exists: {path}") (File.Exists path || Directory.Exists path)
 
-        let! manifestText = File.ReadAllTextAsync layout.ManifestPath |> Async.AwaitTask
-        let manifest = JsonNode.Parse(manifestText).AsObject()
+    let! manifestText = File.ReadAllTextAsync layout.ManifestPath |> Async.AwaitTask
+    let manifest = JsonNode.Parse(manifestText).AsObject()
 
-        assertExactKeys
-            "manifest declares exactly the canonical fields"
-            [ "id"; "version"; "revision"; "producer"; "launch"; "files" ]
-            (keysOf manifest)
+    assertExactKeys "manifest declares exactly the canonical fields" [ "id"; "version"; "revision"; "producer"; "launch"; "files" ] (keysOf manifest)
 
-        assertString "manifest id" producer.ComponentId manifest["id"]
-        assertString "manifest version" producer.Version manifest["version"]
+    assertString "manifest id" producer.ComponentId manifest["id"]
+    assertString "manifest version" producer.Version manifest["version"]
 
-        let manifestRevision = manifest["revision"].GetValue<string>()
+    let manifestRevision = manifest["revision"].GetValue<string>()
 
-        assertTrue "manifest revision is a full lowercase commit SHA" (isLowerHex 40 manifestRevision)
+    assertTrue "manifest revision is a full lowercase commit SHA" (isLowerHex 40 manifestRevision)
 
-        let! headRevision = headRevisionAsync layout.RepoRoot
-        assertEqual "manifest revision equals the committed HEAD" headRevision manifestRevision
+    let! headRevision = headRevisionAsync layout.RepoRoot
+    assertEqual "manifest revision equals the committed HEAD" headRevision manifestRevision
 
-        let producerNode = manifest["producer"].AsObject()
-        assertExactKeys "manifest producer fields" [ "sdk"; "platform" ] (keysOf producerNode)
-        assertString "manifest producer sdk" producer.SdkVersion producerNode["sdk"]
-        assertString "manifest producer platform" producer.Platform producerNode["platform"]
+    let producerNode = manifest["producer"].AsObject()
+    assertExactKeys "manifest producer fields" [ "sdk"; "platform" ] (keysOf producerNode)
+    assertString "manifest producer sdk" producer.SdkVersion producerNode["sdk"]
+    assertString "manifest producer platform" producer.Platform producerNode["platform"]
 
-        let launchNode = manifest["launch"].AsObject()
-        assertExactKeys "manifest launch fields" [ "kind"; "entrypoint"; "arguments" ] (keysOf launchNode)
-        assertString "manifest launch kind" producer.LaunchKind launchNode["kind"]
-        assertString "manifest launch entrypoint" producer.EntryDll launchNode["entrypoint"]
+    let launchNode = manifest["launch"].AsObject()
+    assertExactKeys "manifest launch fields" [ "kind"; "entrypoint"; "arguments" ] (keysOf launchNode)
+    assertString "manifest launch kind" producer.LaunchKind launchNode["kind"]
+    assertString "manifest launch entrypoint" producer.EntryDll launchNode["entrypoint"]
 
-        let arguments = launchNode["arguments"].AsArray()
+    let arguments = launchNode["arguments"].AsArray()
 
-        // The kind fixes the argument rule: an MCP launch target may declare its required inputs or none, while a
-        // host-run CLI declares none. These are the contract's wire names, and an unexpected value fails the check.
-        match producer.LaunchKind with
-        | "dotnet-exec" -> ()
-        | "dotnet-cli" ->
-            assertEqual "manifest launch declares no arguments for a host-run CLI" 0 arguments.Count
-        | other -> failwithf "manifest launch kind is not a closed contract value: %s" other
+    // The kind fixes the argument rule: an MCP launch target may declare its required inputs or none, while a
+    // host-run CLI declares none. These are the contract's wire names, and an unexpected value fails the check.
+    match producer.LaunchKind with
+    | "dotnet-exec" -> ()
+    | "dotnet-cli" -> assertEqual "manifest launch declares no arguments for a host-run CLI" 0 arguments.Count
+    | other -> failwithf "manifest launch kind is not a closed contract value: %s" other
 
-        for value in arguments do
-            let argument = value.AsObject()
-            assertExactKeys "launch argument fields" [ "flag"; "input"; "type" ] (keysOf argument)
+    for value in arguments do
+        let argument = value.AsObject()
+        assertExactKeys "launch argument fields" [ "flag"; "input"; "type" ] (keysOf argument)
 
-            let flag = argument["flag"].GetValue<string>()
+        let flag = argument["flag"].GetValue<string>()
 
-            assertTrue $"launch argument flag is '--'-prefixed: {flag}" (flag.StartsWith("--", StringComparison.Ordinal))
-            assertTrue $"launch argument input is non-empty: {flag}" (not (String.IsNullOrWhiteSpace(argument["input"].GetValue<string>())))
-            assertTrue
-                $"launch argument type is a closed value kind: {flag}"
-                (List.contains (argument["type"].GetValue<string>()) launchArgumentTypes)
+        assertTrue $"launch argument flag is '--'-prefixed: {flag}" (flag.StartsWith("--", StringComparison.Ordinal))
+        assertTrue $"launch argument input is non-empty: {flag}" (not (String.IsNullOrWhiteSpace(argument["input"].GetValue<string>())))
+        assertTrue $"launch argument type is a closed value kind: {flag}" (List.contains (argument["type"].GetValue<string>()) launchArgumentTypes)
 
-        let manifestEntries =
-            manifest["files"].AsArray()
-            |> Seq.map (fun value ->
-                let entry = value.AsObject()
+    let manifestEntries =
+        manifest["files"].AsArray()
+        |> Seq.map (fun value ->
+            let entry = value.AsObject()
 
-                assertExactKeys "manifest file entry fields" [ "path"; "sha256" ] (keysOf entry)
+            assertExactKeys "manifest file entry fields" [ "path"; "sha256" ] (keysOf entry)
 
-                entry["path"].GetValue<string>(), entry["sha256"].GetValue<string>())
-            |> Seq.toList
+            entry["path"].GetValue<string>(), entry["sha256"].GetValue<string>())
+        |> Seq.toList
 
-        let manifestFileNames = manifestEntries |> List.map fst
-        assertExactFiles "manifest hashed members are the payload allowlist plus NOTICE" manifestMembers manifestFileNames
-        assertNoCaseInsensitiveDuplicates "manifest paths are unique case-insensitively" manifestFileNames
-        assertTrue "manifest no longer carries a redundant archiveFiles list" (not (manifest.ContainsKey "archiveFiles"))
+    let manifestFileNames = manifestEntries |> List.map fst
+    assertExactFiles "manifest hashed members are the payload allowlist plus NOTICE" manifestMembers manifestFileNames
+    assertNoCaseInsensitiveDuplicates "manifest paths are unique case-insensitively" manifestFileNames
+    assertTrue "manifest no longer carries a redundant archiveFiles list" (not (manifest.ContainsKey "archiveFiles"))
 
-        for file, hash in manifestEntries do
-            assertConsumerRelativePath $"manifest path {file}" file
+    for file, hash in manifestEntries do
+        assertConsumerRelativePath $"manifest path {file}" file
 
-            assertTrue
-                $"manifest path {file} is not the manifest entry"
-                (not (file.Equals(manifestEntryName, StringComparison.OrdinalIgnoreCase)))
+        assertTrue $"manifest path {file} is not the manifest entry" (not (file.Equals(manifestEntryName, StringComparison.OrdinalIgnoreCase)))
 
-            assertTrue
-                $"manifest path {file} is a member of the payload allowlist"
-                (producer.PublishedFiles |> List.contains file || file = noticeEntryName)
+        assertTrue $"manifest path {file} is a member of the payload allowlist" (producer.PublishedFiles |> List.contains file || file = noticeEntryName)
 
-            let! fileHash = sha256Async (Path.Combine(layout.DistributionDirectory, file))
-            assertEqual $"manifest SHA-256 for {file}" fileHash hash
-            assertTrue $"manifest SHA-256 is lowercase hexadecimal for {file}" (isLowerHex 64 hash)
+        let! fileHash = sha256Async (Path.Combine(layout.DistributionDirectory, file))
+        assertEqual $"manifest SHA-256 for {file}" fileHash hash
+        assertTrue $"manifest SHA-256 is lowercase hexadecimal for {file}" (isLowerHex 64 hash)
 
-        // The runtime prerequisite is derived from the hashed runtime configuration, so
-        // the packaged bytes must declare exactly the version the manifest states.
-        let! runtimeConfigText =
-            File.ReadAllTextAsync(Path.Combine(layout.DistributionDirectory, runtimeConfigName)) |> Async.AwaitTask
+    // The runtime prerequisite is derived from the hashed runtime configuration, so
+    // the packaged bytes must declare exactly the version the manifest states.
+    let! runtimeConfigText =
+        File.ReadAllTextAsync(Path.Combine(layout.DistributionDirectory, runtimeConfigName))
+        |> Async.AwaitTask
 
-        let runtimeConfigRoot = JsonNode.Parse(runtimeConfigText).AsObject()
-        let runtimeOptions = runtimeConfigRoot.["runtimeOptions"].AsObject()
-        let frameworkNode = runtimeOptions.["framework"].AsObject()
+    let runtimeConfigRoot = JsonNode.Parse(runtimeConfigText).AsObject()
+    let runtimeOptions = runtimeConfigRoot.["runtimeOptions"].AsObject()
+    let frameworkNode = runtimeOptions.["framework"].AsObject()
 
-        assertString "packaged runtime configuration framework" "Microsoft.NETCore.App" frameworkNode.["name"]
+    assertString "packaged runtime configuration framework" "Microsoft.NETCore.App" frameworkNode.["name"]
 
-        let declaredRuntimeVersion = frameworkNode.["version"].GetValue<string>()
-        assertTrue "packaged runtime configuration version is non-empty" (not (String.IsNullOrWhiteSpace declaredRuntimeVersion))
+    let declaredRuntimeVersion = frameworkNode.["version"].GetValue<string>()
+    assertTrue "packaged runtime configuration version is non-empty" (not (String.IsNullOrWhiteSpace declaredRuntimeVersion))
 
-        // The producer runtime is the SDK-derived toolchain value; it must equal the runtime the packaged
-        // configuration requires, so a declared runtime the payload does not require cannot pass the gate.
-        assertEqual "producer runtime equals the packaged runtime requirement" producer.RuntimeVersion declaredRuntimeVersion
+    // The producer runtime is the SDK-derived toolchain value; it must equal the runtime the packaged
+    // configuration requires, so a declared runtime the payload does not require cannot pass the gate.
+    assertEqual "producer runtime equals the packaged runtime requirement" producer.RuntimeVersion declaredRuntimeVersion
 
-        let archive = ZipFile.OpenRead layout.ArchivePath
-        let entries = archive.Entries |> Seq.map (fun entry -> entry.FullName.Replace('\\', '/')) |> Seq.toList
-        assertExactFiles "archive entries are exactly the hashed members plus the manifest" archiveMembers entries
-        assertNoCaseInsensitiveDuplicates "archive entries are unique case-insensitively" entries
+    let archive = ZipFile.OpenRead layout.ArchivePath
+    let entries = archive.Entries |> Seq.map (fun entry -> entry.FullName.Replace('\\', '/')) |> Seq.toList
+    assertExactFiles "archive entries are exactly the hashed members plus the manifest" archiveMembers entries
+    assertNoCaseInsensitiveDuplicates "archive entries are unique case-insensitively" entries
 
-        for entry in entries do
-            assertConsumerRelativePath $"archive entry {entry}" entry
-            let lower = entry.ToLowerInvariant()
-            let segments = lower.Split('/')
+    for entry in entries do
+        assertConsumerRelativePath $"archive entry {entry}" entry
+        let lower = entry.ToLowerInvariant()
+        let segments = lower.Split('/')
 
-            assertTrue
-                ($"archive entry is not a source/build artifact: {entry}")
-                (not (
-                    segments |> Array.exists (fun segment -> segment = "src" || segment = "bin" || segment = "obj")
-                    || lower.StartsWith("src/")
-                    || lower.StartsWith("bin/")
-                    || lower.StartsWith("obj/")
-                    || lower.EndsWith(".fs")
-                    || lower.EndsWith(".fsproj")
-                    // The Dotnet checker is the only source script required at runtime.
-                    || (lower.EndsWith(".fsx") && not (producer.ComponentId = "dotnet" && entry = "ScriptCheck.fsx"))
-                    || lower.EndsWith(".pdb")
-                    || lower.EndsWith(".exe")
-                    || lower.Contains("apphost")
-                ))
+        assertTrue
+            ($"archive entry is not a source/build artifact: {entry}")
+            (not (
+                segments |> Array.exists (fun segment -> segment = "src" || segment = "bin" || segment = "obj")
+                || lower.StartsWith("src/")
+                || lower.StartsWith("bin/")
+                || lower.StartsWith("obj/")
+                || lower.EndsWith(".fs")
+                || lower.EndsWith(".fsproj")
+                // The Dotnet checker is the only source script required at runtime.
+                || (lower.EndsWith(".fsx") && not (producer.ComponentId = "dotnet" && entry = "ScriptCheck.fsx"))
+                || lower.EndsWith(".pdb")
+                || lower.EndsWith(".exe")
+                || lower.Contains("apphost")
+            ))
 
-        let manifestHashes = manifestEntries |> Map.ofList
+    let manifestHashes = manifestEntries |> Map.ofList
 
-        for entry in archive.Entries do
-            match manifestHashes |> Map.tryFind (entry.FullName.Replace('\\', '/')) with
-            | Some expectedHash ->
-                use payload = entry.Open()
-                let! payloadHash = hashStreamAsync payload
-                assertEqual $"archive payload hash for {entry.FullName}" expectedHash payloadHash
-            | None -> ()
+    for entry in archive.Entries do
+        match manifestHashes |> Map.tryFind (entry.FullName.Replace('\\', '/')) with
+        | Some expectedHash ->
+            use payload = entry.Open()
+            let! payloadHash = hashStreamAsync payload
+            assertEqual $"archive payload hash for {entry.FullName}" expectedHash payloadHash
+        | None -> ()
 
-        archive.Dispose()
+    archive.Dispose()
 
-        // The consumer pin and the published release metadata share one canonical record; the archive
-        // name, asset location and revision derive from it and the authenticated archive.
-        let! pinsText = File.ReadAllTextAsync layout.PinsPath |> Async.AwaitTask
-        let pin = JsonNode.Parse(pinsText).AsObject()
+    // The consumer pin and the published release metadata share one canonical record; the archive
+    // name, asset location and revision derive from it and the authenticated archive.
+    let! pinsText = File.ReadAllTextAsync layout.PinsPath |> Async.AwaitTask
+    let pin = JsonNode.Parse(pinsText).AsObject()
 
-        assertExactKeys "pin declares exactly the canonical fields" [ "id"; "version"; "digest" ] (keysOf pin)
-        assertString "pin id" producer.ComponentId pin["id"]
-        assertString "pin version" producer.Version pin["version"]
+    assertExactKeys "pin declares exactly the canonical fields" [ "id"; "version"; "digest" ] (keysOf pin)
+    assertString "pin id" producer.ComponentId pin["id"]
+    assertString "pin version" producer.Version pin["version"]
 
-        let! archiveSha256 = sha256Async layout.ArchivePath
-        assertEqual "pin digest" $"sha256:{archiveSha256}" (pin["digest"].GetValue<string>())
-    }
+    let! archiveSha256 = sha256Async layout.ArchivePath
+    assertEqual "pin digest" $"sha256:{archiveSha256}" (pin["digest"].GetValue<string>())
+}

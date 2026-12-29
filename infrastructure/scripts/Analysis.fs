@@ -37,27 +37,24 @@ module Role =
         | "release/build entrypoint" -> Some ReleaseBuildEntrypoint
         | _ -> None
 
-type Script =
-    { RepositoryPath: string
-      AbsolutePath: string
-      Role: Role
-      Loads: string list
-      HasPackageReference: bool }
+type Script = {
+    RepositoryPath: string
+    AbsolutePath: string
+    Role: Role
+    Loads: string list
+    HasPackageReference: bool
+}
 
-type DiscoveryRoot =
-    { Name: string
-      AbsolutePath: string }
+type DiscoveryRoot = { Name: string; AbsolutePath: string }
 
-type Issue =
-    { Code: string
-      Script: string
-      Detail: string }
+type Issue = { Code: string; Script: string; Detail: string }
 
-type Inventory =
-    { Scripts: Script list
-      Roots: DiscoveryRoot list
-      // Discovery-time issues (e.g. reparse points encountered during the walk) so they surface as `Errors` even when `parseScripts` is not invoked.
-      DiscoveryIssues: Issue list }
+type Inventory = {
+    Scripts: Script list
+    Roots: DiscoveryRoot list
+    // Discovery-time issues (e.g. reparse points encountered during the walk) so they surface as `Errors` even when `parseScripts` is not invoked.
+    DiscoveryIssues: Issue list
+}
 
 type Result<'T> =
     | Ok of 'T
@@ -85,12 +82,10 @@ let isInside (parent: string) (child: string) =
 // Generated directories excluded from every discovery root at any depth. `.tasks` is platform-owned Task Runtime state (see .gitignore and AGENTS.md "durable task records and historical evidence"); it is non-owned for this analyzer, not a generated build output.
 let excludedDirectoryNames = Set.ofList [ "bin"; "obj"; "dist"; ".git"; ".tasks" ]
 
-let private isExcludedDirectory (path: string) =
-    excludedDirectoryNames.Contains(Path.GetFileName path)
+let private isExcludedDirectory (path: string) = excludedDirectoryNames.Contains(Path.GetFileName path)
 
 // True when the filesystem entry is a symbolic link or reparse point; the analyzer must not follow such entries because they may escape the repository or trigger external resolution at FCS-follow time. Fail-closed: any IO attribute failure raises so the caller can decide, not a silent `false`.
-let private isReparsePoint (path: string) =
-    File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)
+let private isReparsePoint (path: string) = File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)
 
 // `#load` is rooted by leading `/`, `\`, or `<letter>:` (Windows drive including drive-relative `C:foo`); syntax-only so drive forms reject on every host without resolving.
 let private isRootedLoadPath (value: string) : bool =
@@ -101,9 +96,7 @@ let private isRootedLoadPath (value: string) : bool =
 
         if first = '/' || first = '\\' then
             true
-        elif value.Length >= 2
-             && (Char.IsAsciiLetter value.[0])
-             && value.[1] = ':' then
+        elif value.Length >= 2 && (Char.IsAsciiLetter value.[0]) && value.[1] = ':' then
             // Closed drive syntax only (letter immediately followed by `:`); a colon later in a relative filename is not banned.
             true
         else
@@ -115,8 +108,7 @@ let private hasReparseComponent (canonicalRoot: string) (filePath: string) : boo
     let mutable node = canonicalPath filePath
     let mutable found = false
 
-    while not found
-          && not (String.Equals(node, stop, StringComparison.OrdinalIgnoreCase)) do
+    while not found && not (String.Equals(node, stop, StringComparison.OrdinalIgnoreCase)) do
         if isReparsePoint node then
             found <- true
         else
@@ -142,9 +134,11 @@ let private enumerateFiles (root: DiscoveryRoot) =
 
     if rootExists && rootIsLink then
         linkIssues.Add(
-            { Code = "SYMLINK_REPARSE"
-              Script = root.Name
-              Detail = "discovery root is a symbolic link or reparse point and is not followed: " + absoluteRoot }
+            {
+                Code = "SYMLINK_REPARSE"
+                Script = root.Name
+                Detail = "discovery root is a symbolic link or reparse point and is not followed: " + absoluteRoot
+            }
         )
     elif rootExists then
         let rec walk (current: string) =
@@ -157,9 +151,11 @@ let private enumerateFiles (root: DiscoveryRoot) =
                             // Directory link: do not follow, surface as a discovery diagnostic so the analysis fails closed on directory/file links.
                             let relative = repositoryRelative absoluteRoot entry
                             linkIssues.Add(
-                                { Code = "SYMLINK_REPARSE"
-                                  Script = relative
-                                  Detail = "directory is a symbolic link or reparse point and is not followed: " + entry }
+                                {
+                                    Code = "SYMLINK_REPARSE"
+                                    Script = relative
+                                    Detail = "directory is a symbolic link or reparse point and is not followed: " + entry
+                                }
                             )
                         elif Directory.Exists entry then
                             walk entry
@@ -168,9 +164,11 @@ let private enumerateFiles (root: DiscoveryRoot) =
                     if isReparsePoint file then
                         let relative = repositoryRelative absoluteRoot file
                         linkIssues.Add(
-                            { Code = "SYMLINK_REPARSE"
-                              Script = relative
-                              Detail = "file is a symbolic link or reparse point and is not followed: " + file }
+                            {
+                                Code = "SYMLINK_REPARSE"
+                                Script = relative
+                                Detail = "file is a symbolic link or reparse point and is not followed: " + file
+                            }
                         )
                     else
                         let canonicalFile = canonicalPath file
@@ -202,21 +200,20 @@ let private inventoryFiles (canonicalRepoRoot: string) (roots: DiscoveryRoot lis
         byAbsolute
         |> Map.toList
         |> List.sortBy snd
-        |> List.map (fun (absolute, relative) ->
-            { RepositoryPath = relative
-              AbsolutePath = absolute
-              Role = ReusableModule
-              Loads = []
-              HasPackageReference = false })
+        |> List.map (fun (absolute, relative) -> {
+            RepositoryPath = relative
+            AbsolutePath = absolute
+            Role = ReusableModule
+            Loads = []
+            HasPackageReference = false
+        })
 
     scripts, discoveryIssues |> Seq.toList
 
 let discoverScripts (repoRoot: string) (roots: DiscoveryRoot list) : Inventory =
     let canonicalRepoRoot = canonicalPath repoRoot
     let scripts, discoveryIssues = inventoryFiles canonicalRepoRoot roots
-    { Scripts = scripts
-      Roots = roots
-      DiscoveryIssues = discoveryIssues }
+    { Scripts = scripts; Roots = roots; DiscoveryIssues = discoveryIssues }
 
 // The FCS hash-line lexer consumes the directive identifier without emitting it as a token; only the raw source substring between the HASH and the next non-identifier character is authoritative.
 let private directiveIdent (line: string) (hashToken: FSharpTokenInfo) =
@@ -227,14 +224,12 @@ let private directiveIdent (line: string) (hashToken: FSharpTokenInfo) =
     else
         let mutable index = startIndex
 
-        while index < line.Length
-              && (Char.IsWhiteSpace line.[index]) do
+        while index < line.Length && (Char.IsWhiteSpace line.[index]) do
             index <- index + 1
 
         let identStart = index
 
-        while index < line.Length
-              && (Char.IsLetterOrDigit line.[index] || line.[index] = '_') do
+        while index < line.Length && (Char.IsLetterOrDigit line.[index] || line.[index] = '_') do
             index <- index + 1
 
         let identEnd = index
@@ -252,8 +247,8 @@ type private LoadDirective =
 // Walk tokens after the `#load` identifier; collect a path for each contiguous STRING/STRING_TEXT group separated by whitespace, and reject any non-string argument so unsupported forms surface as diagnostics instead of silently disappearing.
 let private decodeLoadDirective (tokens: FSharpTokenInfo[]) (line: string) (startIndex: int) =
     let paths = ResizeArray<string>()
-    let mutable current : StringBuilder option = None
-    let mutable unsupported : string option = None
+    let mutable current: StringBuilder option = None
+    let mutable unsupported: string option = None
     let mutable j = startIndex
 
     while j < tokens.Length && unsupported.IsNone do
@@ -270,12 +265,10 @@ let private decodeLoadDirective (tokens: FSharpTokenInfo[]) (line: string) (star
             match current with
             | None ->
                 // First STRING_TEXT of an argument is the opening token: a single `"` for regular, `@"` for verbatim. The prefix character (`@`) is verbatim syntax, not path content.
-                let verbatim =
-                    tok.LeftColumn < line.Length && line.[tok.LeftColumn] = '@'
+                let verbatim = tok.LeftColumn < line.Length && line.[tok.LeftColumn] = '@'
                 let skip = if verbatim then 2 else 1
                 let contentStart = tok.LeftColumn + skip
-                let contentEnd =
-                    min tok.RightColumn (line.Length - 1)
+                let contentEnd = min tok.RightColumn (line.Length - 1)
 
                 if contentStart <= contentEnd && contentStart < line.Length then
                     let length = contentEnd - contentStart + 1
@@ -293,7 +286,12 @@ let private decodeLoadDirective (tokens: FSharpTokenInfo[]) (line: string) (star
             // Whitespace ends the current argument; the next STRING starts the next path.
             current <- None
         else
-            unsupported <- Some("#load argument uses unsupported token '" + name + "'; only regular or verbatim string literals are accepted")
+            unsupported <-
+                Some(
+                    "#load argument uses unsupported token '"
+                    + name
+                    + "'; only regular or verbatim string literals are accepted"
+                )
 
         j <- j + 1
 
@@ -302,11 +300,12 @@ let private decodeLoadDirective (tokens: FSharpTokenInfo[]) (line: string) (star
     | None -> LoadDirective.LoadedPaths(paths |> Seq.toList)
 
 // Scan every directive the FCS tokenizer recognizes; HASH tokens inside strings or comments are reclassified by FCS so the carried-in lex state is the only filter needed (whitespace-indented directives are accepted). Pre-flight detection of `#r` and `#I` lets the analyzer reject external-resolution forms before FCS follows them at typecheck time.
-type private DirectiveScan =
-    { Loads: string list
-      References: string list
-      Includes: string list
-      Unsupported: string list }
+type private DirectiveScan = {
+    Loads: string list
+    References: string list
+    Includes: string list
+    Unsupported: string list
+}
 
 let private isExactPackageReference (value: string) =
     Regex.IsMatch(
@@ -325,7 +324,7 @@ let private findDirectives (source: string) : DirectiveScan =
     let mutable lexState = FSharpTokenizerLexState.Initial
     // Per-line FCS tokens drive module-body detection so a trailing `(* ... *)` or `// ...` cannot hide the opener from the analyzer.
     // Nested `module ... =` openers are tracked as an indent stack so exiting an inner frame preserves the outer scope until the line dedents past it; a single mutable slot overwrites and loses that information.
-    let mutable moduleIndents : int list = []
+    let mutable moduleIndents: int list = []
 
     for lineIndex in 0 .. lines.Length - 1 do
         let line = lines.[lineIndex]
@@ -338,11 +337,13 @@ let private findDirectives (source: string) : DirectiveScan =
             tokens
             |> Array.filter (fun t ->
                 let n = string t.TokenName
-                not (String.Equals(n, "WHITESPACE", StringComparison.Ordinal)
-                     || String.Equals(n, "COMMENT", StringComparison.Ordinal)
-                     || String.Equals(n, "LINE_COMMENT", StringComparison.Ordinal)
-                     || String.Equals(n, "STRING", StringComparison.Ordinal)
-                     || String.Equals(n, "STRING_TEXT", StringComparison.Ordinal)))
+                not (
+                    String.Equals(n, "WHITESPACE", StringComparison.Ordinal)
+                    || String.Equals(n, "COMMENT", StringComparison.Ordinal)
+                    || String.Equals(n, "LINE_COMMENT", StringComparison.Ordinal)
+                    || String.Equals(n, "STRING", StringComparison.Ordinal)
+                    || String.Equals(n, "STRING_TEXT", StringComparison.Ordinal)
+                ))
 
         if significant.Length > 0 then
             let effectiveIndent = significant.[0].LeftColumn
@@ -364,7 +365,11 @@ let private findDirectives (source: string) : DirectiveScan =
 
                     match hashInsideModuleBody with
                     | true ->
-                        unsupported.Add("`#load` inside module body at line " + (lineIndex + 1).ToString() + " is not a real FSI load directive")
+                        unsupported.Add(
+                            "`#load` inside module body at line "
+                            + (lineIndex + 1).ToString()
+                            + " is not a real FSI load directive"
+                        )
                     | false ->
                         match directiveIdent line current with
                         | Some ident ->
@@ -378,14 +383,12 @@ let private findDirectives (source: string) : DirectiveScan =
                             | LoadDirective.LoadedPaths paths when String.Equals(ident, "I", StringComparison.Ordinal) ->
                                 for path in paths do
                                     includes.Add path
-                            | LoadDirective.Unsupported detail when String.Equals(ident, "load", StringComparison.Ordinal) ->
-                                unsupported.Add detail
+                            | LoadDirective.Unsupported detail when String.Equals(ident, "load", StringComparison.Ordinal) -> unsupported.Add detail
                             | LoadDirective.Unsupported detail when String.Equals(ident, "r", StringComparison.Ordinal) ->
                                 references.Add("unsupported #r form: " + detail)
                             | LoadDirective.Unsupported detail when String.Equals(ident, "I", StringComparison.Ordinal) ->
                                 includes.Add("unsupported #I form: " + detail)
-                            | LoadDirective.Unsupported detail ->
-                                unsupported.Add(ident + ": " + detail)
+                            | LoadDirective.Unsupported detail -> unsupported.Add(ident + ": " + detail)
                             | _ -> ()
                         | None -> ()
 
@@ -395,14 +398,11 @@ let private findDirectives (source: string) : DirectiveScan =
             let opensModuleBody =
                 let len = significant.Length
                 let mutable i = 0
-                if i < len
-                   && String.Equals(string significant.[i].TokenName, "REC", StringComparison.Ordinal) then
+                if i < len && String.Equals(string significant.[i].TokenName, "REC", StringComparison.Ordinal) then
                     i <- i + 1
-                if i < len
-                   && String.Equals(string significant.[i].TokenName, "MODULE", StringComparison.Ordinal) then
+                if i < len && String.Equals(string significant.[i].TokenName, "MODULE", StringComparison.Ordinal) then
                     i <- i + 1
-                if i < len
-                   && String.Equals(string significant.[i].TokenName, "IDENT", StringComparison.Ordinal) then
+                if i < len && String.Equals(string significant.[i].TokenName, "IDENT", StringComparison.Ordinal) then
                     i <- i + 1
                 i < len
                 && (String.Equals(string significant.[i].TokenName, "EQUALS", StringComparison.Ordinal)
@@ -411,44 +411,36 @@ let private findDirectives (source: string) : DirectiveScan =
             if opensModuleBody then
                 moduleIndents <- effectiveIndent :: moduleIndents
 
-    { Loads = loads |> Seq.sort |> Seq.toList
-      References = references |> Seq.sort |> Seq.toList
-      Includes = includes |> Seq.sort |> Seq.toList
-      Unsupported = unsupported |> Seq.toList }
-
-// FCS parse errors are surfaced independently of the typecheck pass because the script-aware parser only raises severity-error diagnostics for incomplete or malformed source. Missing/invalid source must fail closed: any exception propagates to the caller instead of being swallowed into an empty success that masks the actual defect.
-let private parseSource (path: string) : Async<FSharpDiagnostic list * DirectiveScan> =
-    async {
-        let checker = FSharpChecker.Create()
-        let parsingOptions, _ =
-            checker.GetParsingOptionsFromCommandLineArgs(
-                [],
-                isInteractive = true,
-                isEditing = false
-            )
-
-        let sourceText = File.ReadAllText path
-        let source = SourceText.ofString sourceText
-        // `ParseFile` requires `SourceFiles` to be non-empty; the default options come back empty so the declaring script is registered explicitly here.
-        let! parseResult =
-            checker.ParseFile(path, source, { parsingOptions with SourceFiles = [| path |] })
-
-        let diagnostics =
-            parseResult.Diagnostics
-            |> Array.filter (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
-            |> Array.toList
-
-        let scan = findDirectives sourceText
-
-        return diagnostics, scan
+    {
+        Loads = loads |> Seq.sort |> Seq.toList
+        References = references |> Seq.sort |> Seq.toList
+        Includes = includes |> Seq.sort |> Seq.toList
+        Unsupported = unsupported |> Seq.toList
     }
 
+// FCS parse errors are surfaced independently of the typecheck pass because the script-aware parser only raises severity-error diagnostics for incomplete or malformed source. Missing/invalid source must fail closed: any exception propagates to the caller instead of being swallowed into an empty success that masks the actual defect.
+let private parseSource (path: string) : Async<FSharpDiagnostic list * DirectiveScan> = async {
+    let checker = FSharpChecker.Create()
+    let parsingOptions, _ =
+        checker.GetParsingOptionsFromCommandLineArgs([], isInteractive = true, isEditing = false)
+
+    let sourceText = File.ReadAllText path
+    let source = SourceText.ofString sourceText
+    // `ParseFile` requires `SourceFiles` to be non-empty; the default options come back empty so the declaring script is registered explicitly here.
+    let! parseResult = checker.ParseFile(path, source, { parsingOptions with SourceFiles = [| path |] })
+
+    let diagnostics =
+        parseResult.Diagnostics
+        |> Array.filter (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
+        |> Array.toList
+
+    let scan = findDirectives sourceText
+
+    return diagnostics, scan
+}
+
 // Drop a leading UTF-8 BOM so line 0 of the strip is the authoritative first-line role header; a BOM in front of `// role:` would otherwise mis-anchor the canonical header search.
-let private stripBom (source: string) =
-    if source.Length > 0 && source.[0] = '﻿' then
-        source.Substring 1
-    else
-        source
+let private stripBom (source: string) = if source.Length > 0 && source.[0] = '﻿' then source.Substring 1 else source
 
 // Walk every line via the FCS tokenizer so `// role:` text inside F# strings is not promoted to a declaration; the first non-BOM line is the canonical header and any further declaration in the file is a duplicate or conflict. FCS splits a single line comment into multiple `LINE_COMMENT` tokens (one per character group), so the per-line scan concatenates them by `LeftColumn` order before applying the `// role:` check.
 let private parseRoleHeader (path: string) : Result<Role> =
@@ -472,10 +464,7 @@ let private parseRoleHeader (path: string) : Result<Role> =
                 commentParts.Add token
 
         if commentParts.Count > 0 then
-            let ordered =
-                commentParts
-                |> Seq.sortBy (fun t -> t.LeftColumn)
-                |> Seq.toList
+            let ordered = commentParts |> Seq.sortBy (fun t -> t.LeftColumn) |> Seq.toList
 
             let builder = StringBuilder()
 
@@ -493,8 +482,7 @@ let private parseRoleHeader (path: string) : Result<Role> =
                 let value = commentText.Substring(marker.Length).Trim()
                 declarations.Add(lineIndex, value)
 
-    let firstLineDecl =
-        declarations |> Seq.tryFind (fun (lineIndex, _) -> lineIndex = 0)
+    let firstLineDecl = declarations |> Seq.tryFind (fun (lineIndex, _) -> lineIndex = 0)
 
     match firstLineDecl with
     | None ->
@@ -504,26 +492,16 @@ let private parseRoleHeader (path: string) : Result<Role> =
             else
                 "the script does not declare a role header on the first line"
 
-        Errors
-            [ { Code = "MISSING_ROLE"
-                Script = path
-                Detail = detail } ]
-    | Some (_, firstValue) ->
+        Errors [ { Code = "MISSING_ROLE"; Script = path; Detail = detail } ]
+    | Some(_, firstValue) ->
         match Role.fromString firstValue with
         | None ->
-            let detail =
-                "the role header '" + firstValue + "' is not one of the five issue roles"
+            let detail = "the role header '" + firstValue + "' is not one of the five issue roles"
 
-            Errors
-                [ { Code = "AMBIGUOUS_ROLE"
-                    Script = path
-                    Detail = detail } ]
+            Errors [ { Code = "AMBIGUOUS_ROLE"; Script = path; Detail = detail } ]
         | Some role ->
             let others =
-                declarations
-                |> Seq.filter (fun (lineIndex, _) -> lineIndex <> 0)
-                |> Seq.map snd
-                |> Seq.toList
+                declarations |> Seq.filter (fun (lineIndex, _) -> lineIndex <> 0) |> Seq.map snd |> Seq.toList
 
             if others.IsEmpty then
                 Ok role
@@ -531,10 +509,13 @@ let private parseRoleHeader (path: string) : Result<Role> =
                 let allValues = firstValue :: others
                 let summary = allValues |> List.map (sprintf "'%s'") |> String.concat "; "
 
-                Errors
-                    [ { Code = "AMBIGUOUS_ROLE"
+                Errors [
+                    {
+                        Code = "AMBIGUOUS_ROLE"
                         Script = path
-                        Detail = "the script declares more than one role header: " + summary } ]
+                        Detail = "the script declares more than one role header: " + summary
+                    }
+                ]
 
 // .fs project source loaded from a test entrypoint is out of script-inventory scope; the cycle and missing-dependency checks ignore it but its existence is still asserted.
 let private isProjectSourceLoad (path: string) =
@@ -553,173 +534,192 @@ let rec private scanTransitiveExternalDirectives (canonicalRepoRoot: string) (fi
         let scan = findDirectives sourceText
         let relative = repositoryRelative canonicalRepoRoot filePath
 
-        let externalIssues =
-            [ for _ in scan.References do
-                  { Code = "EXTERNAL_REFERENCE"
+        let externalIssues = [
+            for _ in scan.References do
+                {
+                    Code = "EXTERNAL_REFERENCE"
                     Script = relative
-                    Detail = "#r external reference is forbidden; the analyzer does not call package resolution" }
-              for _ in scan.Includes do
-                  { Code = "EXTERNAL_INCLUDE"
+                    Detail = "#r external reference is forbidden; the analyzer does not call package resolution"
+                }
+            for _ in scan.Includes do
+                {
+                    Code = "EXTERNAL_INCLUDE"
                     Script = relative
-                    Detail = "#I external include is forbidden; the analyzer does not call package resolution" } ]
+                    Detail = "#I external include is forbidden; the analyzer does not call package resolution"
+                }
+        ]
 
         let scriptDirectory = Path.GetDirectoryName filePath
 
-        let transitive =
-            [ for load in scan.Loads do
-                  // Apply the same script-relative policy to ordinary `.fs` source edges so a transitive load cannot escape the invariant through a project source chain.
-                  if isRootedLoadPath load then
-                      let detail =
-                          "#load path must be script-relative; rooted or fully-qualified paths are rejected: " + load
+        let transitive = [
+            for load in scan.Loads do
+                // Apply the same script-relative policy to ordinary `.fs` source edges so a transitive load cannot escape the invariant through a project source chain.
+                if isRootedLoadPath load then
+                    let detail = "#load path must be script-relative; rooted or fully-qualified paths are rejected: " + load
 
-                      yield
-                          { Code = "ROOTED_LOAD_PATH"
-                            Script = relative
-                            Detail = detail }
-                  else
-                      let resolved = canonicalPath(Path.Combine(scriptDirectory, load))
+                    yield { Code = "ROOTED_LOAD_PATH"; Script = relative; Detail = detail }
+                else
+                    let resolved = canonicalPath (Path.Combine(scriptDirectory, load))
 
-                      if isProjectSourceLoad (Path.GetFileName load) && isInside canonicalRepoRoot resolved then
-                          yield! scanTransitiveExternalDirectives canonicalRepoRoot resolved visited'
-                      else
-                          () ]
+                    if isProjectSourceLoad (Path.GetFileName load) && isInside canonicalRepoRoot resolved then
+                        yield! scanTransitiveExternalDirectives canonicalRepoRoot resolved visited'
+                    else
+                        ()
+        ]
 
         externalIssues @ transitive
 
-let parseScripts (repoRoot: string) (inventory: Inventory) : Async<Result<Inventory>> =
-    async {
-        let canonicalRepoRoot = canonicalPath repoRoot
-        let issues = ResizeArray<Issue>()
-        let scripts = ResizeArray<Script>()
+let parseScripts (repoRoot: string) (inventory: Inventory) : Async<Result<Inventory>> = async {
+    let canonicalRepoRoot = canonicalPath repoRoot
+    let issues = ResizeArray<Issue>()
+    let scripts = ResizeArray<Script>()
 
-        for script in inventory.Scripts do
-            match parseRoleHeader script.AbsolutePath with
-            | Errors headerIssues ->
-                for issue in headerIssues do
-                    issues.Add issue
-            | Ok role ->
-                let! parseDiagnostics, scan = parseSource script.AbsolutePath
+    for script in inventory.Scripts do
+        match parseRoleHeader script.AbsolutePath with
+        | Errors headerIssues ->
+            for issue in headerIssues do
+                issues.Add issue
+        | Ok role ->
+            let! parseDiagnostics, scan = parseSource script.AbsolutePath
 
-                for diagnostic in parseDiagnostics do
-                    issues.Add(
-                        { Code = "PARSE_ERROR"
-                          Script = script.RepositoryPath
-                          Detail = diagnostic.Message }
-                    )
-
-                // Unsupported #load forms (e.g. `#load pathValue`) must surface as a diagnostic; the per-script `Loads` list intentionally does not dedup typechecker source strings because FSI re-evaluates repeated loads, only the structural graph canonicalizes identity.
-                for detail in scan.Unsupported do
-                    issues.Add(
-                        { Code = "UNSUPPORTED_LOAD_FORM"
-                          Script = script.RepositoryPath
-                          Detail = detail }
-                    )
-
-                for reference in scan.References do
-                    if not (isExactPackageReference reference) then
-                        issues.Add(
-                            { Code = "EXTERNAL_REFERENCE"
-                              Script = script.RepositoryPath
-                              Detail = "#r must specify a NuGet package and exact version (paths, missing versions, floating and range versions are forbidden): " + reference }
-                        )
-
-                for _ in scan.Includes do
-                    issues.Add(
-                        { Code = "EXTERNAL_INCLUDE"
-                          Script = script.RepositoryPath
-                          Detail = "#I external include is forbidden; the analyzer does not call package resolution" }
-                    )
-
-                let scriptDirectory = canonicalPath(Path.GetDirectoryName script.AbsolutePath)
-                let loads = ResizeArray<string>()
-                let mutable seenRelative = Set.empty
-                let mutable transitiveVisited = Set.empty
-
-                for value in scan.Loads do
-                    // Reject rooted or fully-qualified paths before any resolution or typechecking step; cross-directory `../foo` traversal stays script-relative and is allowed.
-                    if isRootedLoadPath value then
-                        let detail = "#load path must be script-relative; rooted or fully-qualified paths are rejected: " + value
-
-                        issues.Add(
-                            { Code = "ROOTED_LOAD_PATH"
-                              Script = script.RepositoryPath
-                              Detail = detail }
-                        )
-                    else
-                        let combined = Path.Combine(scriptDirectory, value)
-                        let resolvedPath = canonicalPath combined
-
-                        // #load must stay inside the repository root, not the declaring script's directory, so cross-subtree `../domain/*.fs` loads are allowed.
-                        if isInside canonicalRepoRoot resolvedPath |> not then
-                            let detail = "#load resolves outside the repository root: " + resolvedPath
-
-                            issues.Add(
-                                { Code = "DIRECTORY_ESCAPE"
-                                  Script = script.RepositoryPath
-                                  Detail = detail }
-                            )
-                        else
-                            let relative = repositoryRelative canonicalRepoRoot resolvedPath
-
-                            // The declared load target's existence is verified even when the target is out of role scope.
-                            if not (File.Exists resolvedPath) then
-                                let detail =
-                                    "#load target file is missing on disk: " + relative
-
-                                issues.Add(
-                                    { Code = "MISSING_LOAD_TARGET"
-                                      Script = script.RepositoryPath
-                                      Detail = detail }
-                                )
-
-                            // Reparse-point / symlink load targets and parent-component links are rejected before any FCS read so the analyzer never follows an external-resolution link. The dependency also surfaces as `MISSING_DEPENDENCY` because the inventory walk does not follow reparse points, so a downstream `detectCycles` / validation sees a coherent inventory state.
-                            if File.Exists resolvedPath && (isReparsePoint resolvedPath || hasReparseComponent canonicalRepoRoot resolvedPath) then
-                                issues.Add(
-                                    { Code = "SYMLINK_REPARSE"
-                                      Script = script.RepositoryPath
-                                      Detail = "#load target or a path component is a symbolic link or reparse point and is not followed: " + relative }
-                                )
-
-                                issues.Add(
-                                    { Code = "MISSING_DEPENDENCY"
-                                      Script = relative
-                                      Detail = "declared #load target is not in the inventory because a path component is a symbolic link or reparse point: " + relative }
-                                )
-
-                            // Transitive `.fs` load chain: pre-flight scan for `#r` / `#I` so FCS does not silently follow external-resolution directives in project source.
-                            if isProjectSourceLoad relative && Set.contains resolvedPath transitiveVisited |> not then
-                                for transitiveIssue in
-                                    scanTransitiveExternalDirectives canonicalRepoRoot resolvedPath transitiveVisited do
-                                    issues.Add transitiveIssue
-                                transitiveVisited <- transitiveVisited.Add resolvedPath
-
-                            if Set.contains relative seenRelative |> not then
-                                seenRelative <- seenRelative.Add relative
-
-                                if not (isProjectSourceLoad relative) then
-                                    loads.Add relative
-
-                scripts.Add(
-                    { script with
-                        Role = role
-                        Loads = loads |> Seq.sort |> Seq.toList
-                        HasPackageReference = not scan.References.IsEmpty }
+            for diagnostic in parseDiagnostics do
+                issues.Add(
+                    {
+                        Code = "PARSE_ERROR"
+                        Script = script.RepositoryPath
+                        Detail = diagnostic.Message
+                    }
                 )
 
-        let combined =
-            [ yield! inventory.DiscoveryIssues
-              yield! issues |> Seq.toList ]
+            // Unsupported #load forms (e.g. `#load pathValue`) must surface as a diagnostic; the per-script `Loads` list intentionally does not dedup typechecker source strings because FSI re-evaluates repeated loads, only the structural graph canonicalizes identity.
+            for detail in scan.Unsupported do
+                issues.Add(
+                    {
+                        Code = "UNSUPPORTED_LOAD_FORM"
+                        Script = script.RepositoryPath
+                        Detail = detail
+                    }
+                )
 
-        let sortedScripts = scripts |> Seq.sortBy _.RepositoryPath |> Seq.toList
+            for reference in scan.References do
+                if not (isExactPackageReference reference) then
+                    issues.Add(
+                        {
+                            Code = "EXTERNAL_REFERENCE"
+                            Script = script.RepositoryPath
+                            Detail =
+                                "#r must specify a NuGet package and exact version (paths, missing versions, floating and range versions are forbidden): "
+                                + reference
+                        }
+                    )
 
-        return
-            if combined.IsEmpty then
-                Ok({ Scripts = sortedScripts
-                     Roots = inventory.Roots
-                     DiscoveryIssues = inventory.DiscoveryIssues })
-            else
-                Errors combined
-    }
+            for _ in scan.Includes do
+                issues.Add(
+                    {
+                        Code = "EXTERNAL_INCLUDE"
+                        Script = script.RepositoryPath
+                        Detail = "#I external include is forbidden; the analyzer does not call package resolution"
+                    }
+                )
+
+            let scriptDirectory = canonicalPath (Path.GetDirectoryName script.AbsolutePath)
+            let loads = ResizeArray<string>()
+            let mutable seenRelative = Set.empty
+            let mutable transitiveVisited = Set.empty
+
+            for value in scan.Loads do
+                // Reject rooted or fully-qualified paths before any resolution or typechecking step; cross-directory `../foo` traversal stays script-relative and is allowed.
+                if isRootedLoadPath value then
+                    let detail =
+                        "#load path must be script-relative; rooted or fully-qualified paths are rejected: " + value
+
+                    issues.Add({ Code = "ROOTED_LOAD_PATH"; Script = script.RepositoryPath; Detail = detail })
+                else
+                    let combined = Path.Combine(scriptDirectory, value)
+                    let resolvedPath = canonicalPath combined
+
+                    // #load must stay inside the repository root, not the declaring script's directory, so cross-subtree `../domain/*.fs` loads are allowed.
+                    if isInside canonicalRepoRoot resolvedPath |> not then
+                        let detail = "#load resolves outside the repository root: " + resolvedPath
+
+                        issues.Add({ Code = "DIRECTORY_ESCAPE"; Script = script.RepositoryPath; Detail = detail })
+                    else
+                        let relative = repositoryRelative canonicalRepoRoot resolvedPath
+
+                        // The declared load target's existence is verified even when the target is out of role scope.
+                        if not (File.Exists resolvedPath) then
+                            let detail = "#load target file is missing on disk: " + relative
+
+                            issues.Add(
+                                {
+                                    Code = "MISSING_LOAD_TARGET"
+                                    Script = script.RepositoryPath
+                                    Detail = detail
+                                }
+                            )
+
+                        // Reparse-point / symlink load targets and parent-component links are rejected before any FCS read so the analyzer never follows an external-resolution link. The dependency also surfaces as `MISSING_DEPENDENCY` because the inventory walk does not follow reparse points, so a downstream `detectCycles` / validation sees a coherent inventory state.
+                        if
+                            File.Exists resolvedPath
+                            && (isReparsePoint resolvedPath || hasReparseComponent canonicalRepoRoot resolvedPath)
+                        then
+                            issues.Add(
+                                {
+                                    Code = "SYMLINK_REPARSE"
+                                    Script = script.RepositoryPath
+                                    Detail =
+                                        "#load target or a path component is a symbolic link or reparse point and is not followed: "
+                                        + relative
+                                }
+                            )
+
+                            issues.Add(
+                                {
+                                    Code = "MISSING_DEPENDENCY"
+                                    Script = relative
+                                    Detail =
+                                        "declared #load target is not in the inventory because a path component is a symbolic link or reparse point: "
+                                        + relative
+                                }
+                            )
+
+                        // Transitive `.fs` load chain: pre-flight scan for `#r` / `#I` so FCS does not silently follow external-resolution directives in project source.
+                        if isProjectSourceLoad relative && Set.contains resolvedPath transitiveVisited |> not then
+                            for transitiveIssue in scanTransitiveExternalDirectives canonicalRepoRoot resolvedPath transitiveVisited do
+                                issues.Add transitiveIssue
+                            transitiveVisited <- transitiveVisited.Add resolvedPath
+
+                        if Set.contains relative seenRelative |> not then
+                            seenRelative <- seenRelative.Add relative
+
+                            if not (isProjectSourceLoad relative) then
+                                loads.Add relative
+
+            scripts.Add(
+                {
+                    script with
+                        Role = role
+                        Loads = loads |> Seq.sort |> Seq.toList
+                        HasPackageReference = not scan.References.IsEmpty
+                }
+            )
+
+    let combined = [ yield! inventory.DiscoveryIssues; yield! issues |> Seq.toList ]
+
+    let sortedScripts = scripts |> Seq.sortBy _.RepositoryPath |> Seq.toList
+
+    return
+        if combined.IsEmpty then
+            Ok(
+                {
+                    Scripts = sortedScripts
+                    Roots = inventory.Roots
+                    DiscoveryIssues = inventory.DiscoveryIssues
+                }
+            )
+        else
+            Errors combined
+}
 
 // Cycle detection over the sorted load graph; the offending cycle is returned in canonical lexical order for deterministic output.
 let detectCycles (scripts: Script list) : Result<unit> =
@@ -735,11 +735,7 @@ let detectCycles (scripts: Script list) : Result<unit> =
             let sortedCycle = cycle |> List.sort
             let joined = String.concat separator sortedCycle
 
-            issues.Add(
-                { Code = "DEPENDENCY_CYCLE"
-                  Script = path
-                  Detail = "#load cycle: " + joined }
-            )
+            issues.Add({ Code = "DEPENDENCY_CYCLE"; Script = path; Detail = "#load cycle: " + joined })
         elif Set.contains path visited |> not then
             visited <- visited.Add path
 
@@ -751,11 +747,7 @@ let detectCycles (scripts: Script list) : Result<unit> =
                 if not (isProjectSourceLoad path) then
                     let detail = "declared #load target is not in the inventory: " + path
 
-                    issues.Add(
-                        { Code = "MISSING_DEPENDENCY"
-                          Script = path
-                          Detail = detail }
-                    )
+                    issues.Add({ Code = "MISSING_DEPENDENCY"; Script = path; Detail = detail })
 
     for script in scripts |> List.sortBy _.RepositoryPath do
         dfs script.RepositoryPath []
@@ -794,9 +786,7 @@ let validateReusableClosures (scripts: Script list) : Result<unit> =
     for root in reusableRoots |> List.sort do
         for memberPath in closure scripts [ root ] |> Set.toList |> List.sort do
             match Map.tryFind memberPath byPath with
-            | Some entry when entry.Role = EntrypointCommand
-                          || entry.Role = ReleaseBuildEntrypoint
-                          || entry.Role = TestEntrypoint ->
+            | Some entry when entry.Role = EntrypointCommand || entry.Role = ReleaseBuildEntrypoint || entry.Role = TestEntrypoint ->
                 let executableKind =
                     match entry.Role with
                     | EntrypointCommand -> "entrypoint/command"
@@ -806,11 +796,7 @@ let validateReusableClosures (scripts: Script list) : Result<unit> =
 
                 let detail = "reusable closure pulls in " + executableKind + " '" + memberPath + "'"
 
-                issues.Add(
-                    { Code = "REUSABLE_CLOSURE_VIOLATION"
-                      Script = root
-                      Detail = detail }
-                )
+                issues.Add({ Code = "REUSABLE_CLOSURE_VIOLATION"; Script = root; Detail = detail })
             | _ -> ()
 
     if issues.Count = 0 then Ok() else Errors(issues |> Seq.toList)
@@ -835,7 +821,7 @@ let private refPackDir (packName: string) =
 
         if Directory.Exists packRoot then
             let candidates = Directory.GetDirectories(packRoot)
-            let mutable best : string option = None
+            let mutable best: string option = None
 
             for candidate in candidates do
                 let dir = Path.Combine(candidate, "ref", "net11.0")
@@ -862,96 +848,89 @@ let private enumerateRefPackAssemblies (packName: string) : string list =
         |> Array.toList
     | None -> []
 
-let private frameworkReferenceAssemblies () : string list =
-    enumerateRefPackAssemblies "Microsoft.NETCore.App"
+let private frameworkReferenceAssemblies () : string list = enumerateRefPackAssemblies "Microsoft.NETCore.App"
 
 // Typecheck via the public FCS API only; GetProjectOptionsFromScript already populates the #load closure so no private fields are mutated, and framework references outside the NETCore.App facade are appended to OtherOptions.
-let private typecheckRoot (script: Script) : Async<Result<unit>> =
-    async {
-        let checker = FSharpChecker.Create()
-        let source = SourceText.ofString(File.ReadAllText script.AbsolutePath)
+let private typecheckRoot (script: Script) : Async<Result<unit>> = async {
+    let checker = FSharpChecker.Create()
+    let source = SourceText.ofString (File.ReadAllText script.AbsolutePath)
 
-        let! projectOptionsResult =
-            checker.GetProjectOptionsFromScript(script.AbsolutePath, source)
+    let! projectOptionsResult = checker.GetProjectOptionsFromScript(script.AbsolutePath, source)
 
-        let projectOptions, _ = projectOptionsResult
+    let projectOptions, _ = projectOptionsResult
 
-        let augmented =
-            { projectOptions with
-                OtherOptions =
-                    Array.append
-                        projectOptions.OtherOptions
-                        (frameworkReferenceAssemblies () |> List.toArray) }
-
-        let! checkResult = checker.ParseAndCheckProject(augmented)
-
-        let errors =
-            checkResult.Diagnostics
-            |> Array.filter (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
-            |> Array.toList
-
-        return
-            match errors with
-            | [] -> Ok()
-            | first :: _ ->
-                Errors
-                    [ { Code = "TYPECHECK_ERROR"
-                        Script = script.RepositoryPath
-                        Detail = first.Message } ]
+    let augmented = {
+        projectOptions with
+            OtherOptions = Array.append projectOptions.OtherOptions (frameworkReferenceAssemblies () |> List.toArray)
     }
 
-let typecheckReusableRoots (scripts: Script list) : Async<Result<unit> * string list> =
-    async {
-        let reusableRoots =
-            scripts
-            |> List.filter (fun s -> s.Role = ReusableModule || s.Role = TestHelper)
-            |> List.sortBy _.RepositoryPath
+    let! checkResult = checker.ParseAndCheckProject(augmented)
 
-        let issues = ResizeArray<Issue>()
-        let skippedRoots = ResizeArray<string>()
-        let packageReferences =
-            scripts
-            |> List.filter _.HasPackageReference
-            |> List.map _.RepositoryPath
-            |> Set.ofList
+    let errors =
+        checkResult.Diagnostics
+        |> Array.filter (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
+        |> Array.toList
 
-        for script in reusableRoots do
-            if Set.intersect (closure scripts [ script.RepositoryPath ]) packageReferences |> Set.isEmpty then
-                let! result = typecheckRoot script
+    return
+        match errors with
+        | [] -> Ok()
+        | first :: _ ->
+            Errors [
+                {
+                    Code = "TYPECHECK_ERROR"
+                    Script = script.RepositoryPath
+                    Detail = first.Message
+                }
+            ]
+}
 
-                match result with
-                | Ok() -> ()
-                | Errors errorList ->
-                    for issue in errorList do
-                        issues.Add issue
-            else
-                skippedRoots.Add script.RepositoryPath
+let typecheckReusableRoots (scripts: Script list) : Async<Result<unit> * string list> = async {
+    let reusableRoots =
+        scripts
+        |> List.filter (fun s -> s.Role = ReusableModule || s.Role = TestHelper)
+        |> List.sortBy _.RepositoryPath
 
-        let result = if issues.Count = 0 then Ok() else Errors(issues |> Seq.toList)
-        return result, List.ofSeq skippedRoots
-    }
+    let issues = ResizeArray<Issue>()
+    let skippedRoots = ResizeArray<string>()
+    let packageReferences =
+        scripts |> List.filter _.HasPackageReference |> List.map _.RepositoryPath |> Set.ofList
 
-let validate (repoRoot: string) (roots: DiscoveryRoot list) : Async<Result<Inventory> * string list> =
-    async {
-        let inventory = discoverScripts repoRoot roots
+    for script in reusableRoots do
+        if Set.intersect (closure scripts [ script.RepositoryPath ]) packageReferences |> Set.isEmpty then
+            let! result = typecheckRoot script
 
-        let! parsedResult = parseScripts repoRoot inventory
+            match result with
+            | Ok() -> ()
+            | Errors errorList ->
+                for issue in errorList do
+                    issues.Add issue
+        else
+            skippedRoots.Add script.RepositoryPath
 
-        match parsedResult with
+    let result = if issues.Count = 0 then Ok() else Errors(issues |> Seq.toList)
+    return result, List.ofSeq skippedRoots
+}
+
+let validate (repoRoot: string) (roots: DiscoveryRoot list) : Async<Result<Inventory> * string list> = async {
+    let inventory = discoverScripts repoRoot roots
+
+    let! parsedResult = parseScripts repoRoot inventory
+
+    match parsedResult with
+    | Errors issues -> return Errors issues, []
+    | Ok parsed ->
+        match detectCycles parsed.Scripts with
         | Errors issues -> return Errors issues, []
-        | Ok parsed ->
-            match detectCycles parsed.Scripts with
+        | Ok() ->
+            match validateReusableClosures parsed.Scripts with
             | Errors issues -> return Errors issues, []
             | Ok() ->
-                match validateReusableClosures parsed.Scripts with
-                | Errors issues -> return Errors issues, []
-                | Ok() ->
-                    let! typecheckResult, skippedRoots = typecheckReusableRoots parsed.Scripts
+                let! typecheckResult, skippedRoots = typecheckReusableRoots parsed.Scripts
 
-                    match typecheckResult with
-                    | Errors issues -> return Errors issues, skippedRoots
-                    | Ok() -> return Ok parsed, skippedRoots
-    }
+                match typecheckResult with
+                | Errors issues -> return Errors issues, skippedRoots
+                | Ok() -> return Ok parsed, skippedRoots
+}
 
 let renderGraph (inventory: Inventory) : string =
     let builder = StringBuilder()

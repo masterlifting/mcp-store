@@ -31,8 +31,7 @@ module LaunchKind =
 
     let private names = [ DotnetExec; DotnetCli ]
 
-    let tryParse (value: string) : LaunchKind option =
-        names |> List.tryFind (fun candidate -> wireName candidate = value)
+    let tryParse (value: string) : LaunchKind option = names |> List.tryFind (fun candidate -> wireName candidate = value)
 
     let allNames: string = names |> List.map wireName |> String.concat ", "
 
@@ -50,49 +49,35 @@ module LaunchArgumentType =
 
     let private names = [ AbsoluteFile; AbsoluteDirectory ]
 
-    let tryParse (value: string) : LaunchArgumentType option =
-        names |> List.tryFind (fun candidate -> wireName candidate = value)
+    let tryParse (value: string) : LaunchArgumentType option = names |> List.tryFind (fun candidate -> wireName candidate = value)
 
     let allNames: string = names |> List.map wireName |> String.concat ", "
 
-type LaunchArgument =
-    { Flag: string
-      Input: string
-      Type: LaunchArgumentType }
+type LaunchArgument = { Flag: string; Input: string; Type: LaunchArgumentType }
 
-type LaunchDescriptor =
-    { Kind: LaunchKind
-      Entrypoint: string
-      Arguments: LaunchArgument list }
+type LaunchDescriptor = { Kind: LaunchKind; Entrypoint: string; Arguments: LaunchArgument list }
 
 // Build provenance only: it is not a consumer SDK requirement or a supported-platform claim.
-type ProducerProvenance =
-    { Sdk: string
-      Platform: string }
+type ProducerProvenance = { Sdk: string; Platform: string }
 
 // The packaged runtime prerequisite; framework and version are derived from the
 // hashed runtime configuration rather than assumed from the build toolchain.
-type RuntimeRequirement =
-    { Framework: string
-      Version: string
-      Config: string }
+type RuntimeRequirement = { Framework: string; Version: string; Config: string }
 
-type DistributionFile =
-    { Path: string
-      Sha256: string }
+type DistributionFile = { Path: string; Sha256: string }
 
-type DistributionManifest =
-    { Id: string
-      Version: string
-      Revision: string
-      Producer: ProducerProvenance
-      Launch: LaunchDescriptor
-      Files: DistributionFile list }
+type DistributionManifest = {
+    Id: string
+    Version: string
+    Revision: string
+    Producer: ProducerProvenance
+    Launch: LaunchDescriptor
+    Files: DistributionFile list
+}
 
 // F# generic string comparison is ordinal; the contract states the ordering
 // explicitly so emission and validation cannot drift from it.
-let sortOrdinal (values: string list) : string list =
-    List.sortWith (fun left right -> String.CompareOrdinal(left, right)) values
+let sortOrdinal (values: string list) : string list = List.sortWith (fun left right -> String.CompareOrdinal(left, right)) values
 
 // Archive membership is exactly the declared member files plus the canonical manifest itself.
 let archiveMemberNames (manifest: DistributionManifest) : string list =
@@ -101,8 +86,7 @@ let archiveMemberNames (manifest: DistributionManifest) : string list =
 
 // The trusted-policy counterpart of `archiveMemberNames`: the policy allowlist,
 // the always-present NOTICE, and the manifest entry.
-let trustedArchiveMemberNames (publishedFiles: string list) : string list =
-    sortOrdinal (publishedFiles @ [ noticeEntryName; manifestEntryName ])
+let trustedArchiveMemberNames (publishedFiles: string list) : string list = sortOrdinal (publishedFiles @ [ noticeEntryName; manifestEntryName ])
 
 // Safe slash-separated relative member paths only: no rooted, drive-qualified,
 // backslash, empty, current, parent, control, or non-ASCII segment is admitted.
@@ -122,7 +106,8 @@ let isSafeRelativePath (value: string) : bool =
 let isLowerHexDigits (length: int) (value: string) : bool =
     not (isNull value)
     && value.Length = length
-    && value |> Seq.forall (fun character -> (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f'))
+    && value
+       |> Seq.forall (fun character -> (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f'))
 
 let isSha256 (value: string) : bool = isLowerHexDigits 64 value
 let isRevision (value: string) : bool = isLowerHexDigits 40 value
@@ -131,8 +116,7 @@ let private lower (value: string) : string = if isNull value then "" else value.
 
 // The packaged runtime configuration of the entry assembly; it is the authoritative
 // source of the runtime prerequisite and stays hashed by `files`.
-let runtimeConfigNameFor (entrypoint: string) : string =
-    Path.ChangeExtension(entrypoint, ".runtimeconfig.json")
+let runtimeConfigNameFor (entrypoint: string) : string = Path.ChangeExtension(entrypoint, ".runtimeconfig.json")
 
 let private tryProperty (element: JsonElement) (name: string) : JsonElement option =
     let mutable found = None
@@ -177,10 +161,7 @@ let runtimeRequirementFromConfig (configName: string) (bytes: byte[]) : Result<R
                     elif String.IsNullOrWhiteSpace version then
                         malformed "the packaged runtime configuration is missing 'runtimeOptions.framework.version'"
                     else
-                        Ok
-                            { Framework = name
-                              Version = version
-                              Config = configName }
+                        Ok { Framework = name; Version = version; Config = configName }
                 | _ -> malformed "the packaged runtime configuration declares no 'runtimeOptions.framework' object"
             | _ -> malformed "the packaged runtime configuration declares no 'runtimeOptions' object"
     with :? JsonException as error ->
@@ -197,8 +178,11 @@ let resolveUnderRoot (root: string) (relativePath: string) : Result<string, Rele
     else
         try
             let rootFull = Path.GetFullPath root
-            let composed = Path.GetFullPath(Path.Combine(rootFull, relativePath.Replace('/', Path.DirectorySeparatorChar)))
-            let prefix = rootFull.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + string Path.DirectorySeparatorChar
+            let composed =
+                Path.GetFullPath(Path.Combine(rootFull, relativePath.Replace('/', Path.DirectorySeparatorChar)))
+            let prefix =
+                rootFull.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + string Path.DirectorySeparatorChar
 
             if composed.StartsWith(prefix, StringComparison.Ordinal) then
                 Ok composed
@@ -222,7 +206,8 @@ let isComponentId (value: string) : bool =
     not (String.IsNullOrEmpty value)
     && value.Length <= maxComponentIdLength
     && Char.IsAsciiLetterLower value[0]
-    && value |> Seq.forall (fun character -> Char.IsAsciiLetterLower character || Char.IsAsciiDigit character || character = '-')
+    && value
+       |> Seq.forall (fun character -> Char.IsAsciiLetterLower character || Char.IsAsciiDigit character || character = '-')
     && value[value.Length - 1] <> '-'
 
 let isVersion (value: string) : bool =
@@ -231,7 +216,8 @@ let isVersion (value: string) : bool =
     && Char.IsAsciiDigit value[0]
     && Char.IsAsciiLetterOrDigit value[value.Length - 1]
     && not (value.Contains "..")
-    && value |> Seq.forall (fun character -> Char.IsAsciiLetterOrDigit character || character = '.' || character = '-')
+    && value
+       |> Seq.forall (fun character -> Char.IsAsciiLetterOrDigit character || character = '.' || character = '-')
 
 // Derived names are total; a caller validates the identity first so no unvalidated value reaches a path or URI.
 let validateIdentity (componentId: string) (version: string) : Result<unit, ReleaseError> =
@@ -244,17 +230,19 @@ let validateIdentity (componentId: string) (version: string) : Result<unit, Rele
 
 let archiveNameFor (version: string) : string = $"v{version}.zip"
 
-let assetUriFor (componentId: string) (version: string) : string =
-    $"{storeRepository}/releases/download/{componentId}/{archiveNameFor version}"
+let assetUriFor (componentId: string) (version: string) : string = $"{storeRepository}/releases/download/{componentId}/{archiveNameFor version}"
 
 // Semantic validation of a parsed or directly constructed manifest: the same rules
 // a consumer relies on, independent of the JSON document that produced it.
 let validate (manifest: DistributionManifest) : Result<unit, ReleaseError> =
     let malformed detail = Error(MalformedArtifact(manifestEntryName, detail))
     let mutable failure: string option = None
-    let fail detail = if failure.IsNone then failure <- Some detail
+    let fail detail =
+        if failure.IsNone then
+            failure <- Some detail
     let requireNonEmpty name (value: string) =
-        if String.IsNullOrWhiteSpace value then fail $"the manifest '{name}' must be a non-empty string"
+        if String.IsNullOrWhiteSpace value then
+            fail $"the manifest '{name}' must be a non-empty string"
 
     requireNonEmpty "id" manifest.Id
     requireNonEmpty "version" manifest.Version
@@ -275,10 +263,22 @@ let validate (manifest: DistributionManifest) : Result<unit, ReleaseError> =
         if not (List.isEmpty manifest.Launch.Arguments) then
             fail "the manifest 'launch.arguments' must be empty for 'dotnet-cli'"
 
-    if manifest.Launch.Arguments |> List.map (fun argument -> lower argument.Flag) |> List.distinct |> List.length <> manifest.Launch.Arguments.Length then
+    if
+        manifest.Launch.Arguments
+        |> List.map (fun argument -> lower argument.Flag)
+        |> List.distinct
+        |> List.length
+        <> manifest.Launch.Arguments.Length
+    then
         fail "the manifest 'launch.arguments' repeats an argument flag"
 
-    if manifest.Launch.Arguments |> List.map (fun argument -> lower argument.Input) |> List.distinct |> List.length <> manifest.Launch.Arguments.Length then
+    if
+        manifest.Launch.Arguments
+        |> List.map (fun argument -> lower argument.Input)
+        |> List.distinct
+        |> List.length
+        <> manifest.Launch.Arguments.Length
+    then
         fail "the manifest 'launch.arguments' repeats an argument input name"
 
     for argument in manifest.Launch.Arguments do
@@ -334,7 +334,9 @@ type private MemberReader(ownerName: string) =
     let mutable failure: string option = None
 
     member _.Failure = failure
-    member _.Fail(detail: string) = if failure.IsNone then failure <- Some detail
+    member _.Fail(detail: string) =
+        if failure.IsNone then
+            failure <- Some detail
 
     member _.String(owner: JsonElement, name: string) : string =
         match tryProperty owner name with
@@ -394,13 +396,7 @@ type private MemberReader(ownerName: string) =
             if not (List.contains property.Name allowed) then
                 failure <- Some $"{ownerName} contains unknown field '{property.Name}'"
 
-let private knownTopLevelFields =
-    [ "id"
-      "version"
-      "revision"
-      "producer"
-      "launch"
-      "files" ]
+let private knownTopLevelFields = [ "id"; "version"; "revision"; "producer"; "launch"; "files" ]
 
 let private parseObject (root: JsonElement) : Result<DistributionManifest, ReleaseError> =
     let reader = MemberReader "the manifest"
@@ -411,15 +407,14 @@ let private parseObject (root: JsonElement) : Result<DistributionManifest, Relea
 
     let producer =
         match reader.Object(root, "producer") with
-        | None ->
-            { Sdk = ""
-              Platform = "" }
+        | None -> { Sdk = ""; Platform = "" }
         | Some element ->
             let producerReader = MemberReader "the manifest 'producer'"
             producerReader.KnownFields(element, [ "sdk"; "platform" ])
-            let produced =
-                { Sdk = producerReader.String(element, "sdk")
-                  Platform = producerReader.String(element, "platform") }
+            let produced = {
+                Sdk = producerReader.String(element, "sdk")
+                Platform = producerReader.String(element, "platform")
+            }
 
             match producerReader.Failure with
             | Some detail -> reader.Fail detail
@@ -429,10 +424,7 @@ let private parseObject (root: JsonElement) : Result<DistributionManifest, Relea
 
     let launch =
         match reader.Object(root, "launch") with
-        | None ->
-            { Kind = DotnetExec
-              Entrypoint = ""
-              Arguments = [] }
+        | None -> { Kind = DotnetExec; Entrypoint = ""; Arguments = [] }
         | Some element ->
             let launchReader = MemberReader "the manifest 'launch'"
             launchReader.KnownFields(element, [ "kind"; "entrypoint"; "arguments" ])
@@ -450,78 +442,74 @@ let private parseObject (root: JsonElement) : Result<DistributionManifest, Relea
             let arguments =
                 match launchReader.Array(element, "arguments") with
                 | None -> []
-                | Some array ->
-                    [ for item in array.EnumerateArray() ->
-                          let argumentReader = MemberReader "each manifest 'launch.arguments' entry"
+                | Some array -> [
+                    for item in array.EnumerateArray() ->
+                        let argumentReader = MemberReader "each manifest 'launch.arguments' entry"
 
-                          if item.ValueKind <> JsonValueKind.Object then
-                              argumentReader.Fail "each manifest 'launch.arguments' entry must be a JSON object"
+                        if item.ValueKind <> JsonValueKind.Object then
+                            argumentReader.Fail "each manifest 'launch.arguments' entry must be a JSON object"
 
-                              { Flag = ""
-                                Input = ""
-                                Type = LaunchArgumentType.AbsoluteFile }
-                          else
-                              argumentReader.KnownFields(item, [ "flag"; "input"; "type" ])
-                              let flag = argumentReader.String(item, "flag")
-                              let input = argumentReader.String(item, "input")
-                              let typeName = argumentReader.String(item, "type")
+                            { Flag = ""; Input = ""; Type = LaunchArgumentType.AbsoluteFile }
+                        else
+                            argumentReader.KnownFields(item, [ "flag"; "input"; "type" ])
+                            let flag = argumentReader.String(item, "flag")
+                            let input = argumentReader.String(item, "input")
+                            let typeName = argumentReader.String(item, "type")
 
-                              let argumentType =
-                                  match LaunchArgumentType.tryParse typeName with
-                                  | Some parsed -> parsed
-                                  | None ->
-                                      argumentReader.Fail
-                                          $"the manifest 'launch.arguments' type '{typeName}' is not one of {LaunchArgumentType.allNames}"
+                            let argumentType =
+                                match LaunchArgumentType.tryParse typeName with
+                                | Some parsed -> parsed
+                                | None ->
+                                    argumentReader.Fail $"the manifest 'launch.arguments' type '{typeName}' is not one of {LaunchArgumentType.allNames}"
 
-                                      LaunchArgumentType.AbsoluteFile
+                                    LaunchArgumentType.AbsoluteFile
 
-                              match argumentReader.Failure with
-                              | Some detail -> launchReader.Fail detail
-                              | None -> ()
+                            match argumentReader.Failure with
+                            | Some detail -> launchReader.Fail detail
+                            | None -> ()
 
-                              { Flag = flag
-                                Input = input
-                                Type = argumentType } ]
+                            { Flag = flag; Input = input; Type = argumentType }
+                  ]
 
             match launchReader.Failure with
             | Some detail -> reader.Fail detail
             | None -> ()
 
-            { Kind = kind
-              Entrypoint = entrypoint
-              Arguments = arguments }
+            { Kind = kind; Entrypoint = entrypoint; Arguments = arguments }
 
     let files =
         match reader.Array(root, "files") with
         | None -> []
-        | Some array ->
-            [ for item in array.EnumerateArray() ->
-                  let fileReader = MemberReader "each manifest 'files' entry"
+        | Some array -> [
+            for item in array.EnumerateArray() ->
+                let fileReader = MemberReader "each manifest 'files' entry"
 
-                  if item.ValueKind <> JsonValueKind.Object then
-                      fileReader.Fail "each manifest 'files' entry must be a JSON object"
+                if item.ValueKind <> JsonValueKind.Object then
+                    fileReader.Fail "each manifest 'files' entry must be a JSON object"
 
-                      { Path = ""
-                        Sha256 = "" }
-                  else
-                      fileReader.KnownFields(item, [ "path"; "sha256" ])
-                      let file =
-                          { Path = fileReader.String(item, "path")
-                            Sha256 = fileReader.String(item, "sha256") }
+                    { Path = ""; Sha256 = "" }
+                else
+                    fileReader.KnownFields(item, [ "path"; "sha256" ])
+                    let file = {
+                        Path = fileReader.String(item, "path")
+                        Sha256 = fileReader.String(item, "sha256")
+                    }
 
-                      match fileReader.Failure with
-                      | Some detail -> reader.Fail detail
-                      | None -> ()
+                    match fileReader.Failure with
+                    | Some detail -> reader.Fail detail
+                    | None -> ()
 
-                      file ]
+                    file
+          ]
 
-    let manifest =
-        { Id = id
-          Version = version
-          Revision = revision
-          Producer = producer
-          Launch = launch
-          Files = files }
+    let manifest = {
+        Id = id
+        Version = version
+        Revision = revision
+        Producer = producer
+        Launch = launch
+        Files = files
+    }
 
     match reader.Failure with
     | Some detail -> Error(MalformedArtifact(manifestEntryName, detail))
@@ -590,5 +578,4 @@ let toJsonNode (manifest: DistributionManifest) : JsonNode =
     node["files"] <- files
     node
 
-let render (manifest: DistributionManifest) : string =
-    (toJsonNode manifest).ToJsonString(JsonSerializerOptions(WriteIndented = true))
+let render (manifest: DistributionManifest) : string = (toJsonNode manifest).ToJsonString(JsonSerializerOptions(WriteIndented = true))

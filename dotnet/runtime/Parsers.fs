@@ -19,10 +19,7 @@ module Parsers =
         )
 
     let private unlocatedDiagnosticPattern =
-        Regex(
-            "^(?<severity>error|warning)\\s+(?<code>[A-Za-z0-9]+)?\\s*:\\s*(?<message>.*)$",
-            RegexOptions.Compiled ||| RegexOptions.IgnoreCase
-        )
+        Regex("^(?<severity>error|warning)\\s+(?<code>[A-Za-z0-9]+)?\\s*:\\s*(?<message>.*)$", RegexOptions.Compiled ||| RegexOptions.IgnoreCase)
 
     let private parseLine (line: string) =
         let matchResult = diagnosticPattern.Match line
@@ -62,35 +59,29 @@ module Parsers =
                     | "" -> None
                     | value -> Some value
 
-            Some
-                { Severity = severity
-                  Code = code
-                  File = file
-                  Line = optionalInt "line"
-                  Column = optionalInt "column"
-                  Message = matchResult.Groups.["message"].Value.Trim() }
+            Some {
+                Severity = severity
+                Code = code
+                File = file
+                Line = optionalInt "line"
+                Column = optionalInt "column"
+                Message = matchResult.Groups.["message"].Value.Trim()
+            }
 
     let buildDiagnostics (stdout: string) (stderr: string) =
-        let lines (text: string) =
-            seq {
-                use reader = new StringReader(text)
-                let mutable line = reader.ReadLine()
+        let lines (text: string) = seq {
+            use reader = new StringReader(text)
+            let mutable line = reader.ReadLine()
 
-                while not (isNull line) do
-                    yield line
-                    line <- reader.ReadLine()
-            }
+            while not (isNull line) do
+                yield line
+                line <- reader.ReadLine()
+        }
 
         Seq.append (lines stdout) (lines stderr)
         |> Seq.choose parseLine
         // MSBuild repeats diagnostics in its summary; identity requires the full message.
-        |> Seq.distinctBy (fun diagnostic ->
-            diagnostic.Severity,
-            diagnostic.Code,
-            diagnostic.File,
-            diagnostic.Line,
-            diagnostic.Column,
-            diagnostic.Message)
+        |> Seq.distinctBy (fun diagnostic -> diagnostic.Severity, diagnostic.Code, diagnostic.File, diagnostic.Line, diagnostic.Column, diagnostic.Message)
         |> Seq.truncate Budgets.MaxRetainedDiagnostics
         |> Seq.map (fun diagnostic -> { diagnostic with Message = shorten diagnostic.Message })
         |> Seq.toList
@@ -111,56 +102,52 @@ module Parsers =
             document.Descendants()
             |> Seq.filter (localName "UnitTestResult")
             |> Seq.map (fun item ->
-                let attribute (name: string) =
-                    item.Attribute(XName.Get name) |> Option.ofObj |> Option.map _.Value
+                let attribute (name: string) = item.Attribute(XName.Get name) |> Option.ofObj |> Option.map _.Value
 
-                { Name = attribute "testName" |> Option.defaultValue "unnamed test" |> shorten
-                  Outcome =
-                    attribute "outcome"
-                    |> Option.map parseOutcome
-                    |> Option.defaultValue TestOutcome.Inconclusive
-                  Message =
-                    item.Descendants()
-                    |> Seq.filter (fun child ->
-                        child.Name.LocalName = "Message" || child.Name.LocalName = "StackTrace")
-                    |> Seq.tryHead
-                    |> Option.map _.Value
-                    |> Option.map shorten
-                    |> Option.bind (fun value -> if String.IsNullOrWhiteSpace value then None else Some value) })
+                {
+                    Name = attribute "testName" |> Option.defaultValue "unnamed test" |> shorten
+                    Outcome = attribute "outcome" |> Option.map parseOutcome |> Option.defaultValue TestOutcome.Inconclusive
+                    Message =
+                        item.Descendants()
+                        |> Seq.filter (fun child -> child.Name.LocalName = "Message" || child.Name.LocalName = "StackTrace")
+                        |> Seq.tryHead
+                        |> Option.map _.Value
+                        |> Option.map shorten
+                        |> Option.bind (fun value -> if String.IsNullOrWhiteSpace value then None else Some value)
+                })
             |> Seq.truncate Budgets.MaxRetainedTestCases
             |> Seq.toList
 
         let counts =
             let total = cases.Length
 
-            { Total = total
-              Passed = cases |> List.filter (fun item -> item.Outcome = TestOutcome.Passed) |> List.length
-              Failed = cases |> List.filter (fun item -> item.Outcome = TestOutcome.Failed) |> List.length
-              Skipped = cases |> List.filter (fun item -> item.Outcome = TestOutcome.Skipped) |> List.length }
+            {
+                Total = total
+                Passed = cases |> List.filter (fun item -> item.Outcome = TestOutcome.Passed) |> List.length
+                Failed = cases |> List.filter (fun item -> item.Outcome = TestOutcome.Failed) |> List.length
+                Skipped = cases |> List.filter (fun item -> item.Outcome = TestOutcome.Skipped) |> List.length
+            }
 
         cases, Some counts
 
     // Acquisition boundary: expected absence/quota rejection are classified here;
     // the XML parse itself is pure over an owned text snapshot.
-    let private readTrxAsync path : Async<Result<XDocument, string>> =
-        async {
-            if not (File.Exists path) then
-                return Error "TRX result was not produced by dotnet test"
-            else
-                try
-                    if FileInfo(path).Length > Budgets.DefaultArtifactQuotas.MaxTrxBytes then
-                        return Error "TRX result exceeded the retained artifact quota"
-                    else
-                        let! text = TaskAwait.operational (File.ReadAllTextAsync path)
-                        return Ok(XDocument.Parse text)
-                with
-                | :? OperationCanceledException as error -> return raise error
-                | :? IOException as error -> return Error $"TRX result could not be read: {error.Message}"
-                | :? UnauthorizedAccessException as error ->
-                    return Error $"TRX result could not be read: {error.Message}"
-                | :? System.Xml.XmlException as error ->
-                    return Error $"TRX result could not be parsed: {error.Message}"
-        }
+    let private readTrxAsync path : Async<Result<XDocument, string>> = async {
+        if not (File.Exists path) then
+            return Error "TRX result was not produced by dotnet test"
+        else
+            try
+                if FileInfo(path).Length > Budgets.DefaultArtifactQuotas.MaxTrxBytes then
+                    return Error "TRX result exceeded the retained artifact quota"
+                else
+                    let! text = TaskAwait.operational (File.ReadAllTextAsync path)
+                    return Ok(XDocument.Parse text)
+            with
+            | :? OperationCanceledException as error -> return raise error
+            | :? IOException as error -> return Error $"TRX result could not be read: {error.Message}"
+            | :? UnauthorizedAccessException as error -> return Error $"TRX result could not be read: {error.Message}"
+            | :? System.Xml.XmlException as error -> return Error $"TRX result could not be parsed: {error.Message}"
+    }
 
     let private consoleCounts stdout stderr =
         let summaryPattern =
@@ -183,29 +170,25 @@ module Parsers =
                 | false, _ -> None
 
             match number "failed", number "passed", number "skipped" with
-            | Some failed, Some passed, Some skipped
-                when failed <= int64 Int32.MaxValue
-                     && passed <= int64 Int32.MaxValue
-                     && skipped <= int64 Int32.MaxValue
-                     && failed + passed + skipped <= int64 Int32.MaxValue ->
-                Some
-                    { Total = int (failed + passed + skipped)
-                      Passed = int passed
-                      Failed = int failed
-                      Skipped = int skipped }
+            | Some failed, Some passed, Some skipped when
+                failed <= int64 Int32.MaxValue
+                && passed <= int64 Int32.MaxValue
+                && skipped <= int64 Int32.MaxValue
+                && failed + passed + skipped <= int64 Int32.MaxValue
+                ->
+                Some {
+                    Total = int (failed + passed + skipped)
+                    Passed = int passed
+                    Failed = int failed
+                    Skipped = int skipped
+                }
             | _ -> None
 
-    let tests trxPath stdout stderr : Async<TestEvidence> =
-        async {
-            match! readTrxAsync trxPath with
-            | Ok document ->
-                let cases, counts = parseTrxDocument document
+    let tests trxPath stdout stderr : Async<TestEvidence> = async {
+        match! readTrxAsync trxPath with
+        | Ok document ->
+            let cases, counts = parseTrxDocument document
 
-                return
-                    { Counts = counts
-                      Trx = Parsed cases }
-            | Error reason ->
-                return
-                    { Counts = consoleCounts stdout stderr
-                      Trx = Unavailable reason }
-        }
+            return { Counts = counts; Trx = Parsed cases }
+        | Error reason -> return { Counts = consoleCounts stdout stderr; Trx = Unavailable reason }
+    }

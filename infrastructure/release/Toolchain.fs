@@ -18,18 +18,16 @@ open BuildProvenance
 
 // The resolved toolchain every dependent reference derives from: the policy projection, the contract and the manifest.
 // The platform is the RID the host observed, never an authored value.
-type Toolchain =
-    { SdkVersion: string
-      RuntimeVersion: string
-      Platform: string }
+type Toolchain = { SdkVersion: string; RuntimeVersion: string; Platform: string }
 
 // The values read from one native evaluation of the release project.
-type Evaluation =
-    { EvaluatedSdkVersion: string
-      TargetFramework: string
-      LangVersion: string
-      BundledTargetFramework: string
-      DefaultRuntimeFrameworkVersion: string }
+type Evaluation = {
+    EvaluatedSdkVersion: string
+    TargetFramework: string
+    LangVersion: string
+    BundledTargetFramework: string
+    DefaultRuntimeFrameworkVersion: string
+}
 
 let globalJsonName = "global.json"
 
@@ -41,12 +39,13 @@ let verifiedPlatformVariable = "MCP_RELEASE_VERIFIED_PLATFORM"
 // The release project that native evaluation reads, relative to the trusted repository root.
 let evaluatedProjectPath = "infrastructure/release/Release.fsproj"
 
-let evaluationArguments : string list =
-    [ "msbuild"
-      evaluatedProjectPath
-      "-nologo"
-      "-getProperty:NETCoreSdkVersion,TargetFramework,LangVersion,BundledNETCoreAppTargetFramework"
-      "-getItem:KnownFrameworkReference" ]
+let evaluationArguments: string list = [
+    "msbuild"
+    evaluatedProjectPath
+    "-nologo"
+    "-getProperty:NETCoreSdkVersion,TargetFramework,LangVersion,BundledNETCoreAppTargetFramework"
+    "-getItem:KnownFrameworkReference"
+]
 
 // Native evaluation must never run beside a publication credential.
 let private publicationAuthorityNames = [ "GITHUB_TOKEN"; "MCP_RELEASE_DO_UPLOAD" ]
@@ -70,8 +69,7 @@ let private malformed path detail = Error(MalformedArtifact(path, detail))
 // A version that is handed over or compared is accepted only in this exact shape: digits separated by dots with an
 // optional dot-separated alphanumeric prerelease label. `..`, either separator, an empty component, a trailing dot, a
 // drive prefix and a bare prerelease label never match.
-let isVersionToken (value: string) : bool =
-    not (isNull value) && versionToken.IsMatch value
+let isVersionToken (value: string) : bool = not (isNull value) && versionToken.IsMatch value
 
 let private readBounded (path: string) (limit: int) : Result<byte[], ReleaseError> =
     try
@@ -201,7 +199,12 @@ let parseEvaluation (source: string) (output: string) : Result<Evaluation, Relea
                 | true, value when value.ValueKind = JsonValueKind.Object -> Some value
                 | _ -> None
 
-            match (if root.ValueKind = JsonValueKind.Object then objectMember root "Properties" else None) with
+            match
+                (if root.ValueKind = JsonValueKind.Object then
+                     objectMember root "Properties"
+                 else
+                     None)
+            with
             | None -> malformed source "the evaluation output has no Properties object"
             | Some properties ->
                 let property name = text properties name |> Option.filter (String.IsNullOrWhiteSpace >> not)
@@ -233,20 +236,20 @@ let parseEvaluation (source: string) (output: string) : Result<Evaluation, Relea
                     else
                         match references with
                         | [] -> malformed source $"no KnownFrameworkReference for Microsoft.NETCore.App and '{framework}' exists"
-                        | _ :: _ :: _ ->
-                            malformed source $"more than one KnownFrameworkReference for Microsoft.NETCore.App and '{framework}' exists"
+                        | _ :: _ :: _ -> malformed source $"more than one KnownFrameworkReference for Microsoft.NETCore.App and '{framework}' exists"
                         | [ reference ] ->
                             match text reference "DefaultRuntimeFrameworkVersion" with
                             | None -> malformed source "the matching KnownFrameworkReference carries no DefaultRuntimeFrameworkVersion"
                             | Some value when not (isVersionToken value) ->
                                 malformed source $"the DefaultRuntimeFrameworkVersion value '{value}' is not a plain version token"
                             | Some value ->
-                                Ok
-                                    { EvaluatedSdkVersion = sdk
-                                      TargetFramework = framework
-                                      LangVersion = language
-                                      BundledTargetFramework = bundled
-                                      DefaultRuntimeFrameworkVersion = value }
+                                Ok {
+                                    EvaluatedSdkVersion = sdk
+                                    TargetFramework = framework
+                                    LangVersion = language
+                                    BundledTargetFramework = bundled
+                                    DefaultRuntimeFrameworkVersion = value
+                                }
                 | _ -> malformed source "the evaluation output lacks NETCoreSdkVersion, TargetFramework, LangVersion or BundledNETCoreAppTargetFramework"
         with :? JsonException as error ->
             malformed source $"the evaluation output is not valid JSON: {error.Message}"
@@ -256,10 +259,11 @@ let toolchainFromEvaluation (ownerSdkVersion: string) (evaluation: Evaluation) :
     if not (String.Equals(evaluation.EvaluatedSdkVersion, ownerSdkVersion, StringComparison.Ordinal)) then
         Error(IdentityMismatch("SDK version", ownerSdkVersion, evaluation.EvaluatedSdkVersion))
     else
-        Ok
-            { SdkVersion = evaluation.EvaluatedSdkVersion
-              RuntimeVersion = evaluation.DefaultRuntimeFrameworkVersion
-              Platform = hostPlatform () }
+        Ok {
+            SdkVersion = evaluation.EvaluatedSdkVersion
+            RuntimeVersion = evaluation.DefaultRuntimeFrameworkVersion
+            Platform = hostPlatform ()
+        }
 
 let private readHandoff (isToken: string -> bool) (kind: string) (name: string) : Result<string option, ReleaseError> =
     match Environment.GetEnvironmentVariable name with
@@ -268,7 +272,8 @@ let private readHandoff (isToken: string -> bool) (kind: string) (name: string) 
     | value -> Ok(Some value)
 
 let private readVerified = readHandoff isVersionToken "version token"
-let private readVerifiedPlatform = readHandoff (fun value -> platformToken.IsMatch value) "platform identifier"
+let private readVerifiedPlatform =
+    readHandoff (fun value -> platformToken.IsMatch value) "platform identifier"
 
 // Publication resolution: the verified handoff only. A missing, partial or invalid handoff is an error and never a
 // fallback to evaluation, so no subprocess can run beside the publication credential. The owner SDK version is read from
@@ -281,77 +286,70 @@ let resolvePublication (repositoryRoot: string) : Result<Toolchain, ReleaseError
     | Ok(Some sdk), Ok(Some runtime), Ok(Some platform) ->
         match readSdkVersion repositoryRoot with
         | Error error -> Error error
-        | Ok owner when not (String.Equals(owner, sdk, StringComparison.Ordinal)) ->
-            Error(IdentityMismatch(verifiedSdkVariable, owner, sdk))
-        | Ok _ ->
-            Ok
-                { SdkVersion = sdk
-                  RuntimeVersion = runtime
-                  Platform = platform }
+        | Ok owner when not (String.Equals(owner, sdk, StringComparison.Ordinal)) -> Error(IdentityMismatch(verifiedSdkVariable, owner, sdk))
+        | Ok _ -> Ok { SdkVersion = sdk; RuntimeVersion = runtime; Platform = platform }
     | Ok None, _, _ -> Error(UsageRejected $"{verifiedSdkVariable} is not set; the verification step must hand over the verified toolchain")
     | _, Ok None, _ -> Error(UsageRejected $"{verifiedRuntimeVariable} is not set; the verification step must hand over the verified toolchain")
     | _, _, Ok None -> Error(UsageRejected $"{verifiedPlatformVariable} is not set; the verification step must hand over the verified toolchain")
 
 // Runs the native evaluation of the release project from the trusted repository root, with no build target.
-let evaluate (repositoryRoot: string) : Async<Result<Evaluation, ReleaseError>> =
-    async {
-        match publicationAuthorityNames |> List.tryFind (fun name -> not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable name))) with
-        | Some name -> return Error(UsageRejected $"native evaluation refuses to start because '{name}' is set")
-        | None ->
-            let! token = Async.CancellationToken
+let evaluate (repositoryRoot: string) : Async<Result<Evaluation, ReleaseError>> = async {
+    match
+        publicationAuthorityNames
+        |> List.tryFind (fun name -> not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable name)))
+    with
+    | Some name -> return Error(UsageRejected $"native evaluation refuses to start because '{name}' is set")
+    | None ->
+        let! token = Async.CancellationToken
 
-            match! BuildProvenance.runProcess repositoryRoot "dotnet" evaluationArguments token with
-            | Error error -> return Error error
-            | Ok output -> return parseEvaluation (Path.Combine(repositoryRoot, evaluatedProjectPath)) output
-    }
+        match! BuildProvenance.runProcess repositoryRoot "dotnet" evaluationArguments token with
+        | Error error -> return Error error
+        | Ok output -> return parseEvaluation (Path.Combine(repositoryRoot, evaluatedProjectPath)) output
+}
 
 // The evaluated facts once the native SDK is confirmed to be the exact version the owner selects.
-type Verified =
-    { Toolchain: Toolchain
-      TargetFramework: string
-      LangVersion: string }
+type Verified = { Toolchain: Toolchain; TargetFramework: string; LangVersion: string }
 
 // Credential-free verification: one native evaluation compared with the on-disk owner.
-let verifyLocal (repositoryRoot: string) : Async<Result<Verified, ReleaseError>> =
-    async {
-        match readSdkVersion repositoryRoot with
+let verifyLocal (repositoryRoot: string) : Async<Result<Verified, ReleaseError>> = async {
+    match readSdkVersion repositoryRoot with
+    | Error error -> return Error error
+    | Ok owner ->
+        match! evaluate repositoryRoot with
         | Error error -> return Error error
-        | Ok owner ->
-            match! evaluate repositoryRoot with
-            | Error error -> return Error error
-            | Ok evaluation ->
-                return
-                    toolchainFromEvaluation owner evaluation
-                    |> Result.map (fun toolchain ->
-                        { Toolchain = toolchain
-                          TargetFramework = evaluation.TargetFramework
-                          LangVersion = evaluation.LangVersion })
-    }
+        | Ok evaluation ->
+            return
+                toolchainFromEvaluation owner evaluation
+                |> Result.map (fun toolchain -> {
+                    Toolchain = toolchain
+                    TargetFramework = evaluation.TargetFramework
+                    LangVersion = evaluation.LangVersion
+                })
+}
 
 // Local resolution for every entry point except publication. A verified handoff, when either value is present, must be
 // complete and agree with the evaluation.
-let resolveLocal (repositoryRoot: string) : Async<Result<Toolchain, ReleaseError>> =
-    async {
-        match readVerified verifiedSdkVariable, readVerified verifiedRuntimeVariable, readVerifiedPlatform verifiedPlatformVariable with
-        | Error error, _, _
-        | _, Error error, _
-        | _, _, Error error -> return Error error
-        | Ok handoffSdk, Ok handoffRuntime, Ok handoffPlatform ->
-            match handoffSdk, handoffRuntime with
-            | Some _, None -> return Error(UsageRejected $"{verifiedRuntimeVariable} is not set while {verifiedSdkVariable} is")
-            | None, Some _ -> return Error(UsageRejected $"{verifiedSdkVariable} is not set while {verifiedRuntimeVariable} is")
-            | _ ->
-                match! verifyLocal repositoryRoot with
-                | Error error -> return Error error
-                | Ok verified ->
-                    let toolchain = verified.Toolchain
+let resolveLocal (repositoryRoot: string) : Async<Result<Toolchain, ReleaseError>> = async {
+    match readVerified verifiedSdkVariable, readVerified verifiedRuntimeVariable, readVerifiedPlatform verifiedPlatformVariable with
+    | Error error, _, _
+    | _, Error error, _
+    | _, _, Error error -> return Error error
+    | Ok handoffSdk, Ok handoffRuntime, Ok handoffPlatform ->
+        match handoffSdk, handoffRuntime with
+        | Some _, None -> return Error(UsageRejected $"{verifiedRuntimeVariable} is not set while {verifiedSdkVariable} is")
+        | None, Some _ -> return Error(UsageRejected $"{verifiedSdkVariable} is not set while {verifiedRuntimeVariable} is")
+        | _ ->
+            match! verifyLocal repositoryRoot with
+            | Error error -> return Error error
+            | Ok verified ->
+                let toolchain = verified.Toolchain
 
-                    match handoffSdk, handoffRuntime, handoffPlatform with
-                    | Some sdk, _, _ when not (String.Equals(sdk, toolchain.SdkVersion, StringComparison.Ordinal)) ->
-                        return Error(IdentityMismatch(verifiedSdkVariable, toolchain.SdkVersion, sdk))
-                    | _, Some runtime, _ when not (String.Equals(runtime, toolchain.RuntimeVersion, StringComparison.Ordinal)) ->
-                        return Error(IdentityMismatch(verifiedRuntimeVariable, toolchain.RuntimeVersion, runtime))
-                    | _, _, Some platform when not (String.Equals(platform, toolchain.Platform, StringComparison.Ordinal)) ->
-                        return Error(IdentityMismatch(verifiedPlatformVariable, toolchain.Platform, platform))
-                    | _ -> return Ok toolchain
-    }
+                match handoffSdk, handoffRuntime, handoffPlatform with
+                | Some sdk, _, _ when not (String.Equals(sdk, toolchain.SdkVersion, StringComparison.Ordinal)) ->
+                    return Error(IdentityMismatch(verifiedSdkVariable, toolchain.SdkVersion, sdk))
+                | _, Some runtime, _ when not (String.Equals(runtime, toolchain.RuntimeVersion, StringComparison.Ordinal)) ->
+                    return Error(IdentityMismatch(verifiedRuntimeVariable, toolchain.RuntimeVersion, runtime))
+                | _, _, Some platform when not (String.Equals(platform, toolchain.Platform, StringComparison.Ordinal)) ->
+                    return Error(IdentityMismatch(verifiedPlatformVariable, toolchain.Platform, platform))
+                | _ -> return Ok toolchain
+}

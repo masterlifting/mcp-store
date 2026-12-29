@@ -5,16 +5,15 @@ module ResolverCli
 open System
 open SharedFailure
 
-type Target =
-    { Pin: string
-      Root: string option }
+type Target = { Pin: string; Root: string option }
 
-type Run =
-    { Pin: string
-      Root: string option
-      Workspace: string
-      Host: string
-      Inputs: (string * string) list }
+type Run = {
+    Pin: string
+    Root: string option
+    Workspace: string
+    Host: string
+    Inputs: (string * string) list
+}
 
 type Command =
     | Resolve of Target
@@ -39,11 +38,16 @@ let parse (arguments: string list) : Result<Command, ReleaseError> =
     let mutable host = None
     let mutable inputs: (string * string) list = []
 
-    let fail detail = if failure.IsNone then failure <- Some(UsageRejected detail)
+    let fail detail =
+        if failure.IsNone then
+            failure <- Some(UsageRejected detail)
 
     // Options are single-valued and a repeat is a mistake rather than a last-wins override.
     let store (name: string) (slot: string option) (raw: string) (assign: string -> unit) =
-        if slot.IsSome then fail $"option '{name}' was supplied more than once" else assign raw
+        if slot.IsSome then
+            fail $"option '{name}' was supplied more than once"
+        else
+            assign raw
 
     // A leading '--' means a missing value, so a mistyped flag cannot be read as an operand.
     let rec loop (remaining: string list) =
@@ -76,7 +80,8 @@ let parse (arguments: string list) : Result<Command, ReleaseError> =
                     | "--workspace" -> store "--workspace" workspace raw (fun value -> workspace <- Some value)
                     | _ -> store "--host" host raw (fun value -> host <- Some value)
 
-                    if failure.IsNone then loop tail
+                    if failure.IsNone then
+                        loop tail
                 | _ -> fail $"option '{flag}' requires a value"
             | flag :: _ -> fail $"unknown option '{flag}'"
 
@@ -104,8 +109,7 @@ let parse (arguments: string list) : Result<Command, ReleaseError> =
                                 try
                                     absolutePath "--workspace" Environment.CurrentDirectory
                                 with
-                                | :? System.IO.IOException as error ->
-                                    Error(UsageRejected $"cannot obtain the process working directory: {error.Message}")
+                                | :? System.IO.IOException as error -> Error(UsageRejected $"cannot obtain the process working directory: {error.Message}")
                                 | :? UnauthorizedAccessException as error ->
                                     Error(UsageRejected $"cannot obtain the process working directory: {error.Message}")
 
@@ -114,12 +118,13 @@ let parse (arguments: string list) : Result<Command, ReleaseError> =
                         | _, Error error -> Error error
                         | Ok workspacePath, Ok hostPath ->
                             Ok(
-                                Run
-                                    { Pin = pinPath
-                                      Root = rootPath
-                                      Workspace = workspacePath
-                                      Host = hostPath
-                                      Inputs = inputs }
+                                Run {
+                                    Pin = pinPath
+                                    Root = rootPath
+                                    Workspace = workspacePath
+                                    Host = hostPath
+                                    Inputs = inputs
+                                }
                             )
 
     match arguments with

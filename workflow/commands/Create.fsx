@@ -6,11 +6,13 @@ open Workflow
 open WorkflowAdapter
 
 let usage () =
-    eprintfn "usage: workflow/commands/Create.fsx <project-root> <TASK-ID> <title> [--kind execution|research] [--profile <id>] [--acceptance <text>] [--work <title>]"
+    eprintfn
+        "usage: workflow/commands/Create.fsx <project-root> <TASK-ID> <title> [--kind execution|research] [--profile <id>] [--acceptance <text>] [--work <title>]"
     exit 2
 
 let args = fsi.CommandLineArgs |> Array.skip 1
-if args.Length < 3 then usage ()
+if args.Length < 3 then
+    usage ()
 
 let root, id, title = args.[0], args.[1], args.[2]
 let mutable kind = Execution
@@ -36,32 +38,33 @@ while index < args.Length do
         index <- index + 2
     | "--work" when index + 1 < args.Length ->
         work <-
-            { Id = $"W{work.Length + 1}"
-              Title = args.[index + 1]
-              DependsOn = []
-              Children = [] }
+            {
+                Id = $"W{work.Length + 1}"
+                Title = args.[index + 1]
+                DependsOn = []
+                Children = []
+            }
             :: work
         index <- index + 2
     | _ -> usage ()
 
-let request =
-    { Id = id
-      Title = title
-      Kind = kind
-      AcceptanceCriteria = List.rev acceptance
-      WorkItems =
-          match List.rev work with
-          | [] ->
-              [ { Id = "W1"
-                  Title = "Execute the task"
-                  DependsOn = []
-                  Children = [] } ]
-          | values -> values }
+let request = {
+    Id = id
+    Title = title
+    Kind = kind
+    AcceptanceCriteria = List.rev acceptance
+    WorkItems =
+        match List.rev work with
+        | [] -> [ { Id = "W1"; Title = "Execute the task"; DependsOn = []; Children = [] } ]
+        | values -> values
+}
 
 // Standalone entry bridge: the only synchronous wait in this CLI's flow.
-match execute None (CreateTask { Root = root; ProfileId = profile; Request = request }) |> Async.RunSynchronously with
-| Ok task ->
-    printfn "%s" (serialize task)
+match
+    execute None (CreateTask { Root = root; ProfileId = profile; Request = request })
+    |> Async.RunSynchronously
+with
+| Ok task -> printfn "%s" (serialize task)
 | Error error ->
     eprintfn "%s" (renderError error)
     exit 1
