@@ -391,13 +391,16 @@ Approve the plan before starting execution work.
 
 ## Change tracking (disposable only)
 
-These are candidate instructions, not execution evidence. Use a disposable Git
-repository as the project root (it must be the repository top level) with a
-committed baseline file, a Git identity configured locally, and the candidate
-build. Read the current revision before each `task_apply` and compare
-`runtime.json` bytes and `stateRevision` around every rejected call; both must
-remain unchanged. `task_changes` takes `projectRoot`, `taskId` and `scope`
-(for example `review`); the other calls below are `task_apply` commands.
+These are candidate instructions, not execution evidence. Use a disposable
+project root, one or more disposable local source repositories with a committed
+baseline file and a Git identity configured locally, and the candidate build.
+Pass each source repository to `establish-change-baseline` as a local path or
+`file://` URL; edits below are made in the clone
+`.tasks/<ID>/temp/repos/<name>/`, never in the source. Read the current revision
+before each `task_apply` and compare `runtime.json` bytes and `stateRevision`
+around every rejected call; both must remain unchanged. `task_changes` takes
+`projectRoot`, `taskId`, `repository` (the assigned name) and `scope` (for
+example `review`); the other calls below are `task_apply` commands.
 Contract details are in the [README](../README.md#change-tracking). Git runs
 under the repository's own configuration (only `core.fsmonitor`, external diff
 and textconv are neutralised), so repository-configured clean filters and
@@ -418,36 +421,49 @@ path out of the inventory and verify `removed` alone does not block; separately
 review a divergent working-tree identity and verify divergence alone does not
 block, while a new or changed divergent identity does. Force observation failure
 and verify completion fails closed; arrange a racing edit between observations
-and verify `CHANGES_STALE`. Repeat completion on a task without a baseline and
-verify its existing behavior without a change observation. For each rejection
-verify `stateRevision` and `runtime.json` bytes remain unchanged.
+and verify `CHANGES_STALE`. With two assigned repositories, verify the
+`CHANGES_UNREVIEWED` items name `repository:scope:path` and completion succeeds
+only after both repositories are reviewed. Repeat completion on a task without
+an assigned repository and verify its existing behavior without a change
+observation. For each rejection verify `stateRevision` and `runtime.json` bytes
+remain unchanged.
 
-1. Initial baseline. Create a task, commit, then leave one file modified, one
-   staged and one untracked. Apply `{"type":"establish-change-baseline"}`.
-   Verify `task_get` shows `changeTracking` with the `HEAD` commit as `base`,
-   no `baseRef`, a `dirtyAtBaseline` list holding exactly the three paths that
-   were dirty at capture, each with `contentId`, `indexId` and `headId`
-   identities, and an empty `reviewed` list. `task_changes` then shows each as
-   `dirtyAtBaseline: true`, `unchangedSinceBaseline: true`; `divergent` is
-   `false` for the staged and untracked paths (index equals working tree, or no
-   index entry) and `true` for the modified-unstaged path (the index still holds
-   the `HEAD` bytes), with `counts.dirtyAtBaseline` and
-   `counts.unchangedSinceBaseline` of 3 and `baseline.capturedDirty` of 3. Repeat the command: expect `CHANGES_BASELINE_EXISTS`; includes cannot
-   be added later and there is no reset. In a repository without a commit, the
-   base is the computed empty tree and no object is written.
-2. Baseline requests. Reject, each on a fresh task without persistence: a
-   `baseRef` that does not resolve, shares no history, is blank, is over 256
-   characters, has whitespace or a leading `-`
-   (`CHANGES_INVALID_BASE_REF`); a missing `baseRef` once the contract is
-   baselined or any WorkItem has left pending; a directory, wildcard, rooted, `..`, `.git`,
+1. Allocation. Leave one file modified and one untracked in the source
+   repository. Apply `{"type":"establish-change-baseline","repository":"<source>"}`.
+   Verify `.tasks/<ID>/temp/repos/<name>/` is a full clone on branch
+   `task/<lower-case ID>` at the source's `origin/HEAD` commit, that `task_get`
+   shows one `changeTracking` entry with `name`, `url`, `branch`, `baseline`
+   (`base` equal to that commit, no `baseBranch`, empty `includes`) and an empty
+   `reviewed` list, and no clone path. The source's `HEAD`, branches, status and
+   dirty bytes are unchanged, and its dirty files are not in the clone's
+   inventory. Repeat the request: nothing changes. Repeat it with different
+   `baseBranch` or `includes`: `CHANGES_BASELINE_EXISTS`. Delete the clone and
+   repeat: `CHANGES_BASELINE_REQUIRED` naming the clone path.
+2. Baseline requests. Reject, each on a fresh task without persistence or a new
+   directory: a `baseBranch` that is not a branch of the remote, has
+   whitespace or a leading `-` (`CHANGES_INVALID_BASE_REF`); a blank or
+   over-256-character `baseBranch` and a `repository` over 2048 characters
+   (`INVALID_INPUT`); an `https` URL with user information or any URL with a
+   password (`CHANGES_INVALID`); a second URL whose last segment gives an
+   assigned name in any letter case (`a/lib` and `b/Lib.git`,
+   `CHANGES_BASELINE_EXISTS`, the first clone untouched); a seventeenth
+   repository (`CHANGES_LIMIT`); a directory, wildcard, rooted, `..`, `.git`,
    `:`-bearing, alias (trailing dot, device name, `NAME~1`), secret-like, other
    task's `.tasks` or duplicate include, or more than 32 includes
    (`CHANGES_INVALID_INCLUDE`). Accept an ignored file and this task's
    `.tasks/<ID>/docs` file as includes; verify they enter the inventory only
    because they were named, and that other `.tasks` files and ignored files do
-   not. Verify more than 200 dirty-at-baseline paths fail with
-   `CHANGES_BASELINE_TOO_LARGE`, and a non-repository root with
-   `CHANGES_NOT_REPOSITORY`.
+   not. `task_preview` of each rejected request returns the same code and
+   creates no directory. Recovery: leave an unassigned directory with a
+   read-only file at the clone path and verify the next request deletes it and
+   clones; make `temp/repos` a junction to an outside directory and verify the
+   request fails closed and the junction target is untouched. Isolation: assign
+   two repositories, edit both clones, and verify `task_changes` and
+   `record-review` for one name neither list nor change the other's paths, the
+   fingerprints differ, and an unknown name fails with
+   `CHANGES_BASELINE_REQUIRED`. Concurrency: two tasks in one project root that
+   assign the same source in parallel get separate clones; two parallel applies
+   on one task at the same revision give one success and one revision conflict.
 3. Review rounds. After the baseline, edit one file, add one and delete one
    tracked file. `task_changes` lists them `new` with `committed`, `staged` or
    `unstaged` relations. Stage the edited file and the deletion before recording
@@ -460,7 +476,8 @@ verify `stateRevision` and `runtime.json` bytes remain unchanged.
    Submit an unlisted path (`CHANGES_UNKNOWN_PATH`), a wrong `contentId`
    (`CHANGES_STALE`), a duplicate path, an empty list or more than 200 items
    (`CHANGES_INVALID`), and an unsafe or secret-like path; each fails without
-   persistence. Record before any baseline exists: `CHANGES_BASELINE_REQUIRED`.
+   persistence. Record for an unassigned repository name:
+   `CHANGES_BASELINE_REQUIRED`.
 4. Visibility and latest-identity retention. With a reviewed file: leave it
    unchanged and confirm it stays `reviewed` across rounds and
    fingerprint-stable; edit it and confirm `changed`; record the new identity
@@ -474,7 +491,7 @@ verify `stateRevision` and `runtime.json` bytes remain unchanged.
    Retention bound: with one active path left after many historical paths, a
    `record-review` prunes the historical entries and succeeds rather than
    reporting `CHANGES_LIMIT`.
-5. Divergence, delivery and dirty-at-baseline paths. `divergent` is exact
+5. Divergence and delivery. `divergent` is exact
    index-versus-working-tree identity mismatch for a path with an index or
    `HEAD` entry; untracked and explicit ignored paths are never `divergent`.
    - Staged delivery identity: commit A; stage B with the working tree at W
@@ -500,21 +517,12 @@ verify `stateRevision` and `runtime.json` bytes remain unchanged.
      index does not contain them. Staging the untracked file (or force-adding the
      ignored include) gives it an `indexId` equal to `contentId`, and still not
      `divergent`; editing it after staging is `divergent`.
-   - Baseline separation: capture a baseline with `b.txt` modified (working
-     tree B, index and `HEAD` at A). Stage C after the baseline and restore the
-     working tree to B: `b.txt` is `dirtyAtBaseline` but no longer
-     `unchangedSinceBaseline`, and it is `divergent`. Commit a different
-     dirty-at-baseline path: it also stops being `unchangedSinceBaseline` and
-     shows `committed`. An untouched modified-unstaged dirty path stays
-     `unchangedSinceBaseline` and is `divergent` (the index holds the `HEAD`
-     bytes); an untouched staged path is `unchangedSinceBaseline` and not
-     `divergent`. `divergent` is evaluated for every path.
    - Final consumer sequence (README, "Final delivery sequence"): stage the
      reviewed deliverables; record the `contentId` values; refresh until
      `counts.divergent` and `counts.remaining` are 0, except for the narrow
      reviewed intended-deliverable conversion/mode exception in the next bullet,
      which remains counted and requires its explicit inspection/reporting; commit;
-     enumerate the actual committed change set against the verified task baseline
+     enumerate the actual committed change set against the verified repository baseline
      (`git diff --name-status <base> HEAD`) and reconcile every path that is not
      a reviewed deliverable (including an extra staged path, a hook-added change,
      or a path recorded in `excluded`); compare `git ls-tree HEAD -- <path>` with
@@ -548,15 +556,10 @@ verify `stateRevision` and `runtime.json` bytes remain unchanged.
      the limitation explicitly in the consumer delivery decision. Any other
      unresolved path or unexpected mismatch still blocks delivery. Workflow adds
      no certification machinery for this path.
-   - Late baseline and ownership: commit task work T2, leave task work T1 and
-     an unrelated edit U1 uncommitted, then baseline with `baseRef` set to the
-     commit before T2. T1 and U1 are both `dirtyAtBaseline` and `new`; T2 is
-     `committed` and not `dirtyAtBaseline`. Workflow does not decide which of
-     T1 and U1 belongs to the task; the operator or contract does.
 6. Exclusions and ambiguity. Create `.env`, `.envrc`, `.env_local`,
    `prod.env`, a `*.pem` file, `secrets/x.txt`, `credentials/x.txt` and a
    `.ssh/id_ed25519` file; verify they are listed by name only in `excluded`
-   and `counts.excluded`, absent from `items`, `dirtyAtBaseline` and `reviewed`, and never
+   and `counts.excluded`, absent from `items` and `reviewed`, and never
    read or hashed. Also modify a tracked secret-like file in the working tree
    only: it must not appear in `items`, and Git must not be asked to read it
    (it is excluded from working-tree diffs and status by pathspec; a tracked
@@ -594,16 +597,16 @@ verify `stateRevision` and `runtime.json` bytes remain unchanged.
    not detected, so identities prove only the bytes Workflow read, not what a
    reviewer read.
 9. Non-Git and ordinary tasks. In a root that is not a repository, create,
-   start, complete, read and clean an ordinary task without establishing a
-   baseline: all succeed and the sidecar has no `changeTracking`. A task
-   without a baseline reads, validates and mutates without Git change tracking.
+   start, complete, read and clean an ordinary task without assigning a
+   repository: all succeed, no `temp/repos` exists and the sidecar has no
+   `changeTracking`. Archival of a task with clones follows the
+   [cleanup qualification](Cleaner.md#manual-qualification).
 10. Persisted-state rejection. On disposable copies, tamper with
-    `changeTracking`: an unknown key, a non-oid `base`, an invalid `baseRef`,
-    duplicate or secret-like `dirtyAtBaseline` or `reviewed` paths, a
-    `dirtyAtBaseline` entry missing `indexId` or `headId` or carrying an invalid
-    one, two `reviewed` entries for the same scope and
-    path, an unnormalized or duplicate include, an invalid `scope`, or more
-    than 200 dirty-at-baseline or 2000 reviewed entries. Each copy must fail
+    `changeTracking`: an object instead of an array, an unknown key, a non-oid
+    `base`, an invalid `baseBranch`, duplicate names, more than 16 entries,
+    duplicate or secret-like `reviewed` paths, two `reviewed` entries for the
+    same scope and path, an unnormalized or duplicate include, an invalid
+    `scope`, or more than 2000 reviewed entries. Each copy must fail
     `task_get`, `task_status`, `task_ready`, `task_validate`, `task_changes`, `task_apply` and
     `task_clean` with `INVALID_INPUT` and no write: a structural problem such
     as an unknown key reports `task schema is invalid`, and a value problem

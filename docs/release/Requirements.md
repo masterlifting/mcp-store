@@ -251,7 +251,9 @@ Current automated verification (package and static checks, plus the bounded Reso
   an in-memory changed copy must fail at the archive digest. It runs in the
   preparation job after every candidate is prepared and before any candidate
   upload (the job holds no credential), and on each hosted Unix leg after packing
-  and the Resolver build. It covers packaged launch and those two refusals only,
+  and the Resolver build. Before candidate upload, preparation verifies that the
+  Resolver candidate archive is byte-identical to the distribution archive
+  exercised by the smoke. It covers packaged launch and those two refusals only,
   not install, guard coordination, process lifetime or consumer acceptance.
 - Guards: `infrastructure/release/Check.ps1` (roster, trigger shape, job
   structure, action pins, artifact bindings, transfer roots, CLI paths, credential
@@ -265,10 +267,9 @@ Current automated verification (package and static checks, plus the bounded Reso
 None of these gates performs a live publication or requires a hosted
 credential.
 
-The repository has no automated behavioral test suite. Behavioral confirmation
-of an extracted MCP is a manual smoke through the Resolver contract. Adding
-automated tests, test projects, or test-only CI phases requires explicit,
-specific approval for each addition.
+Behavioral qualification beyond the bounded automated checks above uses manual
+MCP smoke through the Resolver. The repository-wide test approval policy is in
+[AGENTS.md](../../AGENTS.md#validation).
 
 Support boundaries:
 
@@ -290,4 +291,5 @@ Support boundaries:
 - No parallel producer delivery mechanism, second package resolver, generic
   command engine, or recursive Resolver self-installation.
 - No change to public wire names, persisted schemas, or existing consumer
-  contracts except through a separately approved contract migration.
+  contracts without separate approval; approval of a breaking contract change
+  does not imply a compatibility reader or state migration.

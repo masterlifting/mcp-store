@@ -21,8 +21,14 @@ recovery, migration, or installation procedures.
 
 The consumer must stop or await its own task processes before requesting cleanup.
 The existing Workflow mutex coordinates participating Workflow operations only.
-Traversal uses managed `System.IO`, checks entries for links/reparse points, and
-deletes ordinary files and empty directories explicitly. Filesystem and access
+Traversal uses managed `System.IO` and deletes files and empty directories
+explicitly. Inside `temp/`, which holds the task's repository clones, a link or
+reparse point is deleted as an entry and its target is never visited, and the
+ReadOnly attribute is cleared before deletion (Git writes read-only object
+files); uncommitted or unpublished clone work is deleted without a further
+check. `temp/` itself must not be a link, and a link in durable content
+(`runtime.json`, `docs/`, `scripts/`) fails closed. Files written outside
+`temp/` are never scanned or deleted. Filesystem and access
 errors are returned as failures; temporary cleanup may be partial if interrupted,
 but retained files are not selected for deletion. Archive uses a normal whole-
 directory move on the same volume; it is not a copy/rollback transaction and
@@ -37,7 +43,9 @@ Verify the requested identity is checked before cleanup and archive, and that
 unrecognized-format and wrong-task copies reject without any byte changes. Then verify cleanup and repeat cleanup preserve runtime, scripts,
 and docs bytes; verify absent `temp/` succeeds. Verify archive moves the complete
 durable tree without `temp/`, preserves file hashes, rejects tasks without a current handoff and any occupied
-destination, and reports filesystem/access failures. Exercise unsafe nested
-links and observed file-in-use errors only where they can be created safely.
+destination, and reports filesystem/access failures. Verify that a clone with
+read-only object files and a junction or symbolic link inside `temp/` are
+deleted while the link target survives, and that a link in `docs/` fails closed.
+Exercise observed file-in-use errors only where they can be created safely.
 Record unrun cases as unqualified; this document is guidance, not execution
 evidence.

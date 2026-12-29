@@ -474,19 +474,12 @@ telegram_mcp/tools/        # tool modules grouped by domain
 sanitize.py                # output sanitization helpers
 ```
 
-Run formatting checks:
-
-```bash
-uv run black --check .
-uv run flake8 .
-```
-
-Automated tests are not part of this package. Do not add automated tests without
-explicit, specific approval.
+Use the [Telegram package checks](../AGENTS.md#telegram-package) and the
+repository-wide [validation policy](../AGENTS.md#validation).
 
 ## Security Notes
 
-- Never commit `.env`, session strings, or `.session` files.
+- Follow the repository [security rules](../AGENTS.md#security) for secrets and session files.
 - A Telegram session string grants access to the account it belongs to.
 - The `telegram-mcp` package name on PyPI is not controlled by this project.
   Avoid PyPI-based `telegram-mcp` install commands unless ownership changes and

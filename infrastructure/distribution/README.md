@@ -1,6 +1,7 @@
 # `infrastructure/distribution`
 
-One immutable distribution contract shared by every producer. The wire schema is
+One strict distribution contract shared by enrolled .NET release participants.
+The wire schema is
 producer-independent: a consumer can resolve identity, integrity, launch
 requirements, and runtime prerequisites without producer-specific knowledge, and
 no producer-ID branch exists anywhere in this module.
@@ -62,8 +63,6 @@ Invariants enforced by `parse`/`validate`:
   and runtime prerequisite and its `launch.arguments` must be empty. The resolver
   refuses a `dotnet-cli` manifest as an MCP launch target in both `run` and
   `resolve`.
-- The launch kinds are a closed set that is part of the accepted shape: an
-  unknown kind is rejected, and no manifest reader over-accepts.
 - `producer` records build provenance only. It is not a consumer SDK requirement
   and not a supported-platform claim. Its `sdk` is the version authored once in the
   root `global.json`; its `platform` is the RID the build host observed (never

@@ -1,11 +1,9 @@
 # `infrastructure/resolver`
 
-One harness-independent installer and resolver for the owned MCP distributions. A
-consumer declares the exact immutable pin it requires and starts the MCP through
-this boundary; the resolver owns cache validation, download, verification,
-installation, entrypoint resolution, and process launch. Harnesses own their own
-registration, permissions, routing, and guidance, and never download, verify,
-install, cache, update, or garbage-collect a distribution themselves.
+The Resolver is the harness-independent installer for enrolled MCP distributions.
+It owns download, cache verification, installation, retention, entrypoint
+resolution and launch. For consumer-owned pin selection, bootstrap and integration,
+see the [distribution and consumer boundary](../../docs/Distribution.md).
 
 The pin and manifest schemas are the shared ones: the three-field `DistributionPin` (`id`, `version`, `digest`) and
 `DistributionContract` (no format version field), both owned by `infrastructure/distribution`.
