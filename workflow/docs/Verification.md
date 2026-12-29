@@ -392,11 +392,10 @@ Approve the plan before starting execution work.
 ## Change tracking (disposable only)
 
 These are candidate instructions, not execution evidence. Use a disposable
-project root, one or more disposable local source repositories with a committed
+project root, one or more disposable remote repositories with a committed
 baseline file and a Git identity configured locally, and the candidate build.
-Pass each source repository to `establish-change-baseline` as a local path or
-`file://` URL; edits below are made in the clone
-`.tasks/<ID>/temp/repos/<name>/`, never in the source. Read the current revision
+Pass each remote URL to `establish-change-baseline`; edits below are made in the clone
+`.tasks/<ID>/temp/.repos/<name>/`, never in the source. Read the current revision
 before each `task_apply` and compare `runtime.json` bytes and `stateRevision`
 around every rejected call; both must remain unchanged. `task_changes` takes
 `projectRoot`, `taskId`, `repository` (the assigned name) and `scope` (for
@@ -428,16 +427,13 @@ an assigned repository and verify its existing behavior without a change
 observation. For each rejection verify `stateRevision` and `runtime.json` bytes
 remain unchanged.
 
-1. Allocation. Leave one file modified and one untracked in the source
-   repository. Apply `{"type":"establish-change-baseline","repository":"<source>"}`.
-   Verify `.tasks/<ID>/temp/repos/<name>/` is a full clone on branch
+1. Allocation. Apply `{"type":"establish-change-baseline","repository":"<remote-url>"}`.
+   Verify `.tasks/<ID>/temp/.repos/<name>/` is a full clone on branch
    `task/<lower-case ID>` at the source's `origin/HEAD` commit, that `task_get`
    shows one `changeTracking` entry with `name`, `url`, `branch`, `baseline`
-   (`base` equal to that commit, no `baseBranch`, empty `includes`) and an empty
-   `reviewed` list, and no clone path. The source's `HEAD`, branches, status and
-   dirty bytes are unchanged, and its dirty files are not in the clone's
-   inventory. Repeat the request: nothing changes. Repeat it with different
-   `baseBranch` or `includes`: `CHANGES_BASELINE_EXISTS`. Delete the clone and
+   (`base` equal to that commit, no `baseBranch`) and an empty
+   `reviewed` list, and no clone path. Repeat the request: nothing changes. Repeat it with different
+   `baseBranch`: `CHANGES_BASELINE_EXISTS`. Delete the clone and
    repeat: `CHANGES_BASELINE_REQUIRED` naming the clone path.
 2. Baseline requests. Reject, each on a fresh task without persistence or a new
    directory: a `baseBranch` that is not a branch of the remote, has
@@ -447,16 +443,13 @@ remain unchanged.
    password (`CHANGES_INVALID`); a second URL whose last segment gives an
    assigned name in any letter case (`a/lib` and `b/Lib.git`,
    `CHANGES_BASELINE_EXISTS`, the first clone untouched); a seventeenth
-   repository (`CHANGES_LIMIT`); a directory, wildcard, rooted, `..`, `.git`,
-   `:`-bearing, alias (trailing dot, device name, `NAME~1`), secret-like, other
-   task's `.tasks` or duplicate include, or more than 32 includes
-   (`CHANGES_INVALID_INCLUDE`). Accept an ignored file and this task's
-   `.tasks/<ID>/docs` file as includes; verify they enter the inventory only
-   because they were named, and that other `.tasks` files and ignored files do
-   not. `task_preview` of each rejected request returns the same code and
+   repository (`CHANGES_LIMIT`); local paths, `file://`, HTTP and other
+   unsupported URL schemes (`CHANGES_INVALID`). Verify ignored tracked and
+   untracked files and `.tasks` files are outside the inventory, and Git
+   negation rules are respected. `task_preview` of each rejected request returns the same code and
    creates no directory. Recovery: leave an unassigned directory with a
    read-only file at the clone path and verify the next request deletes it and
-   clones; make `temp/repos` a junction to an outside directory and verify the
+   clones; make `temp/.repos` a junction to an outside directory and verify the
    request fails closed and the junction target is untouched. Isolation: assign
    two repositories, edit both clones, and verify `task_changes` and
    `record-review` for one name neither list nor change the other's paths, the
@@ -493,7 +486,7 @@ remain unchanged.
    reporting `CHANGES_LIMIT`.
 5. Divergence and delivery. `divergent` is exact
    index-versus-working-tree identity mismatch for a path with an index or
-   `HEAD` entry; untracked and explicit ignored paths are never `divergent`.
+   `HEAD` entry; untracked paths are never `divergent`.
    - Staged delivery identity: commit A; stage B with the working tree at W
      (B differs from W); record W. The path is `reviewed` and `divergent` and
      stays in the `remaining` view (`counts.remaining` 1). Stage C and restore
@@ -598,7 +591,7 @@ remain unchanged.
    reviewer read.
 9. Non-Git and ordinary tasks. In a root that is not a repository, create,
    start, complete, read and clean an ordinary task without assigning a
-   repository: all succeed, no `temp/repos` exists and the sidecar has no
+   repository: all succeed, no `temp/.repos` exists and the sidecar has no
    `changeTracking`. Archival of a task with clones follows the
    [cleanup qualification](Cleaner.md#manual-qualification).
 10. Persisted-state rejection. On disposable copies, tamper with
