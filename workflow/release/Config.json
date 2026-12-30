@@ -1,6 +1,6 @@
 {
   "componentId": "workflow",
-  "version": "15.0.0",
+  "version": "16.0.0",
   "entryDll": "Mcp.Workflow.dll",
   "publishedFiles": [
     "DiffPlex.dll",
