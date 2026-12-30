@@ -399,7 +399,9 @@ Pass each remote URL to `establish-change-baseline`; edits below are made in the
 before each `task_apply` and compare `runtime.json` bytes and `stateRevision`
 around every rejected call; both must remain unchanged. `task_changes` takes
 `projectRoot`, `taskId`, `repository` (the assigned name) and `scope` (for
-example `review`); the other calls below are `task_apply` commands.
+example `review`); `task_review` takes `projectRoot`, `taskId`,
+`expectedStateRevision`, `repository`, `scope`, `snapshot` and `items`; the
+other calls below are `task_apply` commands.
 Contract details are in the [README](../README.md#change-tracking). Git runs
 under the repository's own configuration (only `core.fsmonitor`, external diff
 and textconv are neutralised), so repository-configured clean filters and
@@ -458,7 +460,7 @@ remain unchanged.
    clones; make `.src` a junction to an outside directory and verify the
    request fails closed and the junction target is untouched. Isolation: assign
    two repositories, edit both clones, and verify `task_changes` and
-   `record-review` for one name neither list nor change the other's paths, the
+   `task_review` for one name neither list nor change the other's paths, the
    fingerprints differ, and an unknown name fails with
    `CHANGES_BASELINE_REQUIRED`. Concurrency: two tasks in one project root that
    assign the same source in parallel get separate clones; two parallel applies
@@ -513,11 +515,11 @@ remain unchanged.
    and path); restore the earlier exact content and confirm it reports
    `changed` and needs a new review (identities are not append-only); add a
    new file, delete a reviewed one and confirm it appears as `removed` only in
-   the `all` view until a later successful `record-review` prunes it; rename a
+   the `all` view until a later successful `task_review` prunes it; rename a
    file and confirm a deletion plus an addition. Stage a change without
    committing it, and separately commit it; both stay in the inventory.
    Retention bound: with one active path left after many historical paths, a
-   `record-review` prunes the historical entries and succeeds rather than
+   `task_review` prunes the historical entries and succeeds rather than
    reporting `CHANGES_LIMIT`.
     Review bases. Before any review, every `task_changes` item has
     `reviewBase` equal to `baseline.base`. Record two of three paths from
@@ -534,7 +536,7 @@ remain unchanged.
     record without `reviewBase`. A second scope and a second repository report
     their own bases independently. Remove the clone through `task_clean`: the
     refs are gone with it.
-    Cost: a successful `record-review` performs snapshot verification as one
+    Cost: a successful `task_review` performs snapshot verification as one
     `rev-parse`, one `cat-file -t` and `ceil(M/200)` `ls-tree` processes for M
     submitted paths; confirm with process tracing on a disposable clone.
     A task record whose reviewed entry lacks `snapshot` is rejected by
@@ -626,7 +628,7 @@ remain unchanged.
    inventory, and a third scope reviewing all of it fails with `CHANGES_LIMIT`
    (the bound is honest, not unbounded). Reject `task_changes` with a bad
    `scope`, `view`, `offset`, `limit` or an unknown argument.
-8. Concurrent mutation. Workflow observes Git twice around `record-review`.
+8. Concurrent mutation. Workflow observes Git twice around `task_review`.
    To force a change between the two observations without a timing race, use a
    disposable repository whose tracked, modified file that sorts first
    (`0-gate.txt`) has a repository-configured clean filter
@@ -658,7 +660,46 @@ remain unchanged.
     reports the specific change-tracking message (for example `change baseline
     base must be a full lowercase object id`). Restoring the original bytes
     restores reads. Unknown top-level keys are rejected as in
-     [Review evidence](#review-evidence-disposable-only).
+     [Review evidence](#review-evidence-disposable-only). `task_review` fails the
+    same way on each tampered copy.
+11. `task_review` surface. Verify `tools/list` shows twelve tools including
+    `task_review` with exactly the required fields `projectRoot`, `taskId`,
+    `expectedStateRevision`, `repository`, `scope`, `snapshot` and `items`, and
+    `additionalProperties: false` at the top level and in each item. Verify
+    `task_apply` rejects `{"type":"record-review",...}` with `INVALID_INPUT`,
+    unchanged `runtime.json` bytes and `stateRevision`, and that its command
+    schema has no `record-review` branch. Compact response: after a successful
+    `task_review` on a task with two scopes that have review guards and a second
+    assigned repository, verify the result is exactly
+    `{ok, review:{taskId, stateRevision, contractRevision, repository, scope,
+    submitted, coverage}}`; `stateRevision` equals the `task_status` value and
+    increased by one; `submitted` equals the accepted item count; `coverage` has
+    exactly `total`, `reviewed`, `new`, `changed`, `removed` and `remaining` and
+    matches the `task_changes` counts for that repository and scope; and the
+    result carries no `task`, `reviewInventory`, other scope, other repository,
+    evidence, decision, finding or checklist member. A second consecutive call
+    with the returned `stateRevision` succeeds without a `task_status` call.
+    Reject with unchanged bytes and revision: a stale `expectedStateRevision`
+    (`CONFLICT` naming the expected and actual revisions), a negative or missing
+    `expectedStateRevision`, a missing or unknown top-level property, an unknown
+    item property, an empty or over-200 `items`, an invalid `scope`, a `snapshot`
+    over 85 characters, a `snapshot` ending in a trailing line feed (rejected
+    before Git observation), a `repository` over 255 characters, and the failure
+    cases of item 3 through `task_review`. Create a real nested Git path longer
+    than 512 characters (several directory components) in the disposable clone:
+    `task_changes` returns it, and `task_review` accepts and registers it with
+    its returned `contentId` and `snapshot`, so every eligible inventory
+    identity can be submitted. Make the post-persistence observation fail
+    (remove the clone after the registration is persisted, or use a disposable
+    observer failure): expect the registration persisted and `coverage` equal to
+    `{error:{code,message}}`. Cancel the call after persistence if the client
+    allows it: the registration stays recorded. Verify a task record written
+    through `task_review` is readable by `task_get` with the unchanged `reviewed`
+    entry shape (`scope`, `path`, `contentId`, `snapshot`) and that guarded
+    completion still reports `CHANGES_UNREVIEWED` for unreviewed paths. The
+    tool-name grant authenticates no caller: a call for any valid task id,
+    assigned repository and scope is accepted; this is the documented residual
+    limitation, not a case to fix in the tool.
 
 Record each unrun case as unqualified.
 

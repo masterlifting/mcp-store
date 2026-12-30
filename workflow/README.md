@@ -476,7 +476,8 @@ identity a reviewer recorded per evidence-kind scope and path. Review coverage
 gates guarded completion but proves nothing about code correctness; identities
 are caller-asserted. It exposes the `task_changes` tool, which never changes
 Task Runtime state or revision but materializes immutable snapshot objects and a
-local custom ref in the assigned clone, and two `task_apply` commands. Operator procedure:
+local custom ref in the assigned clone, the `task_review` tool, and the
+`task_apply` command `establish-change-baseline`. Operator procedure:
 [Verification.md](docs/Verification.md#change-tracking-disposable-only).
 
 - `establish-change-baseline {repository, baseBranch?}` assigns one
@@ -542,7 +543,7 @@ local custom ref in the assigned clone, and two `task_apply` commands. Operator 
   is deleted afterwards; it never changes the clone's own index, working tree,
   branches or remotes, creates no commit and publishes nothing. The ref is
   outside `refs/heads` and `refs/tags`, so branch and tag pushes do not carry
-  it. Only `task_changes` captures a snapshot; `record-review`,
+  it. Only `task_changes` captures a snapshot; `task_review`,
   `reviewInventory` and completion coverage do not.
 - Each item carries `reviewBase`, the Git ref to diff that path against: the
   `baseline.base` commit while the requested scope has no recorded entry for the
@@ -574,11 +575,15 @@ local custom ref in the assigned clone, and two `task_apply` commands. Operator 
   is kept per scope and path: recording a new one replaces the old one, so
   restoring older reviewed content reports `changed` and needs a new review.
   A recorded path that no longer appears is `removed` and is listed only in the
-  `all` view until a later successful `record-review` prunes it. Scopes do not
+  `all` view until a later successful `task_review` prunes it. Scopes do not
   share review state.
-- `record-review {repository, scope, snapshot, items:[{path, contentId}]}` needs an open
+- `task_review {projectRoot, taskId, expectedStateRevision, repository, scope, snapshot, items:[{path, contentId}]}`
+  is a mutation with the same `expectedStateRevision` compare-and-swap as
+  `task_apply`; `task_apply` has no review command and rejects `record-review`
+  as an unsupported command type. It needs an open
   task and an assigned repository name (`CHANGES_BASELINE_REQUIRED`) and changes
-  only that repository's review state. `snapshot` is the full
+  only that repository's review state. `repository` has 1–255 characters and
+  `scope` is an evidence-kind identifier of at most 64 characters. `snapshot` is the full
   `refs/workflow/review/<tree id>` ref that `task_changes` returned for the
   contents reviewed; a value of any other shape fails with `CHANGES_INVALID`
   before Git runs. Supply 1–200 items with unique paths;
@@ -603,18 +608,28 @@ local custom ref in the assigned clone, and two `task_apply` commands. Operator 
   identities (`CHANGES_LIMIT`); an inventory of up to 1000 paths can fill that
   bound with two scopes, and a third scope that reviews the full inventory is
   refused.
-- After successful `record-review`, and after `add-evidence` with a review scope,
-  a task with assigned repositories receives `reviewInventory` next to `task`.
-  Its `repositories` array has one entry per observed repository (only the
-  reviewed one after `record-review`, all of them after `add-evidence`) with
-  `repository` and `scopes`, an ordinally sorted array of distinct applicable
-  guard review kinds (excluding waived and not-applicable guards) and the
-  command's scope. Each scope entry has `scope`, `total`, `reviewed`, `new`,
-  `changed`, `removed` and `remaining`, using the same count semantics as
-  `task_changes`. Use
-  `task_changes` to page the inventory. The fresh
-  observation follows persistence and is point-in-time, not a cross-call snapshot.
-  If it fails, the apply still succeeds and `reviewInventory` contains `error`
+- A successful `task_review` returns only
+  `{ok: true, review: {taskId, stateRevision, contractRevision, repository, scope, submitted, coverage}}`.
+  `stateRevision` and `contractRevision` are the persisted revisions, so
+  consecutive submissions need no `task_status` between them. `submitted` is the
+  accepted item count. `coverage` has `total`, `reviewed`, `new`, `changed`,
+  `removed` and `remaining` for the submitted repository and scope only, with the
+  same count semantics as `task_changes`; the response carries no task state,
+  sibling scopes, sibling evidence or other repositories. Use `task_changes` to
+  page the inventory and `task_status` to read the current revision after a
+  conflict. The fresh observation follows persistence and is point-in-time, not
+  a cross-call snapshot. If it fails, the registration still succeeds and
+  `coverage` contains `error` (`code`, `message`) instead. Caller cancellation
+  stops only this observation; the persisted review stays recorded. Errors use the
+  standard error envelope and the existing codes.
+- After `add-evidence` with a review scope, a task with assigned repositories
+  receives `reviewInventory` next to `task`. Its `repositories` array has one
+  entry per assigned repository with `repository` and `scopes`, an ordinally
+  sorted array of distinct applicable guard review kinds (excluding waived and
+  not-applicable guards) and the command's scope. Each scope entry has `scope`,
+  `total`, `reviewed`, `new`, `changed`, `removed` and `remaining`, using the same
+  count semantics as `task_changes`. The fresh observation follows persistence;
+  if it fails, the apply still succeeds and `reviewInventory` contains `error`
   (`code`, `message`) instead. Caller cancellation stops only this observation;
   the persisted command stays applied. Without an assigned repository it is
   omitted.
@@ -626,7 +641,7 @@ local custom ref in the assigned clone, and two `task_apply` commands. Operator 
   assigned repository is observed, and each scope must have the current identity
   recorded for every inventory path of every repository. New or changed paths
   block with `CHANGES_UNREVIEWED`, listing at most 20 `repository:scope:path`
-  items in ordinal order and a count of any remaining items. Record-review for
+  items in ordinal order and a count of any remaining items. Record a review with `task_review` for
   each repository and scope or waive the guard. Removed paths and divergence
   alone never block, although a divergent path that is new or changed does. A
   racing repository edit fails with `CHANGES_STALE`; an unavailable or missing
@@ -661,12 +676,12 @@ local custom ref in the assigned clone, and two `task_apply` commands. Operator 
   tracked or not; a deliverable that matches one must be un-ignored first.
 - Final delivery sequence. Reviewing the working tree is not a statement about
   the revision that is delivered. A consumer that delivers Git content uses
-  this sequence in each clone, which reuses only `task_changes`, `record-review`
+  this sequence in each clone, which reuses only `task_changes`, `task_review`
   and Git:
   1. Make every intended deliverable tracked: stage the files, and for an
      untracked path stage it explicitly (`indexId` is `absent` until then). A
      path that is not staged is not part of the next commit.
-  2. Review the working tree and record each `contentId` with `record-review`.
+  2. Review the working tree and record each `contentId` with `task_review`.
   3. Refresh with `task_changes` (view `remaining`). A `divergent` path means the
      index differs from the working tree: stage the reviewed bytes and refresh
      again. Unstaging a tracked path does not clear it (an unstaged edit is
@@ -738,20 +753,21 @@ local custom ref in the assigned clone, and two `task_apply` commands. Operator 
   directory, which the next request for that name deletes.
 
 **Cost.** Each `task_changes` call, and each of the two observations of a
-`record-review` call, reruns Git over the whole clone, and guarded completion
+`task_review` call, reruns Git over the whole clone, and guarded completion
 observes every assigned repository: about
 `10 + 3 * ceil(N/200)` Git processes for N inventory paths (the index and `HEAD`
 listings add `2 * ceil(N/200)`). A `task_changes` call also captures the
 snapshot with about 5 further Git processes, plus one when the ref is newly
 created; the hash batches that identify the contents also store them. A
-successful `record-review` call that passes the earlier checks adds snapshot
+successful `task_review` call that passes the earlier checks adds snapshot
 verification: one ref resolution, one object-type check and `ceil(M/200)`
 `ls-tree` processes for M submitted paths. A review round over N paths takes
-`2 + ceil(N/100) + ceil(N/200)` consumer tool calls. A `record-review` response
-carries the whole task, including the reviewed list, so its size grows with the
-retained identities. Each eligible reply performs one additional Git observation
-per reported repository; the counts-only `reviewInventory` member scales with the
-number of repositories and review scopes, not inventory paths. Measured figures are in the verification record.
+`2 + ceil(N/100) + ceil(N/200)` consumer tool calls. A `task_review` response
+is bounded and does not grow with the retained identities. Each successful
+`task_review` call performs one additional Git observation of the submitted
+repository, and each eligible `add-evidence` reply one per reported repository;
+the counts-only `reviewInventory` member scales with the number of repositories
+and review scopes, not inventory paths. Measured figures are in the verification record.
 
 **Limitations.** Only tasks that assign a repository use Git; an ordinary or
 read-only task, including one outside a repository, allocates nothing. A full
@@ -769,12 +785,15 @@ and observes Git afterwards, so it is a point-in-time view with no cross-page
 snapshot: restart at offset 0 when `inventoryFingerprint` or `stateRevision`
 changes. The fingerprint covers paths, working-tree, index and `HEAD`
 identities, relation flags and excluded names for the whole inventory.
-`record-review` observes the whole repository before and after deciding and
+`task_review` observes the whole repository before and after deciding and
 fails with `CHANGES_STALE` if the observed state of any submitted path (working
 tree, index, `HEAD` or relations) differs between the two observations; edits to
 other paths, and any edit made after the second observation, cannot be excluded.
 Recorded identities are asserted by the caller and do not prove which bytes a
-reviewer read. Because `contentId` hashes the raw working-tree bytes with filters
+reviewer read. A tool-name grant authenticates neither the caller nor a task,
+repository or scope assignment: `task_review` accepts any valid task id, assigned
+repository name and evidence-kind scope, and does not evaluate caller role
+strings. Because `contentId` hashes the raw working-tree bytes with filters
 disabled and reports regular files with the filesystem executable mode, while
 the index holds the bytes after Git's own conversion and Git's own mode, a
 converted or mode-differing path reports `indexId` different from `contentId`
@@ -800,7 +819,7 @@ still blocks delivery.
 
 ## MCP host
 
-The eleven tools are served over stdio by the official MCP SDK through the shared
+The twelve tools are served over stdio by the official MCP SDK through the shared
 [`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter. `protocol/Mcp.fs` owns the tool catalog and request schemas;
 [release/Config.json](release/Config.json) owns the runtime inventory.
 The protocol is pinned to `2025-11-25` because OpenCode prefers `2026-07-28`,
