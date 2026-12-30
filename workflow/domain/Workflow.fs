@@ -8779,6 +8779,8 @@ type internal PathObserver = {
     // Clones into the path on the branch and returns the base commit.
     Allocate: string -> ChangeBaselineRequest -> string -> Async<Result<string, RuntimeError>>
     ObserveChanges: string -> ChangeBaseline -> Async<Result<ChangeObservation, RuntimeError>>
+    // Also stores the observed content as an immutable Git tree and returns its ref name.
+    ObserveSnapshot: string -> ChangeBaseline -> Async<Result<ChangeObservation * string, RuntimeError>>
 }
 
 let internal getTaskWithChecklistStatus root id (observer: PathObserver option) : Async<Result<TaskModel * ChecklistRoundStatus list, RuntimeError>> = async {
@@ -9397,6 +9399,7 @@ let private changesProjection
     (tracking: ChangeTracking)
     (scope: EvidenceKind)
     (summary: Domain.ChangeSummary)
+    (snapshot: string)
     (viewAll: bool)
     (offset: int)
     (limit: int)
@@ -9458,6 +9461,7 @@ let private changesProjection
             "path", projectionNode path
         ]
         "baseline", baselineNode
+        "snapshot", projectionNode snapshot
         "counts", counts
         "inventoryFingerprint", projectionNode summary.Fingerprint
         "excluded", jsonStrings (summary.Excluded |> List.truncate 50)
@@ -9468,8 +9472,9 @@ let private changesProjection
         "nextOffset", nextOffset
     ]
 
-// Read-only: the task is read under its lock, then Git is observed outside it, so the result is a
-// point-in-time view; consumers restart at offset 0 when the fingerprint or revision changes.
+// Read-only for task state: the task is read under its lock, then Git is observed outside it, so the result is a
+// point-in-time view; consumers restart at offset 0 when the fingerprint or revision changes. The observation
+// also stores the viewed content as an immutable Git tree in the assigned clone.
 let internal projectChanges
     root
     id
@@ -9498,13 +9503,13 @@ let internal projectChanges
                 | _, Error error -> return Error error
                 | Some tracking, Ok(_, taskDirectory) ->
                     let path = clonePath taskDirectory tracking.Name
-                    let! observed = observer.ObserveChanges path tracking.Baseline
+                    let! observed = observer.ObserveSnapshot path tracking.Baseline
 
                     match observed with
                     | Error error -> return Error error
-                    | Ok observation ->
+                    | Ok(observation, snapshot) ->
                         let summary = Domain.classifyChanges tracking scope observation
-                        return Ok(changesProjection task path tracking scope summary viewAll offset limit)
+                        return Ok(changesProjection task path tracking scope summary snapshot viewAll offset limit)
 }
 
 [<RequireQualifiedAccess>]

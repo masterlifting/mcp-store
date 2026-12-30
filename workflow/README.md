@@ -471,8 +471,9 @@ remains the source of the inventory: Workflow persists only the facts Git cannot
 express, namely each repository assignment with its baseline and the latest
 identity a reviewer recorded per evidence-kind scope and path. Review coverage
 gates guarded completion but proves nothing about code correctness; identities
-are caller-asserted. It exposes the read-only `task_changes` tool and two
-`task_apply` commands. Operator procedure:
+are caller-asserted. It exposes the `task_changes` tool, which never changes
+Task Runtime state or revision but materializes immutable snapshot objects and a
+local custom ref in the assigned clone, and two `task_apply` commands. Operator procedure:
 [Verification.md](docs/Verification.md#change-tracking-disposable-only).
 
 - `establish-change-baseline {repository, baseBranch?}` assigns one
@@ -509,16 +510,33 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
   without cloning or deleting anything.
 - `.tasks` runtime state is never part of the inventory.
 - `task_changes {projectRoot, taskId, repository, scope, view?, offset?, limit?}`
-  is read-only. `repository` is the assigned name (1–255 characters); an unknown
+  never changes Task Runtime state or `stateRevision`. `repository` is the assigned name (1–255 characters); an unknown
   name fails with `CHANGES_BASELINE_REQUIRED`. `scope` is an evidence-kind
   identifier such as `review`. `view` is `remaining` (default) or `all`. Paging
   defaults to offset 0 and limit 25 with limits 1–100. It returns `repository`
   (`name`, `url`, `branch`, `path`), `baseline` (`base`, `baseBranch`),
-  `counts` (`total`, `reviewed`, `new`, `changed`, `removed`,
+  `snapshot`, `counts` (`total`, `reviewed`, `new`, `changed`, `removed`,
   `remaining`, `divergent`, `excluded`), `inventoryFingerprint`, up to 50
   `excluded` names, `items`, `total`, `offset`, `limit` and `nextOffset`,
   together with `stateRevision`. Each repository has its own inventory, review
   state and fingerprint.
+- `snapshot` is the Git ref `refs/workflow/review/<tree object id>` in the
+  assigned clone. It names an immutable tree: the `baseline.base` tree with
+  every inventory path replaced by its observed working-tree mode and content,
+  and deleted paths removed. Excluded paths (secret-like, ignored, runtime
+  state) keep their `baseline.base` content, and excluded working-tree content
+  is never read or stored. Review the exact observed content with native Git,
+  for example `git diff <baseline.base> <snapshot>`, unaffected by later edits.
+  The same content yields the same ref; a ref that names different content is
+  never overwritten and fails with `CHANGES_AMBIGUOUS`. The capture stores blobs
+  and tree objects (the root and each changed subtree) and creates the ref in
+  the clone's object database and
+  ref store, using a temporary index file inside the clone's Git directory that
+  is deleted afterwards; it never changes the clone's own index, working tree,
+  branches or remotes, creates no commit and publishes nothing. The ref is
+  outside `refs/heads` and `refs/tags`, so branch and tag pushes do not carry
+  it. Only `task_changes` captures a snapshot; `record-review`,
+  `reviewInventory` and completion coverage do not.
 - The inventory is the union of paths that differ from the base in the working
   tree, the index, the commits between base and `HEAD`, the working tree against
   the index and the working tree against `HEAD`, plus untracked non-ignored
@@ -682,14 +700,18 @@ are caller-asserted. It exposes the read-only `task_changes` tool and two
   (observations have a 90-second deadline) and `CHANGES_OUTPUT_TOO_LARGE`.
   `CHANGES_INVALID_BASE_REF`, `CHANGES_INVALID`,
   `CHANGES_LIMIT` and `CHANGES_OBSERVER_UNAVAILABLE` complete the
-  set. A rejected call persists nothing; a failed clone can leave an unassigned
+  set. A rejected call leaves Task Runtime state unchanged and publishes no
+  snapshot ref, though a failed `task_changes` capture can leave unreferenced
+  blob and tree objects in the clone's object database; a failed clone can leave an unassigned
   directory, which the next request for that name deletes.
 
 **Cost.** Each `task_changes` call, and each of the two observations of a
 `record-review` call, reruns Git over the whole clone, and guarded completion
 observes every assigned repository: about
 `10 + 3 * ceil(N/200)` Git processes for N inventory paths (the index and `HEAD`
-listings add `2 * ceil(N/200)`). A review round over N paths takes
+listings add `2 * ceil(N/200)`). A `task_changes` call also captures the
+snapshot with about 5 further Git processes, plus one when the ref is newly
+created; the hash batches that identify the contents also store them. A review round over N paths takes
 `2 + ceil(N/100) + ceil(N/200)` consumer tool calls. A `record-review` response
 carries the whole task, including the reviewed list, so its size grows with the
 retained identities. Each eligible reply performs one additional Git observation

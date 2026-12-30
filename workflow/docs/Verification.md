@@ -465,7 +465,22 @@ remain unchanged.
    on one task at the same revision give one success and one revision conflict.
 3. Review rounds. After the baseline, edit one file, add one and delete one
    tracked file. `task_changes` lists them `new` with `committed`, `staged` or
-   `unstaged` relations. Stage the edited file and the deletion before recording
+   `unstaged` relations, and returns `snapshot`. Verify `snapshot` is
+   `refs/workflow/review/<tree id>` in the clone and that
+   `git diff --raw <baseline.base> <snapshot>` shows exactly the edited,
+   added and deleted paths with their working-tree content; edit the file
+   again and confirm the earlier ref still shows the earlier content, the
+   next call returns a different ref, and a repeated call on unchanged
+   content returns the same ref. Confirm the clone's index, working tree,
+   branches and `.git` directory hold no `workflow-review-*` file afterwards,
+   `git push` of branches does not transfer the ref, and `runtime.json` bytes
+   and `stateRevision` are unchanged by the call. In a disposable clone, point
+   the returned ref at different content with
+   `git update-ref --no-deref <snapshot> <other-object>` (this intentionally
+   tampers the clone), call `task_changes` on unchanged content, and expect
+   `CHANGES_AMBIGUOUS`, the ref still at `<other-object>`, and no
+   `workflow-review-*` temporary index file in the clone's Git directory.
+   Stage the edited file and the deletion before recording
    them (or record the untracked added path): an unstaged tracked edit or
    deletion is `divergent` and stays in `remaining` even after review. Record a
    review for two of them with their listed `contentId` values: expect success,

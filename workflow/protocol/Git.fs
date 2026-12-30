@@ -40,11 +40,13 @@ module private Arg =
     let hardening = common @ [ "--literal-pathspecs" ]
     let topLevel = [ "rev-parse"; "--show-toplevel" ]
     let hashFiles = [ "hash-object"; "--no-filters"; "--" ]
+    let hashFilesStored = [ "hash-object"; "-w"; "--no-filters"; "--" ]
     let hashStdin = [ "hash-object"; "--no-filters"; "--stdin" ]
 
 module private Env =
     let pathVariable = "PATH"
     let scrubbedPrefix = "GIT_"
+    let indexFile = "GIT_INDEX_FILE"
     let fixedValues = [ "GIT_OPTIONAL_LOCKS", "0"; "GIT_NO_LAZY_FETCH", "1"; "GIT_TERMINAL_PROMPT", "0" ]
 
 let private gitDirectory = RepositoryLayout.gitDirectory
@@ -53,7 +55,13 @@ let private absent = "absent"
 type private ProcessOutcome = { ExitCode: int; Output: byte array; Truncated: bool; Diagnostics: string }
 
 // The deadline bounds a whole observation; the per-call limit still applies within it.
-type private Repository = { Executable: string; Root: string; Deadline: DateTimeOffset option }
+// IndexFile redirects Git to an isolated index; it is the only GIT_* value a child receives besides the fixed ones.
+type private Repository = {
+    Executable: string
+    Root: string
+    Deadline: DateTimeOffset option
+    IndexFile: string option
+}
 
 type private Leaf =
     | Missing
@@ -92,13 +100,14 @@ let private resolveGit () : string option =
         | :? IOException -> None)
 
 // Scrubbing every GIT_* variable stops an inherited GIT_DIR, index or config override from redirecting the observation.
-let private configureEnvironment (info: ProcessStartInfo) =
+let private configureEnvironment (indexFile: string option) (info: ProcessStartInfo) =
     info.Environment.Keys
     |> Seq.toList
     |> List.filter (fun key -> key.StartsWith(Env.scrubbedPrefix, StringComparison.OrdinalIgnoreCase))
     |> List.iter (fun key -> info.Environment.Remove key |> ignore)
 
     Env.fixedValues |> List.iter (fun (name, value) -> info.Environment[name] <- value)
+    indexFile |> Option.iter (fun path -> info.Environment[Env.indexFile] <- path)
 
 // Draining continues past the limit so a chatty child can never block on a full pipe.
 let private drain (stream: Stream) (limit: int) : Task<byte array * bool> = task {
@@ -136,6 +145,7 @@ let private runProcess
     (executable: string)
     (root: string)
     (deadline: DateTimeOffset option)
+    (indexFile: string option)
     (callTimeout: TimeSpan)
     (arguments: string list)
     (input: byte array)
@@ -157,7 +167,7 @@ let private runProcess
             RedirectStandardError = true
         )
 
-    configureEnvironment info
+    configureEnvironment indexFile info
     arguments |> List.iter info.ArgumentList.Add
     use child = new Process(StartInfo = info)
 
@@ -216,7 +226,8 @@ let private runProcess
 let private gitWithTimeout (callTimeout: TimeSpan) (flags: string list) (repository: Repository) (arguments: string list) (input: byte array) = async {
     let! token = Async.CancellationToken
 
-    return! Async.AwaitTask(runProcess repository.Executable repository.Root repository.Deadline callTimeout (flags @ arguments) input token)
+    return!
+        Async.AwaitTask(runProcess repository.Executable repository.Root repository.Deadline repository.IndexFile callTimeout (flags @ arguments) input token)
 }
 
 let private gitWith = gitWithTimeout Limit.callTimeout
@@ -258,7 +269,7 @@ let private openRepositoryWithin (root: string) (deadline: DateTimeOffset option
         |> Option.map Ok
         |> Option.defaultValue (fail Code.unavailable "git was not found on an absolute PATH entry")
 
-    let repository = { Executable = executable; Root = root; Deadline = deadline }
+    let repository = { Executable = executable; Root = root; Deadline = deadline; IndexFile = None }
     let! outcome = git repository Arg.topLevel [||]
 
     if outcome.ExitCode <> 0 then
@@ -357,9 +368,9 @@ let private traverse (step: 'a -> Async<Result<'b, RuntimeError>>) (items: 'a li
 }
 
 // Object ids are requested for the bytes on disk with filters disabled, in argument order.
-let private hashPaths (repository: Repository) (paths: string list) : Async<Result<(string * string) list, RuntimeError>> =
+let private hashPathsWith (command: string list) (repository: Repository) (paths: string list) : Async<Result<(string * string) list, RuntimeError>> =
     let hashBatch (batch: string list) = asyncResult {
-        let! output = run repository (Arg.hashFiles @ batch) [||]
+        let! output = run repository (command @ batch) [||]
         let oids =
             (text output).Split('\n', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
 
@@ -373,6 +384,10 @@ let private hashPaths (repository: Repository) (paths: string list) : Async<Resu
         let! hashed = traverse hashBatch (batches paths)
         return List.concat hashed
     }
+
+let private hashPaths = hashPathsWith Arg.hashFiles
+
+let private hashPathsStored = hashPathsWith Arg.hashFilesStored
 
 let private hashLinkTarget (repository: Repository) (target: string) =
     hashObject repository Arg.hashStdin (Encoding.UTF8.GetBytes(target.Replace('\\', '/')))
@@ -388,7 +403,11 @@ let private inspect (repository: Repository) (path: string) =
 let private regularMode (executable: bool) = if executable then Mode.executable else Mode.regular
 
 // Content identity per inspected leaf; links are hashed by target text and never followed.
-let private identifyLeaves (repository: Repository) (leaves: (string * Leaf) list) : Async<Result<Map<string, string>, RuntimeError>> = asyncResult {
+let private identifyLeaves
+    (hash: Repository -> string list -> Async<Result<(string * string) list, RuntimeError>>)
+    (repository: Repository)
+    (leaves: (string * Leaf) list)
+    : Async<Result<Map<string, string>, RuntimeError>> = asyncResult {
     let regulars =
         leaves
         |> List.choose (function
@@ -396,7 +415,7 @@ let private identifyLeaves (repository: Repository) (leaves: (string * Leaf) lis
             | _ -> None)
 
     let modes = Map.ofList regulars
-    let! hashed = hashPaths repository (List.map fst regulars)
+    let! hashed = hash repository (List.map fst regulars)
     let regularIdentities = hashed |> List.map (fun (path, oid) -> path, objectIdentity modes[path] oid)
 
     let! linkIdentities =
@@ -420,7 +439,7 @@ let private identifyLeaves (repository: Repository) (leaves: (string * Leaf) lis
 
 let private identify (repository: Repository) (paths: string list) : Async<Result<Map<string, string>, RuntimeError>> = asyncResult {
     let! leaves = paths |> List.map (inspect repository) |> collectResults
-    return! identifyLeaves repository leaves
+    return! identifyLeaves hashPaths repository leaves
 }
 
 // Change tracking has no link identity: a link leaf is ambiguous, never hashed by target text.
@@ -438,9 +457,13 @@ let private inspectFiles (repository: Repository) (paths: string list) : Result<
         | Some path -> fail Code.ambiguous $"'{path}' is a symbolic link or junction"
         | None -> Ok leaves)
 
-let private identifyFiles (repository: Repository) (paths: string list) : Async<Result<Map<string, string>, RuntimeError>> = asyncResult {
+let private identifyFiles
+    (hash: Repository -> string list -> Async<Result<(string * string) list, RuntimeError>>)
+    (repository: Repository)
+    (paths: string list)
+    : Async<Result<Map<string, string>, RuntimeError>> = asyncResult {
     let! leaves = inspectFiles repository paths
-    return! identifyLeaves repository leaves
+    return! identifyLeaves hash repository leaves
 }
 
 let private identifyPaths (repository: Repository) (paths: string list) : Async<Result<FileIdentity list, RuntimeError>> = asyncResult {
@@ -521,7 +544,7 @@ let cloneRepository (url: string) (clonePath: string) (branch: string) (baseBran
         |> Option.map Ok
         |> Option.defaultValue (fail Code.unavailable "git was not found on an absolute PATH entry")
 
-    let parentRepository = { Executable = executable; Root = parent; Deadline = None }
+    let parentRepository = { Executable = executable; Root = parent; Deadline = None; IndexFile = None }
     // Cloning may transfer a full repository and needs more time than local Git calls.
     let! outcome =
         gitWithTimeout Limit.cloneTimeout Arg.common parentRepository [ "clone"; "--no-recurse-submodules"; "--origin"; "origin"; "--"; url; path ] [||]
@@ -766,7 +789,12 @@ let private exceedsBound (code: string) (bound: int) (what: string) (paths: stri
     else
         Ok()
 
-let private observeChanges (repository: Repository) (baseline: ChangeBaseline) : Async<Result<ChangeObservation, RuntimeError>> = asyncResult {
+// The hash function decides whether candidate blobs are only identified or also stored.
+let private observeWith
+    (hash: Repository -> string list -> Async<Result<(string * string) list, RuntimeError>>)
+    (repository: Repository)
+    (baseline: ChangeBaseline)
+    : Async<Result<ChangeObservation, RuntimeError>> = asyncResult {
     let baseOid = baseline.Base
     let! head = headCommit repository
     let! secrets = trackedSecrets repository
@@ -834,7 +862,7 @@ let private observeChanges (repository: Repository) (baseline: ChangeBaseline) :
             runWith Arg.common repository (ChangeArg.status @ [ "--untracked-files=no"; "--" ] @ pathspecs) [||]
         let! status = parseStatus statusOutput
         do! rejectStatusProblems status candidates
-        let! identities = identifyFiles repository candidates
+        let! identities = identifyFiles hash repository candidates
         let! indexed = indexIdentities repository candidates
         let! committedIds = headIdentities repository head candidates
 
@@ -854,6 +882,120 @@ let private observeChanges (repository: Repository) (baseline: ChangeBaseline) :
                     : ObservedChange))
             Excluded = sortedOrdinal excluded
         }
+}
+
+let private observeChanges = observeWith hashPaths
+
+module private SnapshotArg =
+    let gitDirectory = [ "rev-parse"; "--absolute-git-dir" ]
+    let seedIndex = [ "read-tree" ]
+    let updateIndex = [ "update-index"; "-z"; "--index-info" ]
+    let writeTree = [ "write-tree" ]
+    let resolveRef = [ "rev-parse"; "--verify"; "--quiet"; "--end-of-options" ]
+    let createRef = [ "update-ref"; "--no-deref" ]
+    let refPrefix = "refs/workflow/review/"
+    let removedMode = "0"
+
+// An index entry per candidate: its working-tree mode and object id, or mode 0 to drop it from the seeded tree.
+let private indexEntries (zeroOid: string) (changes: ObservedChange list) : Result<byte array, RuntimeError> =
+    let entry (change: ObservedChange) =
+        let identity = change.Identity.ContentId
+
+        if identity = absent then
+            Ok $"{SnapshotArg.removedMode} {zeroOid}\t{change.Identity.Path}\000"
+        else
+            match identity.Split identitySeparator with
+            | [| mode; oid |] -> Ok $"{mode} {oid}\t{change.Identity.Path}\000"
+            | _ -> fail Code.ambiguous $"'{change.Identity.Path}' has an unexpected content identity"
+
+    changes
+    |> List.map entry
+    |> collectResults
+    |> Result.map (String.concat "" >> Encoding.UTF8.GetBytes)
+
+// The ref points directly at the tree and is created only when absent, so one tree never gets two names.
+let private publishSnapshotRef (repository: Repository) (zeroOid: string) (tree: string) : Async<Result<string, RuntimeError>> = asyncResult {
+    let reference = SnapshotArg.refPrefix + tree
+
+    let resolve () = asyncResult {
+        let! existing = git repository (SnapshotArg.resolveRef @ [ reference ]) [||]
+
+        if existing.Truncated then
+            return! fail Code.outputTooLarge "git rev-parse produced more output than the bound allows"
+        elif existing.ExitCode = 0 then
+            return Some(trimmed existing.Output)
+        elif existing.ExitCode = 1 then
+            return None
+        else
+            return! fail Code.failed $"git rev-parse exited {existing.ExitCode}: {existing.Diagnostics}"
+    }
+
+    let reuse (target: string) =
+        if target = tree then
+            Ok reference
+        else
+            fail Code.ambiguous $"{reference} already refers to different content"
+
+    match! resolve () with
+    | Some target -> return! async { return reuse target }
+    | None ->
+        let! created = git repository (SnapshotArg.createRef @ [ reference; tree; zeroOid ]) [||]
+
+        if created.Truncated then
+            return! fail Code.outputTooLarge "git update-ref produced more output than the bound allows"
+        elif created.ExitCode = 0 then
+            return reference
+        else
+            // A concurrent capture of the same tree may have created the ref first.
+            match! resolve () with
+            | Some target -> return! async { return reuse target }
+            | None -> return! fail Code.failed $"git update-ref exited {created.ExitCode}: {created.Diagnostics}"
+}
+
+let private deleteIfPresent (path: string) =
+    try
+        File.Delete path
+    with
+    | :? IOException
+    | :? UnauthorizedAccessException -> ()
+
+// The temporary index lives in the Git directory under a unique name and is always removed with its lock file.
+let private withTemporaryIndex (repository: Repository) (body: Repository -> Async<Result<'a, RuntimeError>>) : Async<Result<'a, RuntimeError>> = async {
+    let! gitDirOutput = run repository SnapshotArg.gitDirectory [||]
+
+    match gitDirOutput with
+    | Error error -> return Error error
+    | Ok output ->
+        let indexFile = Path.Combine(trimmed output, $"workflow-review-{Guid.NewGuid():N}.index")
+
+        try
+            return! body { repository with IndexFile = Some indexFile }
+        finally
+            deleteIfPresent indexFile
+            deleteIfPresent (indexFile + ".lock")
+}
+
+// Captures the baseline tree with exactly the eligible candidate paths replaced by their working-tree content.
+let private captureSnapshot (repository: Repository) (baseline: ChangeBaseline) (observation: ChangeObservation) : Async<Result<string, RuntimeError>> =
+    let zeroOid = String('0', baseline.Base.Length)
+
+    withTemporaryIndex repository (fun isolated -> asyncResult {
+        let! input = indexEntries zeroOid observation.Changes
+        let! _ = run isolated (SnapshotArg.seedIndex @ [ baseline.Base ]) [||]
+        let! _ = run isolated SnapshotArg.updateIndex input
+        let! treeOutput = run isolated SnapshotArg.writeTree [||]
+        let tree = trimmed treeOutput
+
+        if not (objectIdPattern.IsMatch tree) then
+            return! fail Code.failed "git write-tree returned an unexpected object id"
+        else
+            return! publishSnapshotRef repository zeroOid tree
+    })
+
+let private observeSnapshot (repository: Repository) (baseline: ChangeBaseline) : Async<Result<ChangeObservation * string, RuntimeError>> = asyncResult {
+    let! observation = observeWith hashPathsStored repository baseline
+    let! snapshot = captureSnapshot repository baseline observation
+    return observation, snapshot
 }
 
 // Declared checklist paths are re-identified around a command; change tracking observes Git within a deadline.
@@ -885,4 +1027,5 @@ let observer (root: string) : PathObserver =
                 return baseCommit
             }
         ObserveChanges = fun path baseline -> inChanges path (fun repository -> observeChanges repository baseline)
+        ObserveSnapshot = fun path baseline -> inChanges path (fun repository -> observeSnapshot repository baseline)
     }
