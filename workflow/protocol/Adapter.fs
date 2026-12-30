@@ -27,6 +27,13 @@ type TrustedPreview = {
     Fingerprint: string
 }
 
+type ReviewOperation = {
+    Root: string
+    TaskId: string
+    ExpectedStateRevision: int
+    Submission: ReviewSubmission
+}
+
 type ValidateOperation = { Root: string; TaskId: string }
 
 type ProjectionOperation = { Root: string; TaskId: string; Ready: bool; Offset: int; Limit: int }
@@ -69,7 +76,6 @@ let internal executeReviewInventory (request: ApplyOperation) (task: TaskModel) 
     let scope, selected =
         match request.Command with
         | AddEvidence evidence when isReviewScope evidence.Kind -> Some evidence.Kind, task.ChangeTracking
-        | RecordReview submission -> Some submission.ReviewScope, task.ChangeTracking |> List.filter (fun entry -> entry.Name = submission.Repository)
         | _ -> None, []
 
     match selected, scope with
@@ -98,6 +104,34 @@ let internal executeReviewInventory (request: ApplyOperation) (task: TaskModel) 
             return Some(Error(InternalFailure "review inventory observation failed"))
     | _ -> return None
 }
+
+let internal executeReview profilesDirectory (request: ReviewOperation) : Async<Result<TaskModel, RuntimeError>> =
+    applyObservedTask
+        profilesDirectory
+        request.Root
+        request.TaskId
+        request.ExpectedStateRevision
+        (RecordReview request.Submission)
+        (WorkflowGit.observer request.Root)
+
+// The caller token reaches only this post-persistence read, never the registration.
+let internal executeReviewCoverage (request: ReviewOperation) (task: TaskModel) (cancellationToken: CancellationToken) : Async<Result<JsonNode, RuntimeError>> =
+    async {
+        let submission = request.Submission
+
+        match task.ChangeTracking |> List.tryFind (fun entry -> entry.Name = submission.Repository) with
+        | None -> return Error(InternalFailure "review coverage observation failed")
+        | Some tracking ->
+            try
+                match taskClonePath request.Root request.TaskId tracking.Name with
+                | Error error -> return Error error
+                | Ok path ->
+                    let operation = (WorkflowGit.observer request.Root).ObserveChanges path tracking.Baseline
+                    let! observed = Async.AwaitTask(Async.StartAsTask(operation, cancellationToken = cancellationToken))
+                    return observed |> Result.map (reviewCoverageProjection tracking submission.ReviewScope)
+            with ex when not (ex :? System.OperationCanceledException) ->
+                return Error(InternalFailure "review coverage observation failed")
+    }
 
 let private unsupportedShape (trusted: TrustedDecisionRequest) =
     InvalidTransition

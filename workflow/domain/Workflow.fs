@@ -1506,7 +1506,7 @@ let internal codedTransition (code: string) message = InvalidTransition $"{code}
 module internal ReviewSnapshot =
     let refPrefix = "refs/workflow/review/"
 
-    let private treeIdPattern = Regex("^([0-9a-f]{40}|[0-9a-f]{64})$", RegexOptions.CultureInvariant)
+    let private treeIdPattern = Regex(@"\A([0-9a-f]{40}|[0-9a-f]{64})\z", RegexOptions.CultureInvariant)
 
     let validTreeId (value: string) = treeIdPattern.IsMatch value
 
@@ -6346,7 +6346,7 @@ module private Domain =
                 else
                     let detail = items |> List.truncate 20 |> String.concat ", "
                     let suffix = if items.Length > 20 then $", and {items.Length - 20} more" else ""
-                    Some(codedTransition ChangesCodes.unreviewed $"{detail}{suffix}; record-review or waive the guard")
+                    Some(codedTransition ChangesCodes.unreviewed $"{detail}{suffix}; task_review or waive the guard")
         | _ -> None
 
     let private evidenceKindOf (task: TaskModel) (reference: string) =
@@ -9444,6 +9444,10 @@ let private reviewCountMembers (summary: Domain.ChangeSummary) =
         "remaining", projectionNode (summary.Entries |> List.filter Domain.isRemaining |> List.length)
     ],
     divergent
+
+let internal reviewCoverageProjection (tracking: ChangeTracking) scope observation =
+    let counts, _ = reviewCountMembers (Domain.classifyChanges tracking scope observation)
+    jsonObject counts
 
 let internal reviewInventoryProjection (tracking: ChangeTracking) scopes observation =
     let items =
