@@ -49,9 +49,11 @@ assigned repository has no such field. Before changing producer versions, finish
 that would be incompatible with the selected producer. Workflow does not
 migrate task records or restore previous revisions during a producer rollback.
 
-Workflow 15.0.0 rejects incompatible 13.x task records and 14.0.0 task records
-that contain change tracking, without migration. Before activating 15.0.0, complete or archive
-every such active task with the producer version that created it.
+Workflow 16.0.0 rejects incompatible 13.x task records, 14.0.0 task records
+that contain change tracking, and 15.0.0 task records whose reviewed
+change-tracking entries lack `snapshot`, without migration. Before activating
+16.0.0, complete or archive every such active task with the producer version
+that created it.
 
 The task root permits only five entries: a regular `runtime.json` file and
 optional `docs/`, `scripts/`, `temp/`, and `.src/` directories. Their nested contents
@@ -232,8 +234,9 @@ permissions of the harness are expected to keep out of normal agent behavior.
 Producer installation does not migrate or delete task data, and a source change
 does not update an installed producer or consumer pin. Before installing a
 producer update, obtain operator authorization and inventory the actual task
-data (including deployment copies) against the four-entry root contract. Stop on
-unsupported, unreadable, or ambiguous entries and get an explicit disposition.
+data (including deployment copies) against the task root contract in
+[Persisted task state](#persisted-task-state). Stop on unsupported, unreadable,
+or ambiguous entries and get an explicit disposition.
 Preserve real data and immutable published artifacts.
 
 ## Operations
