@@ -483,14 +483,28 @@ remain unchanged.
    Stage the edited file and the deletion before recording
    them (or record the untracked added path): an unstaged tracked edit or
    deletion is `divergent` and stays in `remaining` even after review. Record a
-   review for two of them with their listed `contentId` values: expect success,
+   review for two of them with the returned `snapshot` and their listed
+    `contentId` values: expect success, `task_get` showing each recorded entry
+    with `snapshot` equal to the tree id of the submitted ref,
    a revision increment, and the next `remaining` view without the staged paths
    while `view: "all"` shows them `reviewed`. A different scope shows them `new`
    again. Re-submit the same items: expect `CHANGES_NOOP` and unchanged bytes.
    Submit an unlisted path (`CHANGES_UNKNOWN_PATH`), a wrong `contentId`
    (`CHANGES_STALE`), a duplicate path, an empty list or more than 200 items
    (`CHANGES_INVALID`), and an unsafe or secret-like path; each fails without
-   persistence. Record for an unassigned repository name:
+   persistence. Snapshot binding: each failure below leaves `runtime.json` bytes
+    and `stateRevision` unchanged. Omit `snapshot`, or pass a value that is not
+    `refs/workflow/review/<lowercase 40 or 64 hex>` (a branch name, an
+    uppercase id, a ref with a suffix): rejected, malformed values with
+    `CHANGES_INVALID`. Pass a well-formed ref that names no ref in the clone:
+    `CHANGES_STALE`. Point a snapshot ref at a commit, or at a different tree,
+    with `git update-ref --no-deref` in a disposable clone and submit it:
+    `CHANGES_STALE`. Submit the ref of an older snapshot that lacks a submitted
+    path or holds a different identity for it: `CHANGES_STALE`. Submit `absent`
+    for a path the snapshot still holds, or a present identity for a path the
+    snapshot lacks: `CHANGES_STALE`. Items in the snapshot but not submitted
+    are ignored. A snapshot holding a submodule entry for a submitted path
+    fails with `CHANGES_AMBIGUOUS`. Record for an unassigned repository name:
    `CHANGES_BASELINE_REQUIRED`.
 4. Visibility and latest-identity retention. With a reviewed file: leave it
    unchanged and confirm it stays `reviewed` across rounds and
@@ -505,6 +519,26 @@ remain unchanged.
    Retention bound: with one active path left after many historical paths, a
    `record-review` prunes the historical entries and succeeds rather than
    reporting `CHANGES_LIMIT`.
+    Review bases. Before any review, every `task_changes` item has
+    `reviewBase` equal to `baseline.base`. Record two of three paths from
+    snapshot S1: those two report `refs/workflow/review/<S1 tree id>`, the third
+    still reports `baseline.base`. An unchanged refresh returns the same S1
+    snapshot, so `git diff <reviewBase> <snapshot> -- <path>` is empty for the
+    two recorded paths and shows the change for the unrecorded third path.
+    Edit one recorded path and record only it from snapshot S2: its base
+    becomes S2, the other recorded path keeps S1, and a `CHANGES_NOOP` call
+    leaves every stored snapshot unchanged. Edit a path after
+    review: its base is still the older snapshot while its state is `changed`,
+    and the diff shows only the edit. Delete a reviewed path: its `reviewBase`
+    snapshot shows the earlier content and the `all` view lists the removed
+    record without `reviewBase`. A second scope and a second repository report
+    their own bases independently. Remove the clone through `task_clean`: the
+    refs are gone with it.
+    Cost: a successful `record-review` performs snapshot verification as one
+    `rev-parse`, one `cat-file -t` and `ceil(M/200)` `ls-tree` processes for M
+    submitted paths; confirm with process tracing on a disposable clone.
+    A task record whose reviewed entry lacks `snapshot` is rejected by
+    `task_validate` with no migration; confirm with a disposable task.
 5. Divergence and delivery. `divergent` is exact
    index-versus-working-tree identity mismatch for a path with an index or
    `HEAD` entry; untracked paths are never `divergent`.

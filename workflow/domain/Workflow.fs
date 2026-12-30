@@ -97,8 +97,9 @@ type EvidenceRequirement = {
 // Content identity of one repository path: "<mode>:<oid>", or "absent".
 type FileIdentity = { Path: string; ContentId: string }
 
-// The latest reviewed identity of a changed path, one per evidence-kind scope and path.
-type ReviewedChange = { ReviewScope: EvidenceKind; Identity: FileIdentity }
+// The latest reviewed identity of a changed path, one per evidence-kind scope and path, with the id of
+// the snapshot tree that was reviewed.
+type ReviewedChange = { ReviewScope: EvidenceKind; Identity: FileIdentity; Snapshot: string }
 
 type ChangeBaseline = { Base: string; BaseBranch: string option }
 
@@ -112,7 +113,13 @@ type ChangeTracking = {
 
 type ChangeBaselineRequest = { Repository: string; BaseBranch: string option }
 
-type ReviewSubmission = { Repository: string; ReviewScope: EvidenceKind; Items: FileIdentity list }
+// Snapshot is the full review snapshot ref returned by task_changes.
+type ReviewSubmission = {
+    Repository: string
+    ReviewScope: EvidenceKind
+    Snapshot: string
+    Items: FileIdentity list
+}
 
 // Git facts about one inventory path: its working-tree, index and HEAD identities and which comparisons contain it.
 type ObservedChange = {
@@ -769,7 +776,7 @@ type ChecklistRoundDto = {
     Results: ChecklistResultDto list
 }
 
-type ReviewedChangeDto = { ReviewScope: string; Identity: FileIdentityDto }
+type ReviewedChangeDto = { ReviewScope: string; Identity: FileIdentityDto; Snapshot: string }
 
 type ChangeBaselineDto = { Base: string; BaseBranch: string }
 
@@ -1448,6 +1455,7 @@ module internal ChangePaths =
 module internal WireKeys =
     let Path = "path"
     let ContentId = "contentId"
+    let Snapshot = "snapshot"
     let Reason = "reason"
     let Mandate = "mandate"
     let BindingId = "bindingId"
@@ -1492,6 +1500,26 @@ module internal WireKeys =
 let internal codedInput (code: string) message = InvalidInput $"{code}: {message}"
 
 let internal codedTransition (code: string) message = InvalidTransition $"{code}: {message}"
+
+// Review snapshots are immutable Git trees named by their object id under one ref namespace.
+[<RequireQualifiedAccess>]
+module internal ReviewSnapshot =
+    let refPrefix = "refs/workflow/review/"
+
+    let private treeIdPattern = Regex("^([0-9a-f]{40}|[0-9a-f]{64})$", RegexOptions.CultureInvariant)
+
+    let validTreeId (value: string) = treeIdPattern.IsMatch value
+
+    let refOf (treeId: string) = refPrefix + treeId
+
+    let treeIdOf (reference: string) : Result<string, RuntimeError> =
+        if
+            reference.StartsWith(refPrefix, StringComparison.Ordinal)
+            && validTreeId (reference.Substring refPrefix.Length)
+        then
+            Ok(reference.Substring refPrefix.Length)
+        else
+            Error(codedInput ChangesCodes.invalid $"snapshot must be a '{refPrefix}<tree id>' ref from task_changes")
 
 let private baselineDomain = "baseline"
 let private snapshotDomain = "snapshot"
@@ -2750,6 +2778,7 @@ module private Dto =
                     ({
                         ReviewScope = evidenceKindToString entry.ReviewScope
                         Identity = fileIdentityDto entry.Identity
+                        Snapshot = entry.Snapshot
                     }
                     : ReviewedChangeDto))
         }
@@ -3008,6 +3037,7 @@ module private Dto =
                     writeString writer WireKeys.Scope entry.ReviewScope
                     writeString writer WireKeys.Path entry.Identity.Path
                     writeString writer WireKeys.ContentId entry.Identity.ContentId
+                    writeString writer WireKeys.Snapshot entry.Snapshot
                     writer.WriteEndObject()
 
                 writer.WriteEndArray()
@@ -3447,11 +3477,19 @@ module private Dto =
 
     let private parseReviewedChange element : Result<ReviewedChangeDto, RuntimeError> = result {
         let! props = objectValue "reviewed change" element
-        do! exactProperties "reviewed change" [ WireKeys.Scope; WireKeys.Path; WireKeys.ContentId ] props
+        do! exactProperties "reviewed change" [ WireKeys.Scope; WireKeys.Path; WireKeys.ContentId; WireKeys.Snapshot ] props
         let! scope = stringProperty WireKeys.Scope props
         let! path = stringProperty WireKeys.Path props
         let! contentId = stringProperty WireKeys.ContentId props
-        return ({ ReviewScope = scope; Identity = { Path = path; ContentId = contentId } }: ReviewedChangeDto)
+        let! snapshot = stringProperty WireKeys.Snapshot props
+
+        return
+            ({
+                ReviewScope = scope
+                Identity = { Path = path; ContentId = contentId }
+                Snapshot = snapshot
+            }
+            : ReviewedChangeDto)
     }
 
     let private parseChangeTracking element : Result<ChangeTrackingDto, RuntimeError> = result {
@@ -4765,7 +4803,11 @@ module private Domain =
             |> List.map (fun entry -> result {
                 let! scope = parseEvidenceKind entry.ReviewScope
                 let! identity = changeIdentityFromDto entry.Identity
-                return ({ ReviewScope = scope; Identity = identity }: ReviewedChange)
+
+                if not (commitIdRegex.IsMatch entry.Snapshot) then
+                    return! Error(InvalidInput $"reviewed change '{entry.Identity.Path}' snapshot must be a full lowercase tree id")
+
+                return ({ ReviewScope = scope; Identity = identity; Snapshot = entry.Snapshot }: ReviewedChange)
             })
             |> collectResults
 
@@ -6150,6 +6192,8 @@ module private Domain =
             then
                 return! Error(codedInput ChangesCodes.invalid "every item needs a safe repository-relative path and a valid contentId")
 
+            let! snapshotTree = ReviewSnapshot.treeIdOf submission.Snapshot
+
             let! observation =
                 match observed.Changes |> Option.bind (Map.tryFind submission.Repository) with
                 | Some observation -> Ok observation
@@ -6175,7 +6219,13 @@ module private Domain =
 
             let fresh =
                 submission.Items
-                |> List.map (fun item -> ({ ReviewScope = submission.ReviewScope; Identity = item }: ReviewedChange))
+                |> List.map (fun item ->
+                    ({
+                        ReviewScope = submission.ReviewScope
+                        Identity = item
+                        Snapshot = snapshotTree
+                    }
+                    : ReviewedChange))
                 |> List.filter (fun entry -> Map.tryFind (reviewKey entry) latest <> Some entry.Identity.ContentId)
 
             if fresh.IsEmpty then
@@ -6222,6 +6272,13 @@ module private Domain =
     let isDivergent (change: ObservedChange) =
         let absent = "absent"
         (change.IndexId <> absent || change.HeadId <> absent) && change.IndexId <> change.Identity.ContentId
+
+    // The Git ref a path is diffed against: the snapshot last reviewed in the scope, else the baseline commit.
+    let reviewBase (tracking: ChangeTracking) (scope: EvidenceKind) (path: string) : string =
+        tracking.Reviewed
+        |> List.tryFind (fun entry -> entry.ReviewScope = scope && entry.Identity.Path = path)
+        |> Option.map (fun entry -> ReviewSnapshot.refOf entry.Snapshot)
+        |> Option.defaultValue tracking.Baseline.Base
 
     // Review state is exact-identity per scope against the one latest reviewed identity of each path.
     let classifyChanges (tracking: ChangeTracking) (scope: EvidenceKind) (observation: ChangeObservation) : ChangeSummary =
@@ -8781,6 +8838,8 @@ type internal PathObserver = {
     ObserveChanges: string -> ChangeBaseline -> Async<Result<ChangeObservation, RuntimeError>>
     // Also stores the observed content as an immutable Git tree and returns its ref name.
     ObserveSnapshot: string -> ChangeBaseline -> Async<Result<ChangeObservation * string, RuntimeError>>
+    // Checks that the snapshot tree (by object id) holds exactly the submitted identities.
+    VerifySnapshot: string -> string -> FileIdentity list -> Async<Result<unit, RuntimeError>>
 }
 
 let internal getTaskWithChecklistStatus root id (observer: PathObserver option) : Async<Result<TaskModel * ChecklistRoundStatus list, RuntimeError>> = async {
@@ -8921,8 +8980,13 @@ let private decideWithObservation
             submission.Items |> List.map (fun item -> Map.tryFind item.Path byPath)
 
         withChangesObserver (fun active -> asyncResult {
+            let! snapshotTree = ReviewSnapshot.treeIdOf submission.Snapshot |> Result.mapError List.singleton
             let! before = lifted (active.ObserveChanges path tracking.Baseline)
             let! events = async { return decide { Domain.unobserved with Changes = Some(Map.ofList [ tracking.Name, before ]) } }
+
+            if not events.IsEmpty then
+                do! lifted (active.VerifySnapshot path snapshotTree submission.Items)
+
             let! after = lifted (active.ObserveChanges path tracking.Baseline)
 
             if relevant after <> relevant before then
@@ -9419,6 +9483,7 @@ let private changesProjection
             "path", projectionNode entry.Change.Identity.Path
             "contentId", projectionNode entry.Change.Identity.ContentId
             "indexId", projectionNode entry.Change.IndexId
+            "reviewBase", projectionNode (Domain.reviewBase tracking scope entry.Change.Identity.Path)
             "state", projectionNode (Domain.reviewStateName entry.Review)
             "divergent", projectionNode entry.Divergent
             "changes", jsonStrings (changeRelations entry.Change)

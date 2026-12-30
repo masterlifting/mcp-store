@@ -893,7 +893,7 @@ module private SnapshotArg =
     let writeTree = [ "write-tree" ]
     let resolveRef = [ "rev-parse"; "--verify"; "--quiet"; "--end-of-options" ]
     let createRef = [ "update-ref"; "--no-deref" ]
-    let refPrefix = "refs/workflow/review/"
+    let objectType = [ "cat-file"; "-t" ]
     let removedMode = "0"
 
 // An index entry per candidate: its working-tree mode and object id, or mode 0 to drop it from the seeded tree.
@@ -913,22 +913,25 @@ let private indexEntries (zeroOid: string) (changes: ObservedChange list) : Resu
     |> collectResults
     |> Result.map (String.concat "" >> Encoding.UTF8.GetBytes)
 
+// The object id the ref points at directly, or None when the ref does not exist.
+let private resolveSnapshotRef (repository: Repository) (reference: string) : Async<Result<string option, RuntimeError>> = asyncResult {
+    let! existing = git repository (SnapshotArg.resolveRef @ [ reference ]) [||]
+
+    if existing.Truncated then
+        return! fail Code.outputTooLarge "git rev-parse produced more output than the bound allows"
+    elif existing.ExitCode = 0 then
+        return Some(trimmed existing.Output)
+    elif existing.ExitCode = 1 then
+        return None
+    else
+        return! fail Code.failed $"git rev-parse exited {existing.ExitCode}: {existing.Diagnostics}"
+}
+
 // The ref points directly at the tree and is created only when absent, so one tree never gets two names.
 let private publishSnapshotRef (repository: Repository) (zeroOid: string) (tree: string) : Async<Result<string, RuntimeError>> = asyncResult {
-    let reference = SnapshotArg.refPrefix + tree
+    let reference = ReviewSnapshot.refOf tree
 
-    let resolve () = asyncResult {
-        let! existing = git repository (SnapshotArg.resolveRef @ [ reference ]) [||]
-
-        if existing.Truncated then
-            return! fail Code.outputTooLarge "git rev-parse produced more output than the bound allows"
-        elif existing.ExitCode = 0 then
-            return Some(trimmed existing.Output)
-        elif existing.ExitCode = 1 then
-            return None
-        else
-            return! fail Code.failed $"git rev-parse exited {existing.ExitCode}: {existing.Diagnostics}"
-    }
+    let resolve () = resolveSnapshotRef repository reference
 
     let reuse (target: string) =
         if target = tree then
@@ -998,6 +1001,40 @@ let private observeSnapshot (repository: Repository) (baseline: ChangeBaseline) 
     return observation, snapshot
 }
 
+let private snapshotStale (reason: string) : Result<'a, RuntimeError> =
+    Error(codedTransition ChangesCodes.stale $"the review snapshot is not usable: {reason}; list the changes again")
+
+// The snapshot must be a tree ref created for exactly this tree id, and for every submitted path
+// its tree entry must carry the submitted identity, or be missing when the submitted identity is absent.
+let private verifySnapshot (repository: Repository) (treeId: string) (items: FileIdentity list) : Async<Result<unit, RuntimeError>> = asyncResult {
+    let reference = ReviewSnapshot.refOf treeId
+
+    match! resolveSnapshotRef repository reference with
+    | None -> return! async { return snapshotStale $"{reference} does not exist" }
+    | Some target when target <> treeId -> return! async { return snapshotStale $"{reference} refers to different content" }
+    | Some _ ->
+        let! typeOutput = git repository (SnapshotArg.objectType @ [ treeId ]) [||]
+
+        if typeOutput.Truncated then
+            return! fail Code.outputTooLarge "git cat-file produced more output than the bound allows"
+        elif typeOutput.ExitCode <> 0 then
+            return! fail Code.failed $"git cat-file exited {typeOutput.ExitCode}: {typeOutput.Diagnostics}"
+        elif trimmed typeOutput.Output <> "tree" then
+            return! async { return snapshotStale $"{reference} does not refer to a tree" }
+        else
+            let identityOf (fields: string list) =
+                match fields with
+                | [ mode; "blob"; oid ] when mode <> gitlinkMode && objectIdPattern.IsMatch oid -> Ok(objectIdentity mode oid)
+                | _ -> fail Code.ambiguous "unexpected git ls-tree output, or a submodule entry"
+
+            let! listed =
+                listedIdentities repository (ChangeArg.headTree @ [ treeId; "--" ]) identityOf (items |> List.map _.Path)
+
+            match items |> List.tryFind (fun item -> identityOrAbsent listed item.Path <> item.ContentId) with
+            | Some item -> return! async { return snapshotStale $"'{item.Path}' differs from the submitted contentId" }
+            | None -> return ()
+}
+
 // Declared checklist paths are re-identified around a command; change tracking observes Git within a deadline.
 let observer (root: string) : PathObserver =
     let inRepository (operation: Repository -> Async<Result<'a, RuntimeError>>) = asyncResult {
@@ -1028,4 +1065,5 @@ let observer (root: string) : PathObserver =
             }
         ObserveChanges = fun path baseline -> inChanges path (fun repository -> observeChanges repository baseline)
         ObserveSnapshot = fun path baseline -> inChanges path (fun repository -> observeSnapshot repository baseline)
+        VerifySnapshot = fun path treeId items -> inChanges path (fun repository -> verifySnapshot repository treeId items)
     }

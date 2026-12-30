@@ -496,7 +496,11 @@ local custom ref in the assigned clone, and two `task_apply` commands. Operator 
   one that is not a branch of the remote fails with `CHANGES_INVALID_BASE_REF`.
   The persisted `changeTracking` entry holds `name`, `url`, `branch`, the
   `baseline` (`base`, `baseBranch`) and `reviewed`; the clone path
-  is derived from the task and the name and is never persisted.
+  is derived from the task and the name and is never persisted. Each `reviewed`
+  entry holds `scope`, `path`, `contentId` and `snapshot`, the lowercase tree
+  object id (40 or 64 hex characters) of the snapshot that was reviewed. The
+  task schema is strict: a task record whose reviewed entries lack `snapshot`
+  fails validation, and Workflow does not migrate existing task records.
 - A task tracks at most 16 repositories (`CHANGES_LIMIT`). A different URL with
   a name already assigned, compared without letter case, fails with
   `CHANGES_BASELINE_EXISTS` before any clone.
@@ -537,6 +541,16 @@ local custom ref in the assigned clone, and two `task_apply` commands. Operator 
   outside `refs/heads` and `refs/tags`, so branch and tag pushes do not carry
   it. Only `task_changes` captures a snapshot; `record-review`,
   `reviewInventory` and completion coverage do not.
+- Each item carries `reviewBase`, the Git ref to diff that path against: the
+  `baseline.base` commit while the requested scope has no recorded entry for the
+  path, otherwise `refs/workflow/review/<tree id>` of the snapshot stored with the
+  scope's entry for that path. With native Git, `git diff <reviewBase> <snapshot>
+  -- <path>` shows exactly what changed since the scope last reviewed the path,
+  for a full round and for a partial one, because each path keeps its own base.
+  Deletions diff correctly because a snapshot tree holds a deleted path as a
+  missing entry. Scopes and repositories do not share bases. Removed records carry no `reviewBase`.
+  A `reviewBase` ref names an object in the assigned clone only, so the diff is
+  available until archival or cleanup deletes the clone.
 - The inventory is the union of paths that differ from the base in the working
   tree, the index, the commits between base and `HEAD`, the working tree against
   the index and the working tree against `HEAD`, plus untracked non-ignored
@@ -545,7 +559,7 @@ local custom ref in the assigned clone, and two `task_apply` commands. Operator 
   Renames are reported as a deletion and an
   addition. It holds at most 1000 paths (`CHANGES_INVENTORY_TOO_LARGE`). Each
   item has `path`, `contentId` (the working-tree identity), `indexId` (the
-  staged identity, `absent` when the index holds no entry), `state`,
+  staged identity, `absent` when the index holds no entry), `reviewBase`, `state`,
   `divergent` and `changes` (any of
   `committed`, `staged`, `unstaged`). Identities are `<mode>:<object id>` or
   `absent`; `HEAD` identities are used internally (a path with neither an index
@@ -559,13 +573,28 @@ local custom ref in the assigned clone, and two `task_apply` commands. Operator 
   A recorded path that no longer appears is `removed` and is listed only in the
   `all` view until a later successful `record-review` prunes it. Scopes do not
   share review state.
-- `record-review {repository, scope, items:[{path, contentId}]}` needs an open
+- `record-review {repository, scope, snapshot, items:[{path, contentId}]}` needs an open
   task and an assigned repository name (`CHANGES_BASELINE_REQUIRED`) and changes
-  only that repository's review state. Supply 1–200 items with unique paths;
+  only that repository's review state. `snapshot` is the full
+  `refs/workflow/review/<tree id>` ref that `task_changes` returned for the
+  contents reviewed; a value of any other shape fails with `CHANGES_INVALID`
+  before Git runs. Supply 1–200 items with unique paths;
   each must be in the current inventory (`CHANGES_UNKNOWN_PATH`) with exactly
-  the live `contentId` (`CHANGES_STALE`; list again). It records the identity of
-  the working tree only. A call whose items are all already the latest identity
-  fails with `CHANGES_NOOP`. A successful call also drops the stored entries,
+  the live `contentId` (`CHANGES_STALE`; list again). The snapshot must also
+  exist in the clone as a ref that points directly at a tree with that id, and
+  its tree must hold, for every submitted path, exactly the submitted
+  `contentId` (a missing entry matches `absent` only); otherwise the call
+  fails closed with `CHANGES_STALE`, with no state change. Verification uses
+  native `git ls-tree` with the same strict mode, blob and object id parsing as
+  the other listings, rejects a submodule entry, and reports Git failures and
+  oversized output with the existing `CHANGES_GIT_*` and
+  `CHANGES_OUTPUT_TOO_LARGE` codes. Verification follows the unknown-path,
+  live-identity and `CHANGES_NOOP` checks and precedes the second observation.
+  It records the identity of
+  the working tree only, together with the snapshot's tree id for each fresh
+  entry. Entries not updated keep their stored snapshot. A call whose items
+  are all already the latest identity fails with `CHANGES_NOOP` and changes no
+  snapshot. A successful call also drops the stored entries,
   in every scope, of paths absent from the current inventory, so history cannot
   accumulate. Each repository retains at most 2000 active scope and path
   identities (`CHANGES_LIMIT`); an inventory of up to 1000 paths can fill that
@@ -711,7 +740,10 @@ observes every assigned repository: about
 `10 + 3 * ceil(N/200)` Git processes for N inventory paths (the index and `HEAD`
 listings add `2 * ceil(N/200)`). A `task_changes` call also captures the
 snapshot with about 5 further Git processes, plus one when the ref is newly
-created; the hash batches that identify the contents also store them. A review round over N paths takes
+created; the hash batches that identify the contents also store them. A
+successful `record-review` call that passes the earlier checks adds snapshot
+verification: one ref resolution, one object-type check and `ceil(M/200)`
+`ls-tree` processes for M submitted paths. A review round over N paths takes
 `2 + ceil(N/100) + ceil(N/200)` consumer tool calls. A `record-review` response
 carries the whole task, including the reviewed list, so its size grows with the
 retained identities. Each eligible reply performs one additional Git observation
