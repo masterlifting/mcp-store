@@ -49,10 +49,10 @@ assigned repository has no such field. Before changing producer versions, finish
 that would be incompatible with the selected producer. Workflow does not
 migrate task records or restore previous revisions during a producer rollback.
 
-Workflow 16.0.0 rejects incompatible 13.x task records, 14.0.0 task records
+Workflow 17.0.0 rejects incompatible 13.x task records, 14.0.0 task records
 that contain change tracking, and 15.0.0 task records whose reviewed
 change-tracking entries lack `snapshot`, without migration. Before activating
-16.0.0, complete or archive every such active task with the producer version
+17.0.0, complete or archive every such active task with the producer version
 that created it.
 
 The task root permits only five entries: a regular `runtime.json` file and
