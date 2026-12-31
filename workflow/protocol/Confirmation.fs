@@ -221,6 +221,7 @@ let supported (request: TrustedDecisionRequest) =
     | WaiveGuard(id, _) -> hasGuard id
     | ReconcileContractDrift ReconciliationPlan.AcceptExternalContract
     | ReclassifyTask _ -> true
+    | ResumeTask _ -> task.Suspension.IsSome
     | _ -> false
 
 let private patchMessage (root: string) (task: TaskModel) (patch: ContractPatch) =
@@ -325,6 +326,25 @@ let private nativeBody (root: string) (request: TrustedDecisionRequest) : string
     | MarkGuardNotApplicable(id, _) ->
         render root task "Mark guard not applicable?" ([ "" ] @ guardDetails task id @ warning "the guard will no longer be required for this task.")
     | WaiveGuard(id, _) -> render root task "Waive guard?" ([ "" ] @ guardDetails task id @ warning "the guard's requirement will be waived.")
+    | ResumeTask resolution ->
+        let blocking =
+            task.Suspension
+            |> Option.map (fun suspension -> value "Blocking report" suspension.ReportId @ value "Suspension reason" suspension.Reason)
+            |> Option.defaultValue []
+
+        let reportId = task.Suspension |> Option.map _.ReportId |> Option.defaultValue ""
+
+        render
+            root
+            task
+            "Confirm blocking report resolved and resume task?"
+            (blocking
+             @ value "Resolution" resolution
+             @ [
+                 ""
+                 $"Approval records your decision attesting that blocking report {oneLine reportId} is resolved and clears the suspension."
+                 "Rejection or cancellation keeps the suspension unchanged."
+             ])
     | _ -> invalidArg (nameof request) "unsupported native confirmation operation"
 
 let private factValue (value: 'T) : JsonNode = JsonValue.Create<'T>(value) :> JsonNode
@@ -555,6 +575,12 @@ let private factsCore (request: TrustedDecisionRequest) : JsonNode =
         ]
     | MarkGuardNotApplicable(id, _) -> make "markGuardNotApplicable" [ "guard", guardFact (guard id); "proposedDisposition", factValue "notApplicable" ]
     | WaiveGuard(id, _) -> make "waiveGuard" [ "guard", guardFact (guard id); "proposedDisposition", factValue "waived" ]
+    | ResumeTask resolution ->
+        make "resumeTask" [
+            "blockingReport", factValue (task.Suspension |> Option.map _.ReportId |> Option.defaultValue "")
+            "suspensionReason", factValue (task.Suspension |> Option.map _.Reason |> Option.defaultValue "")
+            "resolution", factValue resolution
+        ]
     | ReclassifyTask proposed ->
         let kind value =
             match value with
@@ -642,6 +668,10 @@ let compact (request: TrustedDecisionRequest) : string =
         | ReclassifyTask _ -> "Approve the reclassification"
         | MarkGuardNotApplicable(target, _) -> $"Approve marking guard {oneLine target} not applicable"
         | WaiveGuard(target, _) -> $"Approve waiving guard {oneLine target}"
+        | ResumeTask _ ->
+            match request.Task.Suspension with
+            | Some suspension -> $"Confirm blocking report {oneLine suspension.ReportId} is resolved and approve resuming the task"
+            | None -> "Approve resuming the suspended task"
         | _ -> $"Approve {oneLine request.Operation}"
 
     $"{action} for {oneLine request.TaskId}?"
