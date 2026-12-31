@@ -50,6 +50,17 @@ type ChangesOperation = {
     Limit: int
 }
 
+type InspectOperation = {
+    Root: string
+    TaskId: string
+    Repository: string
+    Scope: string
+    Snapshot: string
+    Path: string
+    ReviewBase: string
+    ContentId: string
+}
+
 type Operation =
     | CreateTask of CreateOperation
     | GetTask of GetOperation
@@ -232,6 +243,20 @@ let internal executeChanges (request: ChangesOperation) (cancellationToken: Canc
             request.Limit
             (WorkflowGit.observer request.Root)
 
+    return! Async.AwaitTask(Async.StartAsTask(query, cancellationToken = cancellationToken))
+}
+
+let internal executeInspect (request: InspectOperation) (cancellationToken: CancellationToken) : Async<Result<JsonNode, RuntimeError>> = async {
+    let inspection: ReviewInspectionRequest = {
+        TaskId = request.TaskId
+        Repository = request.Repository
+        Scope = request.Scope
+        Snapshot = request.Snapshot
+        Path = request.Path
+        ReviewBase = request.ReviewBase
+        ContentId = request.ContentId
+    }
+    let query = projectInspect request.Root inspection (WorkflowGit.observer request.Root)
     return! Async.AwaitTask(Async.StartAsTask(query, cancellationToken = cancellationToken))
 }
 

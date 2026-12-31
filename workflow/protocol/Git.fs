@@ -23,6 +23,7 @@ module private Limit =
     let callTimeout = TimeSpan.FromSeconds 30.0
     let cloneTimeout = TimeSpan.FromMinutes 10.0
     let output = 32 * 1024 * 1024
+    let reviewPatch = 64 * 1024
     let diagnosticsRead = 16 * 1024
     let diagnosticsShown = 300
     let readChunk = 8192
@@ -147,6 +148,7 @@ let private runProcess
     (deadline: DateTimeOffset option)
     (indexFile: string option)
     (callTimeout: TimeSpan)
+    (outputLimit: int)
     (arguments: string list)
     (input: byte array)
     (token: CancellationToken)
@@ -189,7 +191,7 @@ let private runProcess
             use limit = CancellationTokenSource.CreateLinkedTokenSource token
             limit.CancelAfter allowed
             use registration = limit.Token.Register(fun () -> terminate ())
-            let outputTask = drain child.StandardOutput.BaseStream Limit.output
+            let outputTask = drain child.StandardOutput.BaseStream outputLimit
             let errorTask = drain child.StandardError.BaseStream Limit.diagnosticsRead
             let inputTask = feed child.StandardInput input
 
@@ -223,20 +225,31 @@ let private runProcess
     | :? InvalidOperationException as error -> return fail Code.failed error.Message
 }
 
-let private gitWithTimeout (callTimeout: TimeSpan) (flags: string list) (repository: Repository) (arguments: string list) (input: byte array) = async {
+let private gitWithTimeoutBounded
+    (callTimeout: TimeSpan)
+    (outputLimit: int)
+    (flags: string list)
+    (repository: Repository)
+    (arguments: string list)
+    (input: byte array)
+    = async {
     let! token = Async.CancellationToken
 
     return!
-        Async.AwaitTask(runProcess repository.Executable repository.Root repository.Deadline repository.IndexFile callTimeout (flags @ arguments) input token)
+        Async.AwaitTask(
+            runProcess repository.Executable repository.Root repository.Deadline repository.IndexFile callTimeout outputLimit (flags @ arguments) input token
+        )
 }
+
+let private gitWithTimeout callTimeout = gitWithTimeoutBounded callTimeout Limit.output
 
 let private gitWith = gitWithTimeout Limit.callTimeout
 
 let private git = gitWith Arg.hardening
 
 // Succeeds only for exit code zero within the output bound.
-let private runWith (flags: string list) (repository: Repository) (arguments: string list) (input: byte array) = asyncResult {
-    let! outcome = gitWith flags repository arguments input
+let private runWithLimit (outputLimit: int) (flags: string list) (repository: Repository) (arguments: string list) (input: byte array) = asyncResult {
+    let! outcome = gitWithTimeoutBounded Limit.callTimeout outputLimit flags repository arguments input
     let command = List.head arguments
 
     if outcome.Truncated then
@@ -246,6 +259,8 @@ let private runWith (flags: string list) (repository: Repository) (arguments: st
     else
         return outcome.Output
 }
+
+let private runWith = runWithLimit Limit.output
 
 let private run = runWith Arg.hardening
 
@@ -1035,6 +1050,78 @@ let private verifySnapshot (repository: Repository) (treeId: string) (items: Fil
             | None -> return ()
 }
 
+let private inspectReview (repository: Repository) (request: ReviewInspection) : Async<Result<string, RuntimeError>> = asyncResult {
+    do! verifySnapshot repository request.SnapshotTree [ { Path = request.Path; ContentId = request.ContentId } ]
+
+    let! baseTree = asyncResult {
+        if request.ReviewBase.StartsWith(ReviewSnapshot.refPrefix, StringComparison.Ordinal) then
+            match ReviewSnapshot.treeIdOf request.ReviewBase with
+            | Error _ -> return! async { return snapshotStale "the review base ref is invalid" }
+            | Ok treeId ->
+                do! verifySnapshot repository treeId []
+                return treeId
+        elif objectIdPattern.IsMatch request.ReviewBase then
+            let! typeOutput = git repository (SnapshotArg.objectType @ [ request.ReviewBase ]) [||]
+
+            if typeOutput.Truncated then
+                return! fail Code.outputTooLarge "git cat-file produced more output than the bound allows"
+            elif typeOutput.ExitCode <> 0 || trimmed typeOutput.Output <> "commit" then
+                return! async { return snapshotStale "the review base is not a commit" }
+            else
+                let! treeOutput =
+                    git repository [ "rev-parse"; "--verify"; "--quiet"; "--end-of-options"; request.ReviewBase + "^{tree}" ] [||]
+
+                let treeId = trimmed treeOutput.Output
+
+                if treeOutput.Truncated then
+                    return! fail Code.outputTooLarge "git rev-parse produced more output than the bound allows"
+                elif treeOutput.ExitCode = 1 || (treeOutput.ExitCode = 0 && not (objectIdPattern.IsMatch treeId)) then
+                    return! async { return snapshotStale "the review base tree is missing or invalid" }
+                elif treeOutput.ExitCode <> 0 then
+                    return! fail Code.failed $"git rev-parse exited {treeOutput.ExitCode}: {treeOutput.Diagnostics}"
+                else
+                    return treeId
+        else
+            return! async { return snapshotStale "the review base is invalid" }
+    }
+
+    let inspectIdentityOf fields =
+        match fields with
+        | [ mode; "blob"; oid ] when (mode = Mode.regular || mode = Mode.executable) && objectIdPattern.IsMatch oid -> Ok(objectIdentity mode oid)
+        | _ -> fail Code.ambiguous "unexpected git ls-tree output, or a non-regular entry"
+
+    let inspectTree treeId = asyncResult {
+        // Recursive listings omit the directory entry itself.
+        let! _ = listedIdentities repository [ "ls-tree"; "-z"; treeId; "--" ] inspectIdentityOf [ request.Path ]
+        return! listedIdentities repository (ChangeArg.headTree @ [ treeId; "--" ]) inspectIdentityOf [ request.Path ]
+    }
+
+    let! _ = inspectTree baseTree
+    let! snapshotEntries = inspectTree request.SnapshotTree
+
+    if identityOrAbsent snapshotEntries request.Path <> request.ContentId then
+        return! async { return snapshotStale $"'{request.Path}' differs from the submitted contentId" }
+    else
+        let! patch =
+            runWithLimit Limit.reviewPatch Arg.hardening repository [
+                "diff"
+                "--no-color"
+                "--no-ext-diff"
+                "--no-textconv"
+                "--no-renames"
+                "--ignore-submodules=none"
+                baseTree
+                request.SnapshotTree
+                "--"
+                request.Path
+            ] [||]
+
+        try
+            return strictUtf8.GetString patch
+        with :? DecoderFallbackException ->
+            return! fail Code.ambiguous "git diff output is not valid UTF-8"
+}
+
 // Declared checklist paths are re-identified around a command; change tracking observes Git within a deadline.
 let observer (root: string) : PathObserver =
     let inRepository (operation: Repository -> Async<Result<'a, RuntimeError>>) = asyncResult {
@@ -1066,4 +1153,5 @@ let observer (root: string) : PathObserver =
         ObserveChanges = fun path baseline -> inChanges path (fun repository -> observeChanges repository baseline)
         ObserveSnapshot = fun path baseline -> inChanges path (fun repository -> observeSnapshot repository baseline)
         VerifySnapshot = fun path treeId items -> inChanges path (fun repository -> verifySnapshot repository treeId items)
+        InspectReview = fun path request -> inChanges path (fun repository -> inspectReview repository request)
     }

@@ -793,16 +793,60 @@ let private parseCommandRequest name (arguments: JsonElement) = result {
     }
 }
 
+let private parseInspect (arguments: JsonElement) = result {
+    let label = "task_inspect arguments"
+    let required = [ "projectRoot"; "taskId"; "repository"; "scope"; "snapshot"; "path"; "reviewBase"; "contentId" ]
+    let! args = objectProperties label arguments required required
+    let! rootText = requiredString label "projectRoot" args
+    let! root = validateProjectRoot rootText
+    let! id = requiredString label "taskId" args
+    if not (System.Text.RegularExpressions.Regex.IsMatch(id, "^[A-Za-z]+-[0-9]+$")) then
+        return! invalid "property 'taskId' must match the task-id pattern"
+    let! repository = requiredString label "repository" args
+    if repository.Length < 1 || repository.Length > 255 then
+        return! invalid "repository must have 1 to 255 characters"
+    let! scope = requiredString label "scope" args
+    let! _ = parseEvidenceKind scope |> Result.mapError renderError
+    let! snapshot = requiredString label "snapshot" args
+    if snapshot.Length < 1 || snapshot.Length > 512 then
+        return! invalid "snapshot must have 1 to 512 characters"
+    let! path = requiredString label "path" args
+    if path.Length < 1 || path.Length > 4096 then
+        return! invalid "path must have 1 to 4096 characters"
+    let! reviewBase = requiredString label "reviewBase" args
+    if reviewBase.Length < 1 || reviewBase.Length > 512 then
+        return! invalid "reviewBase must have 1 to 512 characters"
+    let! contentId = requiredString label "contentId" args
+    if contentId.Length < 1 || contentId.Length > 80 then
+        return! invalid "contentId must have 1 to 80 characters"
+    return
+        ({
+            Root = root
+            TaskId = id
+            Repository = repository
+            Scope = scope
+            Snapshot = snapshot
+            Path = path
+            ReviewBase = reviewBase
+            ContentId = contentId
+        }
+        : InspectOperation)
+}
+
+type private ParsedOperation =
+    | TaskOperation of Operation
+    | Inspect of InspectOperation
+
 let private parseOperation name (arguments: JsonElement) =
     match name with
-    | "task_create" -> parseCreate arguments
+    | "task_create" -> parseCreate arguments |> Result.map TaskOperation
     | "task_get" -> result {
         let! args =
             objectProperties "task_get arguments" arguments [ "projectRoot"; "taskId" ] [ "projectRoot"; "taskId" ]
         let! rootText = requiredString "task_get arguments" "projectRoot" args
         let! root = validateProjectRoot rootText
         let! id = requiredString "task_get arguments" "taskId" args
-        return GetTask { Root = root; TaskId = id }
+        return TaskOperation(GetTask { Root = root; TaskId = id })
       }
     | "task_validate" -> result {
         let! args =
@@ -810,9 +854,10 @@ let private parseOperation name (arguments: JsonElement) =
         let! rootText = requiredString "task_validate arguments" "projectRoot" args
         let! root = validateProjectRoot rootText
         let! id = requiredString "task_validate arguments" "taskId" args
-        return ValidateTask { Root = root; TaskId = id }
+        return TaskOperation(ValidateTask { Root = root; TaskId = id })
       }
-    | "task_apply" -> parseCommandRequest "task_apply" arguments |> Result.map ApplyTask
+    | "task_apply" -> parseCommandRequest "task_apply" arguments |> Result.map (ApplyTask >> TaskOperation)
+    | "task_inspect" -> parseInspect arguments |> Result.map Inspect
     | _ -> invalid $"tool '{name}' is not registered"
 
 let private parseProjection name (arguments: JsonElement) = result {
@@ -1202,6 +1247,15 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
                     match changes with
                     | Ok value -> return succeed "changes" value
                     | Error error -> return failure error
+            elif name = "task_inspect" then
+                match parseOperation name arguments with
+                | Error message -> return failure (InvalidInput message)
+                | Ok(Inspect parsed) ->
+                    let! inspection = executeInspect parsed cancellationToken
+                    match inspection with
+                    | Ok value -> return succeed "inspection" value
+                    | Error error -> return failure error
+                | Ok _ -> return failure (InternalFailure "invalid task_inspect operation")
             elif name = "task_review" then
                 match parseReview arguments with
                 | Error message -> return failure (InvalidInput message)
@@ -1249,7 +1303,7 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
             elif name = "task_get" then
                 match parseOperation name arguments with
                 | Error message -> return failure (InvalidInput message)
-                | Ok(GetTask parsed) ->
+                | Ok(TaskOperation(GetTask parsed)) ->
                     let! result = executeGet parsed
                     match result with
                     | Error error -> return failure error
@@ -1284,7 +1338,7 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
             else
                 match parseOperation name arguments with
                 | Error message -> return failure (InvalidInput message)
-                | Ok operation ->
+                | Ok(TaskOperation operation) ->
                     let! result =
                         match operation with
                         | ApplyTask(apply: ApplyOperation) ->
@@ -1318,6 +1372,7 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
                                 return McpAdapter.result false payload
                         | _ -> return succeed "task" (JsonNode.Parse(serialize task))
                     | Error error -> return failure error
+                | Ok(Inspect _) -> return failure (InternalFailure "invalid task operation")
         with
         | :? OperationCanceledException as error -> return raise error
         | _ ->
@@ -1329,6 +1384,11 @@ let private invokeTool profilesDirectory (request: RequestContext<CallToolReques
 // The tool token reaches the confirmation wait and the post-persistence review inventory read; an approved apply is never interrupted.
 let private tools profilesDirectory =
     let entries = JsonNode.Parse(toolCatalog).AsArray()
+    entries.Add(
+        JsonNode.Parse(
+            """{"name":"task_inspect","description":"Read one path's immutable review snapshot diff as bounded read-only text for an assigned reviewer. Never changes task state or snapshots; the patch is capped at 64 KiB and errors are structured.","inputSchema":{"type":"object","additionalProperties":false,"required":["projectRoot","taskId","repository","scope","snapshot","path","reviewBase","contentId"],"properties":{"projectRoot":{"type":"string","minLength":1},"taskId":{"type":"string","pattern":"^[A-Za-z]+-[0-9]+$"},"repository":{"type":"string","minLength":1,"maxLength":255},"scope":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?![\\s\\S])"},"snapshot":{"type":"string","minLength":1,"maxLength":512},"path":{"type":"string","minLength":1,"maxLength":4096},"reviewBase":{"type":"string","minLength":1,"maxLength":512},"contentId":{"type":"string","minLength":1,"maxLength":80}}}}"""
+        )
+    )
     let properties (name: string) =
         let entry = entries |> Seq.find (fun candidate -> candidate["name"].GetValue<string>() = name)
         let schema = entry["inputSchema"]

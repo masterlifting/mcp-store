@@ -662,7 +662,7 @@ remain unchanged.
     restores reads. Unknown top-level keys are rejected as in
      [Review evidence](#review-evidence-disposable-only). `task_review` fails the
     same way on each tampered copy.
-11. `task_review` surface. Verify `tools/list` shows fourteen tools including
+11. `task_review` surface. Verify `tools/list` shows fifteen tools including
     `task_review` with exactly the required fields `projectRoot`, `taskId`,
     `expectedStateRevision`, `repository`, `scope`, `snapshot` and `items`, and
     `additionalProperties: false` at the top level and in each item. Verify
@@ -700,6 +700,15 @@ remain unchanged.
     tool-name grant authenticates no caller: a call for any valid task id,
     assigned repository and scope is accepted; this is the documented residual
     limitation, not a case to fix in the tool.
+12. `task_inspect` surface. Verify `tools/list` exposes the required
+    `projectRoot`, `taskId`, `repository`, `scope`, `snapshot`, `path`,
+    `reviewBase` and `contentId` fields. Inspect a `task_changes` item and
+    compare its UTF-8 patch with the per-path snapshot diff; verify task bytes,
+    revision and snapshot refs remain unchanged. Check stale identity, unsafe
+    path, a non-regular entry or non-UTF-8 diff, and output over 64 KiB return
+    structured `CHANGES_STALE`, `CHANGES_INVALID`, `CHANGES_AMBIGUOUS` and
+    `CHANGES_OUTPUT_TOO_LARGE` errors, respectively, without truncation; a
+    Git-classified binary path returns its textual binary summary as the patch.
 
 Record each unrun case as unqualified.
 

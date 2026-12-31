@@ -124,6 +124,25 @@ type ReviewSubmission = {
     Items: FileIdentity list
 }
 
+type ReviewInspection = {
+    Repository: string
+    ReviewScope: EvidenceKind
+    SnapshotTree: string
+    Path: string
+    ReviewBase: string
+    ContentId: string
+}
+
+type ReviewInspectionRequest = {
+    TaskId: string
+    Repository: string
+    Scope: string
+    Snapshot: string
+    Path: string
+    ReviewBase: string
+    ContentId: string
+}
+
 // Git facts about one inventory path: its working-tree, index and HEAD identities and which comparisons contain it.
 type ObservedChange = {
     Identity: FileIdentity
@@ -4717,7 +4736,7 @@ module private Domain =
     let private contentIdRegex =
         Regex("^([0-7]{6}:([0-9a-f]{40}|[0-9a-f]{64})|absent)$", RegexOptions.CultureInvariant)
 
-    let private validContentId (value: string) = contentIdRegex.IsMatch value
+    let validContentId (value: string) = contentIdRegex.IsMatch value
 
     // Persisted optional strings use "" for absence.
     let private presentOrNone (value: string) = if value = "" then None else Some value
@@ -8973,6 +8992,7 @@ type internal PathObserver = {
     ObserveSnapshot: string -> ChangeBaseline -> Async<Result<ChangeObservation * string, RuntimeError>>
     // Checks that the snapshot tree (by object id) holds exactly the submitted identities.
     VerifySnapshot: string -> string -> FileIdentity list -> Async<Result<unit, RuntimeError>>
+    InspectReview: string -> ReviewInspection -> Async<Result<string, RuntimeError>>
 }
 
 let internal getTaskWithChecklistStatus root id (observer: PathObserver option) : Async<Result<TaskModel * ChecklistRoundStatus list, RuntimeError>> = async {
@@ -9728,6 +9748,64 @@ let internal projectChanges
                     | Ok(observation, snapshot) ->
                         let summary = Domain.classifyChanges tracking scope observation
                         return Ok(changesProjection task path tracking scope summary snapshot viewAll offset limit)
+}
+
+let internal projectInspect root (request: ReviewInspectionRequest) (observer: PathObserver) : Async<Result<JsonNode, RuntimeError>> = async {
+    match parseEvidenceKind request.Scope with
+    | Error error -> return Error error
+    | Ok scope ->
+        let path = request.Path
+        if
+            String.IsNullOrEmpty path
+            || path.Length > 4096
+            || not (ChangePaths.safe path)
+            || ChangePaths.runtimeState path
+            || ChangePaths.secretLike path
+        then
+            return Error(codedInput ChangesCodes.invalid "path is invalid")
+        elif isNull request.ContentId || not (Domain.validContentId request.ContentId) then
+            return Error(codedInput ChangesCodes.invalid "contentId is invalid")
+        else
+            match ReviewSnapshot.treeIdOf request.Snapshot with
+            | Error error -> return Error error
+            | Ok treeId ->
+                let! loaded = getTask root request.TaskId
+                match loaded with
+                | Error error -> return Error error
+                | Ok task ->
+                    match task.ChangeTracking |> List.tryFind (fun entry -> entry.Name = request.Repository), sidecarPath root request.TaskId with
+                    | None, _ -> return Error(codedTransition ChangesCodes.baselineRequired $"no change baseline exists for repository '{request.Repository}'")
+                    | _, Error error -> return Error error
+                    | Some tracking, Ok(_, taskDirectory) ->
+                        let baseRef = Domain.reviewBase tracking scope path
+                        if request.ReviewBase <> baseRef then
+                            return Error(codedTransition ChangesCodes.stale "reviewBase is stale; list the changes again")
+                        else
+                            let inspection: ReviewInspection = {
+                                Repository = tracking.Name
+                                ReviewScope = scope
+                                SnapshotTree = treeId
+                                Path = path
+                                ReviewBase = baseRef
+                                ContentId = request.ContentId
+                            }
+                            let! inspected = observer.InspectReview (clonePath taskDirectory tracking.Name) inspection
+                            match inspected with
+                            | Error error -> return Error error
+                            | Ok patch ->
+                                return
+                                    Ok(
+                                        jsonObject [
+                                            "taskId", projectionNode task.Id
+                                            "repository", projectionNode tracking.Name
+                                            "scope", projectionNode (evidenceKindToString scope)
+                                            "snapshot", projectionNode request.Snapshot
+                                            "path", projectionNode path
+                                            "reviewBase", projectionNode baseRef
+                                            "contentId", projectionNode request.ContentId
+                                            "patch", projectionNode patch
+                                        ]
+                                    )
 }
 
 [<RequireQualifiedAccess>]
