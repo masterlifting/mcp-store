@@ -49,10 +49,10 @@ assigned repository has no such field. Before changing producer versions, finish
 that would be incompatible with the selected producer. Workflow does not
 migrate task records or restore previous revisions during a producer rollback.
 
-Workflow 17.0.0 rejects incompatible 13.x task records, 14.0.0 task records
+Workflow 17.1.0 rejects incompatible 13.x task records, 14.0.0 task records
 that contain change tracking, and 15.0.0 task records whose reviewed
 change-tracking entries lack `snapshot`, without migration. Before activating
-17.0.0, complete or archive every such active task with the producer version
+17.1.0, complete or archive every such active task with the producer version
 that created it.
 
 The task root permits only five entries: a regular `runtime.json` file and
@@ -257,6 +257,7 @@ fields by type:
 
 - `dependency`, `guard`, `question`:
   `type`, `id`.
+- `suspension`: `type`, `id` (blocking report ID).
 - `planApprovalRequired`: `type` only.
 - `lifecycle`: `type`, `state`.
 - `ancestorState`: `type`, `id` (ancestor WorkItem ID), `state`.
@@ -874,8 +875,10 @@ the task: when the report is present and the task is not suspended, treat the
 task as blocked by that report and do not retry the `report` call blindly, since
 a retry appends another report.
 
-A suspended task is not ready (`TaskSuspended`, shown by `task_status` and
-`task_ready`) and refuses every other mutating command with
+A suspended task is not ready: `task_status` and `task_ready` show a
+`suspension` object (`reportId`, `reason`, `suspendedAt`), and each pending
+WorkItem in `task_ready` whose start is denied reports a `suspension` blocker
+with the blocking report id. It refuses every other mutating command with
 `INVALID_TRANSITION` naming `resume-task` and the blocking report id, on
 `task_apply`, `task_preview` and the trusted path alike. Only
 `resume-task {resolution}` lifts it: `resolution` is a non-empty single line
