@@ -817,9 +817,80 @@ the limitation explicitly instead of claiming a zero count or a matching
 identity; any other unresolved path, unexpected diff or unexpected mismatch
 still blocks delivery.
 
+## Shared backlog
+
+`report` and `backlog_review` (native `workflow_report` and
+`workflow_backlog_review`) maintain one project-wide backlog at
+`<projectRoot>/.tasks/backlog.json`. The file is strictly
+`{"reports":[...],"reviews":[...]}`. Reports are immutable and reviews are
+append-only; a review never modifies a report. A missing file initializes as
+empty. Malformed or nonconforming content, any text that is not exactly the
+canonical serialization the producer writes (reordered keys, other whitespace or
+newlines, a trailing newline, a BOM), a directory, or a
+reparse point fails closed with `PERSISTENCE_FAILURE` and is never overwritten.
+The path resolves through the same path-safety and Windows directory-boundary
+checks as task sidecars, and each write is an atomic replace under a per-file
+lock, so concurrent calls serialize and receive distinct ids. On Windows the final
+replace retries up to five attempts in total, with 25, 50, 100 and 200 ms pauses,
+for transient sharing violations, lock violations and unable-to-remove-replaced
+failures, holding the lock and the staged temp file throughout; exhaustion or any
+other failure returns `PERSISTENCE_FAILURE` and leaves the existing file unchanged.
+
+- `report {projectRoot, taskId?, component, expected, observed, evidence[],
+  occurredAt?, blocking, workaround?}` appends report `R<n>`. `component` is a
+  single line of at most 200 characters; `expected`, `observed` and
+  `workaround` have at most 4000; `evidence` has 1 to 50 entries of at most
+  2000. `occurredAt` is an ISO-8601 UTC timestamp ending in `Z` and defaults to
+  the server UTC time. `blocking` is required and explicit. The result carries
+  `report` and `taskSuspension`.
+- `backlog_review {projectRoot, reportIds[], duplicateOf?, relatedReportIds?,
+  classification, rootCause, currentlyRelevant, relevanceFinding, evidence[],
+  priority, dependencies?, proposals?}` appends review `V<n>`. Every listed
+  report id must exist, and the three id lists must be disjoint and
+  duplicate-free. `classification` is `systemic` or `isolatedAgentMistake`;
+  `priority` is `low`, `medium`, `high` or `critical`. Each proposal is
+  provider-neutral: `action` `create` (no `workItemRef`) or `update` (requires
+  `workItemRef`), plus `title` and `summary`; at most 20. Workflow records
+  proposals and creates no work item.
+
+### Blocking suspension
+
+A blocking report whose `taskId` names an open task takes the backlog lock and
+then the task lock and persists a suspension (`reportId`, `reason`,
+`suspendedAt`) with a state-revision increment. An existing suspension is
+preserved (`alreadySuspended`). A non-blocking report, a report without
+`taskId`, and a task that is complete, archived, missing or unreadable are
+record-only; `taskSuspension` is `notSuspended` with `reason` `nonBlocking`,
+`noTask`, `taskComplete`, `taskArchived`, `taskMissing` or `taskUnavailable`.
+The report is recorded even when the suspension cannot be persisted. Suspension
+reads the task without the profile registry, so an unresolvable profile does not
+prevent suspending a readable open task.
+
+Report persistence and task suspension are separate writes. An interruption
+(process exit, host termination) between them can leave a durable blocking
+report with no suspension and no tool response; Workflow does not recover this
+automatically. Before continuing, check the backlog report and `task_status` for
+the task: when the report is present and the task is not suspended, treat the
+task as blocked by that report and do not retry the `report` call blindly, since
+a retry appends another report.
+
+A suspended task is not ready (`TaskSuspended`, shown by `task_status` and
+`task_ready`) and refuses every other mutating command with
+`INVALID_TRANSITION` naming `resume-task` and the blocking report id, on
+`task_apply`, `task_preview` and the trusted path alike. Only
+`resume-task {resolution}` lifts it: `resolution` is a non-empty single line
+stating how the blocking report was resolved. The preview `facts` (`resumeTask`:
+`blockingReport`, `suspensionReason`, `resolution`) and the native confirmation
+name the blocking report `R<n>`. Approval is a trusted User decision (see
+[User authority](#user-authority)) attesting that report is resolved; it
+records the decision `attested blocking report R<n> resolved: <resolution>` for
+target `other:resume:<taskId>:R<n>` and clears the suspension in the same
+transition. Rejection or cancellation persists nothing, and a tool argument
+never grants it.
+
 ## MCP host
 
-The twelve tools are served over stdio by the official MCP SDK through the shared
+The fourteen tools are served over stdio by the official MCP SDK through the shared
 [`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter. `protocol/Mcp.fs` owns the tool catalog and request schemas;
 [release/Config.json](release/Config.json) owns the runtime inventory.
 The protocol is pinned to `2025-11-25` because OpenCode prefers `2026-07-28`,

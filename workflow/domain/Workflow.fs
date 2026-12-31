@@ -25,6 +25,9 @@ let InvalidTaskSchemaPrefix = "task schema is invalid"
 let InvalidTaskSchemaHint = "recreate the task with the current producer"
 
 [<Literal>]
+let SuspensionRefusalPrefix = "task is suspended by blocking report"
+
+[<Literal>]
 let GeneralProfileId = "general"
 
 [<Literal>]
@@ -457,6 +460,7 @@ type ReadinessReason =
     | UnmetDependency of string
     | UnmetGuard of string
     | OpenQuestion of string
+    | TaskSuspended of reportId: string
 
 type Readiness =
     | Ready
@@ -483,6 +487,9 @@ type WorkItemSpec = {
     DependsOn: string list
     Children: WorkItemSpec list
 }
+
+// A blocking report suspends the task until a User-authorized resume.
+type Suspension = { ReportId: string; Reason: string; SuspendedAt: DateTimeOffset }
 
 type TaskModel = {
     Id: string
@@ -515,6 +522,7 @@ type TaskModel = {
     CompletionHistory: TerminalHandoff list
     Checklists: ChecklistRound list
     ChangeTracking: ChangeTracking list
+    Suspension: Suspension option
 }
 
 type WorkItemCompletion = { Result: string; EvidenceRefs: string list }
@@ -604,6 +612,9 @@ type TaskCommand =
     | ChangeBaselineEstablished of ChangeTracking
     | RecordReview of ReviewSubmission
     | ReviewRecorded of repository: string * recorded: ReviewedChange list * pruned: ReviewedChange list
+    // Lifts a report suspension; the command carries the resolution of the blocking report and requires User authority.
+    | ResumeTask of string
+    | TaskResumed
 
 // Binding confirmation to command, revision, and requirement prevents reuse for another operation.
 type internal TrustedDecisionContext = private {
@@ -788,6 +799,8 @@ type ChangeTrackingDto = {
     Reviewed: ReviewedChangeDto list
 }
 
+type SuspensionDto = { ReportId: string; Reason: string; SuspendedAt: string }
+
 type TaskDto = {
     Id: string
     Title: string
@@ -812,6 +825,7 @@ type TaskDto = {
     CompletionHistory: TerminalHandoffDto list
     Checklists: ChecklistRoundDto list
     ChangeTracking: ChangeTrackingDto list
+    Suspension: SuspensionDto option
 }
 
 type CreateRequest = {
@@ -1481,6 +1495,9 @@ module internal WireKeys =
     let ChangeBranch = "branch"
     let Reviewed = "reviewed"
     let Scope = "scope"
+    let Suspension = "suspension"
+    let ReportId = "reportId"
+    let SuspendedAt = "suspendedAt"
 
     [<Literal>]
     let EvidenceRequired = "evidenceRequired"
@@ -2807,6 +2824,13 @@ module private Dto =
         CompletionHistory = task.CompletionHistory |> List.map handoffDto
         Checklists = task.Checklists |> List.map checklistDto
         ChangeTracking = task.ChangeTracking |> List.map changeTrackingDto
+        Suspension =
+            task.Suspension
+            |> Option.map (fun suspension -> {
+                ReportId = suspension.ReportId
+                Reason = suspension.Reason
+                SuspendedAt = suspension.SuspendedAt.ToString("O")
+            })
     }
 
     let private writeString (writer: Utf8JsonWriter) (name: string) (value: string) = writer.WriteString(name, value)
@@ -3043,6 +3067,15 @@ module private Dto =
                 writer.WriteEndArray()
                 writer.WriteEndObject()
             writer.WriteEndArray()
+
+        match dto.Suspension with
+        | Some suspension ->
+            writer.WriteStartObject WireKeys.Suspension
+            writeString writer WireKeys.ReportId suspension.ReportId
+            writeString writer WireKeys.Reason suspension.Reason
+            writeString writer WireKeys.SuspendedAt suspension.SuspendedAt
+            writer.WriteEndObject()
+        | None -> ()
 
         writer.WriteEndObject()
         writer.Flush()
@@ -3522,6 +3555,15 @@ module private Dto =
             : ChangeTrackingDto)
     }
 
+    let private parseSuspension element : Result<SuspensionDto, RuntimeError> = result {
+        let! props = objectValue "suspension" element
+        do! exactProperties "suspension" [ WireKeys.ReportId; WireKeys.Reason; WireKeys.SuspendedAt ] props
+        let! reportId = stringProperty WireKeys.ReportId props
+        let! reason = stringProperty WireKeys.Reason props
+        let! suspendedAt = stringProperty WireKeys.SuspendedAt props
+        return { ReportId = reportId; Reason = reason; SuspendedAt = suspendedAt }
+    }
+
     let private parseTask (json: string) =
         try
             use document =
@@ -3553,7 +3595,7 @@ module private Dto =
                             "workItems"
                             "completionHistory"
                         ]
-                        [ "terminalHandoff"; WireKeys.Checklists; WireKeys.ChangeTracking ]
+                        [ "terminalHandoff"; WireKeys.Checklists; WireKeys.ChangeTracking; WireKeys.Suspension ]
                         props
                 let! id = stringProperty "id" props
                 let! title = stringProperty "title" props
@@ -3590,6 +3632,10 @@ module private Dto =
                     | None -> Ok []
                     | Some value when value.ValueKind <> JsonValueKind.Array -> Error(InvalidInput $"property '{WireKeys.ChangeTracking}' must be an array")
                     | Some value -> value.EnumerateArray() |> Seq.toList |> List.map parseChangeTracking |> collectResults
+                let! suspension =
+                    match tryProperty WireKeys.Suspension props with
+                    | None -> Ok None
+                    | Some value -> parseSuspension value |> Result.map Some
                 let! evidence = evidenceJson |> List.map parseEvidence |> collectResults
                 let! acceptanceCriteria = acceptanceJson |> List.map parseAcceptance |> collectResults
                 let! guards = guardsJson |> List.map parseGuard |> collectResults
@@ -3620,6 +3666,7 @@ module private Dto =
                     CompletionHistory = completionHistory
                     Checklists = checklists
                     ChangeTracking = changeTracking
+                    Suspension = suspension
                 }
             }
         with
@@ -4972,6 +5019,16 @@ module private Domain =
             || not (allDistinct (changeTracking |> List.map _.Name.ToUpperInvariant()))
         then
             return! Error(InvalidInput $"change tracking names must be unique and at most {ChangesRules.maxRepositories}")
+        let! suspension =
+            match dto.Suspension with
+            | None -> Ok None
+            | Some item ->
+                match DateTimeOffset.TryParse(item.SuspendedAt, Globalization.CultureInfo.InvariantCulture, Globalization.DateTimeStyles.RoundtripKind) with
+                | true, parsed when not (String.IsNullOrWhiteSpace item.ReportId) && not (String.IsNullOrWhiteSpace item.Reason) ->
+                    Ok(Some({ ReportId = item.ReportId; Reason = item.Reason; SuspendedAt = parsed }: Suspension))
+                | _ -> Error(InvalidInput "suspension requires a report id, a reason and a valid suspendedAt timestamp")
+        if suspension.IsSome && terminalHandoff.IsSome then
+            return! Error(InvalidInput "a complete task cannot be suspended")
         if acceptanceCriteria.IsEmpty then
             return! Error(InvalidInput "a task requires at least one Acceptance Criterion")
         if workItems.IsEmpty then
@@ -5073,6 +5130,7 @@ module private Domain =
             CompletionHistory = completionHistory
             Checklists = checklists
             ChangeTracking = changeTracking
+            Suspension = suspension
         }
 
         do! validateDecisionGraph task
@@ -5163,6 +5221,7 @@ module private Domain =
             CompletionHistory = []
             Checklists = []
             ChangeTracking = []
+            Suspension = None
         }
 
         do! validateDecisionGraph task
@@ -5387,7 +5446,13 @@ module private Domain =
                 else
                     []
 
-            let reasons = planApproval @ (unmet |> List.map UnmetDependency) @ unmetGuards @ openQuestions
+            let suspended =
+                match task.Suspension with
+                | Some suspension -> [ TaskSuspended suspension.ReportId ]
+                | None -> []
+
+            let reasons =
+                suspended @ planApproval @ (unmet |> List.map UnmetDependency) @ unmetGuards @ openQuestions
 
             if reasons.IsEmpty then Ready else NotReady reasons
         | _ -> NotReady [ WorkItemNotPending ]
@@ -5406,7 +5471,8 @@ module private Domain =
                     | ChecklistRequired _ -> $"{ChecklistCodes.required}: guard '{id}' needs a registered checklist"
                     | _ -> $"guard '{id}' is not satisfied"
                 | None -> $"guard '{id}' is not satisfied"
-            | OpenQuestion id -> $"question '{id}' is open")
+            | OpenQuestion id -> $"question '{id}' is open"
+            | TaskSuspended id -> $"task is suspended by blocking report '{id}'; resume requires User authority")
         |> String.concat "; "
 
     let ancestorIsActive (ancestor: WorkItem) = ancestor.State = ActiveWork
@@ -6608,6 +6674,27 @@ module private Domain =
         }
         |> Result.mapError List.singleton
 
+    let internal resumeTargetOf (task: TaskModel) (suspension: Suspension) = OtherDecisionTarget $"resume:{task.Id}:{suspension.ReportId}"
+
+    // Resume lifts the suspension only through a trusted User decision that attests the blocking report is resolved.
+    let private decideResume (now: DateTimeOffset) (trustedContext: TrustedDecisionContext option) (task: TaskModel) (resolution: string) =
+        result {
+            let! validResolution = nonEmpty "resume resolution" resolution
+
+            match task.Suspension with
+            | None -> return! Error(InvalidTransition "the task is not suspended")
+            | Some suspension ->
+                let! outcome =
+                    authorize now task "task_apply.resume-task" UserDecision (resumeTargetOf task suspension) MinimumAuthority.UserAuthority None trustedContext
+
+                match outcome with
+                | NewDecision decision when decision.Authority = User ->
+                    let attestation = $"attested blocking report {suspension.ReportId} resolved: {validResolution}"
+                    return [ DecisionAdded { decision with Rationale = attestation }; TaskResumed ]
+                | _ -> return! Error(InvalidTransition "resume requires a trusted User confirmation that the blocking report is resolved")
+        }
+        |> Result.mapError List.singleton
+
     let checklistRoundStatus (task: TaskModel) (files: FileIdentity list option) (workItemId: string) (mandate: EvidenceKind) : ChecklistRoundStatus option =
         match
             latestChecklistRounds task
@@ -6721,6 +6808,7 @@ module private Domain =
     let private decideUngated (now: DateTimeOffset) (trustedContext: TrustedDecisionContext option) (observed: Observed) (task: TaskModel) command =
         match command with
         | ApprovePlan exceptions -> decidePlanApproval now trustedContext task exceptions
+        | ResumeTask resolution -> decideResume now trustedContext task resolution
         | StartWorkItem id ->
             match startEligibility task id with
             | Error error -> Error [ error ]
@@ -7144,7 +7232,8 @@ module private Domain =
         | ChecklistRegistered _
         | ChecklistResultsRecorded _
         | ChangeBaselineEstablished _
-        | ReviewRecorded _ -> Error [ InvalidInput "internal events are produced by decide and cannot be applied as commands" ]
+        | ReviewRecorded _
+        | TaskResumed -> Error [ InvalidInput "internal events are produced by decide and cannot be applied as commands" ]
 
     // the registry is required for reclassification and profile
     // reconciliation. The bare messages are shared with read-only validation so
@@ -7329,6 +7418,10 @@ module private Domain =
             match nonEmpty "reclassification reason" request.Reason with
             | Ok reason -> ReclassifyTask { request with Reason = reason }
             | Error _ -> command
+        | ResumeTask resolution ->
+            match nonEmpty "resume resolution" resolution with
+            | Ok valid -> ResumeTask valid
+            | Error _ -> command
         | _ -> command
 
     // A missing or drifted profile no longer refuses mutation. The guards
@@ -7409,6 +7502,14 @@ module private Domain =
         | ProfileGuardsSynced synced -> Some(applyProfileGuards synced current)
         | _ -> None
 
+    // Only a resume-task command passes a suspended task.
+    let internal suspensionRefusal (task: TaskModel) command : RuntimeError option =
+        match command, task.Suspension with
+        | ResumeTask _, _ -> None
+        | _, Some suspension ->
+            Some(InvalidTransition $"{SuspensionRefusalPrefix} '{suspension.ReportId}'; only a resume-task with User-confirmed resolution can lift it")
+        | _, None -> None
+
     // while the persisted contract no longer matches its recorded
     // fingerprint, material mutations are rejected; only reconciliation may
     // proceed. Read-only analysis uses getTask/validateTask, not decide. The
@@ -7424,6 +7525,8 @@ module private Domain =
         =
         let decision =
             match command with
+            | ResumeTask _ -> decideCore profiles now trustedContext observed task command
+            | _ when (suspensionRefusal task command).IsSome -> Error [ (suspensionRefusal task command).Value ]
             | ReconcileContractDrift _ -> decideCore profiles now trustedContext observed task command
             | _ when contractDrift task -> Error [ InvalidTransition(contractDriftMessage + "; reconcile before mutating state") ]
             | _ -> decideCore profiles now trustedContext observed task command
@@ -7636,6 +7739,10 @@ module private Domain =
                 | RecordReview _ ->
                     // Command-only forms; decide always normalizes them into events.
                     current
+                | ResumeTask _ ->
+                    // Command-only form; decide always normalizes it into TaskResumed.
+                    current
+                | TaskResumed -> { current with Suspension = None }
                 | ChangeBaselineEstablished tracking -> { current with ChangeTracking = current.ChangeTracking @ [ tracking ] }
                 | ReviewRecorded(repository, recorded, pruned) -> {
                     current with
@@ -7694,6 +7801,7 @@ let private trustedCommandParts (command: TaskCommand) =
       ]
     | MarkGuardNotApplicable(id, decisionRef) -> [ "mark-not-applicable"; id; reference decisionRef ]
     | WaiveGuard(id, decisionRef) -> [ "waive-guard"; id; reference decisionRef ]
+    | ResumeTask resolution -> [ "resume"; resolution ]
     | _ -> []
 
 let private trustedBinding
@@ -7821,7 +7929,15 @@ let private preparedTrustedDecision
     match prepareTrustedDecision profiles DateTimeOffset.UtcNow task command with
     | Ok request -> Ok request
     | Error [ error ] -> Error error
-    | Error errors -> Error(InvalidInput(errors |> List.map errorMessage |> String.concat "; "))
+    | Error errors ->
+        match
+            errors
+            |> List.tryFind (function
+                | InvalidTransition message -> message.StartsWith(SuspensionRefusalPrefix, StringComparison.Ordinal)
+                | _ -> false)
+        with
+        | Some refusal -> Error refusal
+        | None -> Error(InvalidInput(errors |> List.map errorMessage |> String.concat "; "))
 
 // Revalidation under the lock prevents stale confirmation from authorizing a changed task.
 let internal decideTrustedAt
@@ -8582,6 +8698,26 @@ let private withExistingSidecar root taskDirectory (path: string) (action: unit 
                             return Error(NotFound $"runtime sidecar does not exist: {path}")
             }))
 
+let private replacementRetryDelays = [| 25; 50; 100; 200 |]
+
+// Win32 sharing violation, lock violation and unable-to-remove-replaced; other IOException values are not transient.
+let private isTransientReplacementFailure (error: IOException) =
+    OperatingSystem.IsWindows()
+    && (error.HResult >>> 16) &&& 0xFFFF = 0x8007
+    && (error.HResult &&& 0xFFFF = 32 || error.HResult &&& 0xFFFF = 33 || error.HResult &&& 0xFFFF = 1175)
+
+// Runs inside the caller's per-file lock and keeps the staged temp across attempts; exhaustion rethrows the last error.
+let rec private commitStaged (temporary: string) (path: string) (attempt: int) : Async<unit> = async {
+    try
+        if File.Exists path then
+            File.Replace(temporary, path, null, true)
+        else
+            File.Move(temporary, path)
+    with :? IOException as error when attempt <= replacementRetryDelays.Length && isTransientReplacementFailure error ->
+        do! Async.Sleep replacementRetryDelays[attempt - 1]
+        return! commitStaged temporary path (attempt + 1)
+}
+
 let private atomicWrite (path: string) (content: string) : Async<Result<unit, RuntimeError>> = async {
     let directory = Path.GetDirectoryName path
     let temporary = Path.Combine(directory, $".{Path.GetFileName path}.{Guid.NewGuid():N}.tmp")
@@ -8613,10 +8749,7 @@ let private atomicWrite (path: string) (content: string) : Async<Result<unit, Ru
                         }
                     )
 
-                if File.Exists path then
-                    File.Replace(temporary, path, null, true)
-                else
-                    File.Move(temporary, path)
+                do! commitStaged temporary path 1
 
                 return Ok()
             with
@@ -8928,6 +9061,7 @@ let private decideWithObservation
         | None -> async { return Error [ Domain.changesObserverRequired ] }
 
     match command with
+    | _ when (Domain.suspensionRefusal task command).IsSome -> async { return Error [ (Domain.suspensionRefusal task command).Value ] }
     | EstablishChangeBaseline request ->
         match baselineStep task request with
         | Error errors -> async { return Error errors }
@@ -9047,13 +9181,15 @@ let private decideWithObservation
         })
 
 // The structured authority remediation passes through unchanged instead of being flattened into a
-// text-only InvalidInput; every other error list keeps its flattened envelope.
+// text-only InvalidInput, and a suspension refusal keeps its transition code; every other error list
+// keeps its flattened envelope.
 let private decisionFailure (errors: RuntimeError list) : RuntimeError =
     match
         errors
         |> List.tryPick (fun error ->
             match error with
             | AuthorityDenied _ -> Some error
+            | InvalidTransition message when message.StartsWith(SuspensionRefusalPrefix, StringComparison.Ordinal) -> Some error
             | _ -> None)
     with
     | Some authorityError -> authorityError
@@ -9229,6 +9365,9 @@ let internal classifyTask profilesDirectory root id expectedRevision command (ob
                         | Ok(task, _) ->
                             let! decision =
                                 match command with
+                                | _ when (Domain.suspensionRefusal task command).IsSome -> async {
+                                    return Error [ (Domain.suspensionRefusal task command).Value ]
+                                  }
                                 | EstablishChangeBaseline request -> async {
                                     return
                                         match baselineStep task request with
@@ -9273,6 +9412,13 @@ let validateTask profilesDirectory root id : Async<Result<TaskModel, RuntimeErro
 
 let private projectionNode<'T> (value: 'T) : JsonNode = JsonValue.Create<'T>(value) :> JsonNode
 
+let private suspensionNode (suspension: Suspension) : JsonNode =
+    let node = JsonObject()
+    node["reportId"] <- projectionNode suspension.ReportId
+    node["reason"] <- projectionNode suspension.Reason
+    node["suspendedAt"] <- projectionNode (suspension.SuspendedAt.ToString("O"))
+    node
+
 let private statusProjection (task: TaskModel) =
     let items = Domain.flattenItems task.WorkItems
     let counts = JsonObject()
@@ -9288,6 +9434,7 @@ let private statusProjection (task: TaskModel) =
     result["kind"] <- projectionNode (kindToString task.Kind)
     result["profile"] <- projectionNode task.Profile
     result["workItemProgress"] <- counts
+    task.Suspension |> Option.iter (fun suspension -> result["suspension"] <- suspensionNode suspension)
     result
 
 let private projectionBlocker (kind: string) (id: string option) (state: string option) (ancestorId: string option) =
@@ -9339,6 +9486,7 @@ let private readyProjection (task: TaskModel) (offset: int) (limit: int) =
                         | UnmetDependency id -> add "dependency" (Some id) None None
                         | UnmetGuard id -> add "guard" (Some id) None None
                         | OpenQuestion id -> add "question" (Some id) None None
+                        | TaskSuspended id -> add "suspension" (Some id) None None
                         | WorkItemNotPending -> ())
                 | Ready -> ()
 
@@ -9368,6 +9516,7 @@ let private readyProjection (task: TaskModel) (offset: int) (limit: int) =
     result["taskId"] <- projectionNode task.Id
     result["stateRevision"] <- projectionNode task.StateRevision
     result["contractRevision"] <- projectionNode task.ContractRevision
+    task.Suspension |> Option.iter (fun suspension -> result["suspension"] <- suspensionNode suspension)
     result["pending"] <- pending
     result["total"] <- projectionNode total
     result["offset"] <- projectionNode offset
@@ -9732,5 +9881,665 @@ let cleanTask root requestedTaskId operation : Async<Result<CleanResult, Runtime
                 | :? UnauthorizedAccessException as error -> return Error(PersistenceFailure error.Message)
             })
 }
+
+[<Literal>]
+let BacklogFileName = "backlog.json"
+
+type BacklogReport = {
+    Id: string
+    TaskId: string option
+    Component: string
+    Expected: string
+    Observed: string
+    Evidence: string list
+    OccurredAt: DateTimeOffset
+    Blocking: bool
+    Workaround: string option
+}
+
+[<RequireQualifiedAccess>]
+type BacklogClassification =
+    | Systemic
+    | IsolatedAgentMistake
+
+[<RequireQualifiedAccess>]
+type BacklogPriority =
+    | Low
+    | Medium
+    | High
+    | Critical
+
+[<RequireQualifiedAccess>]
+type ProposalAction =
+    | Create
+    | Update of workItemRef: string
+
+type WorkItemProposal = { Action: ProposalAction; Title: string; Summary: string }
+
+type BacklogReview = {
+    Id: string
+    ReportIds: string list
+    DuplicateOf: string list
+    RelatedReports: string list
+    Classification: BacklogClassification
+    RootCause: string
+    CurrentlyRelevant: bool
+    RelevanceFinding: string
+    Evidence: string list
+    Priority: BacklogPriority
+    Dependencies: string list
+    Proposals: WorkItemProposal list
+    ReviewedAt: DateTimeOffset
+}
+
+type BacklogReportInput = {
+    TaskId: string option
+    Component: string
+    Expected: string
+    Observed: string
+    Evidence: string list
+    OccurredAt: string option
+    Blocking: bool
+    Workaround: string option
+}
+
+type ProposalInput = { Action: string; WorkItemRef: string option; Title: string; Summary: string }
+
+type BacklogReviewInput = {
+    ReportIds: string list
+    DuplicateOf: string list
+    RelatedReports: string list
+    Classification: string
+    RootCause: string
+    CurrentlyRelevant: bool
+    RelevanceFinding: string
+    Evidence: string list
+    Priority: string
+    Dependencies: string list
+    Proposals: ProposalInput list
+}
+
+type BacklogSuspension =
+    | Suspended of stateRevision: int
+    | AlreadySuspended of reportId: string
+    | NotSuspended of reason: string * detail: string option
+
+type BacklogReportResult = { Report: BacklogReport; TaskSuspension: BacklogSuspension }
+
+type private BacklogDocument = { Reports: BacklogReport list; Reviews: BacklogReview list }
+
+let private emptyBacklog = { Reports = []; Reviews = [] }
+
+let private reportRefRegex = Regex("^R[0-9]+$", RegexOptions.CultureInvariant)
+
+let private backlogTimestampFormats = [| "yyyy-MM-dd'T'HH:mm:ss'Z'"; "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'" |]
+
+let private backlogTimestampText (value: DateTimeOffset) =
+    value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", Globalization.CultureInfo.InvariantCulture)
+
+let private parseBacklogTimestamp (name: string) (text: string) : Result<DateTimeOffset, RuntimeError> =
+    let styles =
+        Globalization.DateTimeStyles.AssumeUniversal ||| Globalization.DateTimeStyles.AdjustToUniversal
+
+    match DateTimeOffset.TryParseExact(text, backlogTimestampFormats, Globalization.CultureInfo.InvariantCulture, styles) with
+    | true, parsed -> Ok parsed
+    | false, _ -> Error(InvalidInput $"{name} must be an ISO-8601 UTC timestamp ending in 'Z'")
+
+let private backlogText name (limit: int) (value: string) =
+    let text = if isNull value then "" else value.Trim()
+
+    if text.Length = 0 then
+        Error(InvalidInput $"{name} must not be empty")
+    elif text.Length > limit then
+        Error(InvalidInput $"{name} must be at most {limit} characters")
+    else
+        Ok text
+
+let private backlogLine name (limit: int) value = nonEmpty name value |> Result.bind (backlogText name limit)
+
+let private allDistinct (values: string list) = (Set.ofList values).Count = values.Length
+
+let private backlogList name (minimum: int) (maximum: int) (distinct: bool) (validate: string -> Result<string, RuntimeError>) (values: string list) =
+    if values.Length < minimum then
+        Error(InvalidInput $"{name} requires at least {minimum} entries")
+    elif values.Length > maximum then
+        Error(InvalidInput $"{name} allows at most {maximum} entries")
+    else
+        values
+        |> List.map validate
+        |> collectResults
+        |> Result.bind (fun valid ->
+            if distinct && not (allDistinct valid) then
+                Error(InvalidInput $"{name} entries must be distinct")
+            else
+                Ok valid)
+
+let private classificationName classification =
+    match classification with
+    | BacklogClassification.Systemic -> "systemic"
+    | BacklogClassification.IsolatedAgentMistake -> "isolatedAgentMistake"
+
+let private parseClassification value =
+    match value with
+    | "systemic" -> Ok BacklogClassification.Systemic
+    | "isolatedAgentMistake" -> Ok BacklogClassification.IsolatedAgentMistake
+    | _ -> Error(InvalidInput "classification must be 'systemic' or 'isolatedAgentMistake'")
+
+let private priorityName priority =
+    match priority with
+    | BacklogPriority.Low -> "low"
+    | BacklogPriority.Medium -> "medium"
+    | BacklogPriority.High -> "high"
+    | BacklogPriority.Critical -> "critical"
+
+let private parsePriority value =
+    match value with
+    | "low" -> Ok BacklogPriority.Low
+    | "medium" -> Ok BacklogPriority.Medium
+    | "high" -> Ok BacklogPriority.High
+    | "critical" -> Ok BacklogPriority.Critical
+    | _ -> Error(InvalidInput "priority must be 'low', 'medium', 'high' or 'critical'")
+
+let private buildBacklogReport (id: string) (input: BacklogReportInput) (occurredAt: DateTimeOffset) : Result<BacklogReport, RuntimeError> = result {
+    let! linked =
+        match input.TaskId with
+        | None -> Ok None
+        | Some text -> taskId text |> Result.map Some
+    let! componentName = backlogLine "component" 200 input.Component
+    let! expected = backlogText "expected" 4000 input.Expected
+    let! observed = backlogText "observed" 4000 input.Observed
+    let! evidence = backlogList "evidence" 1 50 false (backlogText "evidence entry" 2000) input.Evidence
+    let! workaround =
+        match input.Workaround with
+        | None -> Ok None
+        | Some text -> backlogText "workaround" 4000 text |> Result.map Some
+    return
+        ({
+            Id = id
+            TaskId = linked
+            Component = componentName
+            Expected = expected
+            Observed = observed
+            Evidence = evidence
+            OccurredAt = occurredAt
+            Blocking = input.Blocking
+            Workaround = workaround
+        }
+        : BacklogReport)
+}
+
+let private buildProposal (input: ProposalInput) : Result<WorkItemProposal, RuntimeError> = result {
+    let! title = backlogLine "proposal title" 200 input.Title
+    let! summary = backlogText "proposal summary" 2000 input.Summary
+    let! action =
+        match input.Action, input.WorkItemRef with
+        | "create", None -> Ok ProposalAction.Create
+        | "create", Some _ -> Error(InvalidInput "a create proposal cannot carry workItemRef")
+        | "update", Some reference -> backlogLine "workItemRef" 200 reference |> Result.map ProposalAction.Update
+        | "update", None -> Error(InvalidInput "an update proposal requires workItemRef")
+        | _ -> Error(InvalidInput "proposal action must be 'create' or 'update'")
+    return ({ Action = action; Title = title; Summary = summary }: WorkItemProposal)
+}
+
+let private buildBacklogReview
+    (reports: BacklogReport list)
+    (id: string)
+    (input: BacklogReviewInput)
+    (reviewedAt: DateTimeOffset)
+    : Result<BacklogReview, RuntimeError> = result {
+    let known = reports |> List.map (fun (report: BacklogReport) -> report.Id) |> Set.ofList
+
+    let reportRefs name minimum values =
+        let validate value =
+            validateId name reportRefRegex value
+            |> Result.bind (fun valid ->
+                if known.Contains valid then
+                    Ok valid
+                else
+                    Error(InvalidInput $"{name} references unknown report '{valid}'"))
+
+        backlogList name minimum 100 true validate values
+
+    let! reportIds = reportRefs "reportIds" 1 input.ReportIds
+    let! duplicateOf = reportRefs "duplicateOf" 0 input.DuplicateOf
+    let! related = reportRefs "relatedReportIds" 0 input.RelatedReports
+    let groups = [ Set.ofList reportIds; Set.ofList duplicateOf; Set.ofList related ]
+
+    if List.sumBy Set.count groups <> (Set.unionMany groups).Count then
+        return! Error(InvalidInput "reportIds, duplicateOf and relatedReportIds must not share a report")
+
+    let! classification = parseClassification input.Classification
+    let! rootCause = backlogText "rootCause" 2000 input.RootCause
+    let! finding = backlogText "relevanceFinding" 2000 input.RelevanceFinding
+    let! evidence = backlogList "evidence" 1 50 false (backlogText "evidence entry" 2000) input.Evidence
+    let! priority = parsePriority input.Priority
+    let! dependencies =
+        backlogList "dependencies" 0 50 true (backlogLine "dependency" 200) input.Dependencies
+    if input.Proposals.Length > 20 then
+        return! Error(InvalidInput "proposals allows at most 20 entries")
+    let! proposals = input.Proposals |> List.map buildProposal |> collectResults
+    return
+        ({
+            Id = id
+            ReportIds = reportIds
+            DuplicateOf = duplicateOf
+            RelatedReports = related
+            Classification = classification
+            RootCause = rootCause
+            CurrentlyRelevant = input.CurrentlyRelevant
+            RelevanceFinding = finding
+            Evidence = evidence
+            Priority = priority
+            Dependencies = dependencies
+            Proposals = proposals
+            ReviewedAt = reviewedAt
+        }
+        : BacklogReview)
+}
+
+let backlogReportNode (report: BacklogReport) : JsonNode =
+    let node = JsonObject()
+    node["id"] <- projectionNode report.Id
+    report.TaskId |> Option.iter (fun id -> node["taskId"] <- projectionNode id)
+    node["component"] <- projectionNode report.Component
+    node["expected"] <- projectionNode report.Expected
+    node["observed"] <- projectionNode report.Observed
+    node["evidence"] <- jsonStrings report.Evidence
+    node["occurredAt"] <- projectionNode (backlogTimestampText report.OccurredAt)
+    node["blocking"] <- projectionNode report.Blocking
+    report.Workaround |> Option.iter (fun text -> node["workaround"] <- projectionNode text)
+    node :> JsonNode
+
+let private proposalNode (proposal: WorkItemProposal) : JsonNode =
+    let node = JsonObject()
+
+    match proposal.Action with
+    | ProposalAction.Create -> node["action"] <- projectionNode "create"
+    | ProposalAction.Update reference ->
+        node["action"] <- projectionNode "update"
+        node["workItemRef"] <- projectionNode reference
+
+    node["title"] <- projectionNode proposal.Title
+    node["summary"] <- projectionNode proposal.Summary
+    node :> JsonNode
+
+let backlogReviewNode (review: BacklogReview) : JsonNode =
+    let node = JsonObject()
+    node["id"] <- projectionNode review.Id
+    node["reportIds"] <- jsonStrings review.ReportIds
+    node["duplicateOf"] <- jsonStrings review.DuplicateOf
+    node["relatedReportIds"] <- jsonStrings review.RelatedReports
+    node["classification"] <- projectionNode (classificationName review.Classification)
+    node["rootCause"] <- projectionNode review.RootCause
+    node["currentlyRelevant"] <- projectionNode review.CurrentlyRelevant
+    node["relevanceFinding"] <- projectionNode review.RelevanceFinding
+    node["evidence"] <- jsonStrings review.Evidence
+    node["priority"] <- projectionNode (priorityName review.Priority)
+    node["dependencies"] <- jsonStrings review.Dependencies
+    node["proposals"] <- JsonArray(review.Proposals |> List.map proposalNode |> List.toArray)
+    node["reviewedAt"] <- projectionNode (backlogTimestampText review.ReviewedAt)
+    node :> JsonNode
+
+let backlogSuspensionNode (suspension: BacklogSuspension) : JsonNode =
+    let node = JsonObject()
+
+    match suspension with
+    | Suspended revision ->
+        node["outcome"] <- projectionNode "suspended"
+        node["stateRevision"] <- projectionNode revision
+    | AlreadySuspended reportId ->
+        node["outcome"] <- projectionNode "alreadySuspended"
+        node["reportId"] <- projectionNode reportId
+    | NotSuspended(reason, detail) ->
+        node["outcome"] <- projectionNode "notSuspended"
+        node["reason"] <- projectionNode reason
+        detail |> Option.iter (fun text -> node["detail"] <- projectionNode text)
+
+    node :> JsonNode
+
+let private backlogWriteOptions = JsonSerializerOptions(WriteIndented = true)
+
+let private backlogToJson (document: BacklogDocument) =
+    let root = JsonObject()
+    root["reports"] <- JsonArray(document.Reports |> List.map backlogReportNode |> List.toArray)
+    root["reviews"] <- JsonArray(document.Reviews |> List.map backlogReviewNode |> List.toArray)
+    root.ToJsonString backlogWriteOptions
+
+let private backlogObject label (allowed: string list) (required: string list) (element: JsonElement) : Result<Map<string, JsonElement>, RuntimeError> =
+    if element.ValueKind <> JsonValueKind.Object then
+        Error(InvalidInput $"{label} must be an object")
+    else
+        let members = element.EnumerateObject() |> Seq.map (fun item -> item.Name, item.Value) |> Map.ofSeq
+
+        match members |> Map.toList |> List.tryFind (fun (name, _) -> not (List.contains name allowed)) with
+        | Some(name, _) -> Error(InvalidInput $"{label} contains unknown property '{name}'")
+        | None ->
+            match required |> List.tryFind (fun name -> not (members.ContainsKey name)) with
+            | Some name -> Error(InvalidInput $"{label} is missing property '{name}'")
+            | None -> Ok members
+
+let private backlogString label name (members: Map<string, JsonElement>) : Result<string, RuntimeError> =
+    match Map.tryFind name members with
+    | Some value when value.ValueKind = JsonValueKind.String -> Ok(value.GetString())
+    | _ -> Error(InvalidInput $"{label} property '{name}' must be a string")
+
+let private backlogOptionalString label name (members: Map<string, JsonElement>) : Result<string option, RuntimeError> =
+    match Map.tryFind name members with
+    | None -> Ok None
+    | Some _ -> backlogString label name members |> Result.map Some
+
+let private backlogBool label name (members: Map<string, JsonElement>) : Result<bool, RuntimeError> =
+    match Map.tryFind name members with
+    | Some value when value.ValueKind = JsonValueKind.True -> Ok true
+    | Some value when value.ValueKind = JsonValueKind.False -> Ok false
+    | _ -> Error(InvalidInput $"{label} property '{name}' must be a boolean")
+
+let private backlogElements label name (members: Map<string, JsonElement>) : Result<JsonElement list, RuntimeError> =
+    match Map.tryFind name members with
+    | Some value when value.ValueKind = JsonValueKind.Array -> Ok(value.EnumerateArray() |> Seq.toList)
+    | _ -> Error(InvalidInput $"{label} property '{name}' must be an array")
+
+let private backlogStringList label name (members: Map<string, JsonElement>) : Result<string list, RuntimeError> =
+    backlogElements label name members
+    |> Result.bind (fun values ->
+        values
+        |> List.map (fun value ->
+            if value.ValueKind = JsonValueKind.String then
+                Ok(value.GetString())
+            else
+                Error(InvalidInput $"{label} property '{name}' must contain only strings"))
+        |> collectResults)
+
+let private parseStoredReport (index: int) (element: JsonElement) : Result<BacklogReport, RuntimeError> = result {
+    let label = $"report {index}"
+    let fields = [
+        "id"
+        "taskId"
+        "component"
+        "expected"
+        "observed"
+        "evidence"
+        "occurredAt"
+        "blocking"
+        "workaround"
+    ]
+    let! members =
+        backlogObject label fields [ "id"; "component"; "expected"; "observed"; "evidence"; "occurredAt"; "blocking" ] element
+    let! id = backlogString label "id" members
+    let! linked = backlogOptionalString label "taskId" members
+    let! componentName = backlogString label "component" members
+    let! expected = backlogString label "expected" members
+    let! observed = backlogString label "observed" members
+    let! evidence = backlogStringList label "evidence" members
+    let! occurredText = backlogString label "occurredAt" members
+    let! occurredAt = parseBacklogTimestamp "occurredAt" occurredText
+    let! blocking = backlogBool label "blocking" members
+    let! workaround = backlogOptionalString label "workaround" members
+    let input: BacklogReportInput = {
+        TaskId = linked
+        Component = componentName
+        Expected = expected
+        Observed = observed
+        Evidence = evidence
+        OccurredAt = None
+        Blocking = blocking
+        Workaround = workaround
+    }
+    let! report = buildBacklogReport $"R{index}" input occurredAt
+    if id <> report.Id then
+        return! Error(InvalidInput $"{label} has id '{id}' instead of '{report.Id}'")
+    return report
+}
+
+let private parseStoredProposal (label: string) (element: JsonElement) : Result<ProposalInput, RuntimeError> = result {
+    let! members =
+        backlogObject label [ "action"; "workItemRef"; "title"; "summary" ] [ "action"; "title"; "summary" ] element
+    let! action = backlogString label "action" members
+    let! reference = backlogOptionalString label "workItemRef" members
+    let! title = backlogString label "title" members
+    let! summary = backlogString label "summary" members
+    return { Action = action; WorkItemRef = reference; Title = title; Summary = summary }
+}
+
+let private parseStoredReview (reports: BacklogReport list) (index: int) (element: JsonElement) : Result<BacklogReview, RuntimeError> = result {
+    let label = $"review {index}"
+    let fields = [
+        "id"
+        "reportIds"
+        "duplicateOf"
+        "relatedReportIds"
+        "classification"
+        "rootCause"
+        "currentlyRelevant"
+        "relevanceFinding"
+        "evidence"
+        "priority"
+        "dependencies"
+        "proposals"
+        "reviewedAt"
+    ]
+    let! members = backlogObject label fields fields element
+    let! id = backlogString label "id" members
+    let! reportIds = backlogStringList label "reportIds" members
+    let! duplicateOf = backlogStringList label "duplicateOf" members
+    let! related = backlogStringList label "relatedReportIds" members
+    let! classification = backlogString label "classification" members
+    let! rootCause = backlogString label "rootCause" members
+    let! currentlyRelevant = backlogBool label "currentlyRelevant" members
+    let! finding = backlogString label "relevanceFinding" members
+    let! evidence = backlogStringList label "evidence" members
+    let! priority = backlogString label "priority" members
+    let! dependencies = backlogStringList label "dependencies" members
+    let! proposalElements = backlogElements label "proposals" members
+    let! proposals =
+        proposalElements
+        |> List.mapi (fun position item -> parseStoredProposal $"{label} proposal {position + 1}" item)
+        |> collectResults
+    let! reviewedText = backlogString label "reviewedAt" members
+    let! reviewedAt = parseBacklogTimestamp "reviewedAt" reviewedText
+    let input: BacklogReviewInput = {
+        ReportIds = reportIds
+        DuplicateOf = duplicateOf
+        RelatedReports = related
+        Classification = classification
+        RootCause = rootCause
+        CurrentlyRelevant = currentlyRelevant
+        RelevanceFinding = finding
+        Evidence = evidence
+        Priority = priority
+        Dependencies = dependencies
+        Proposals = proposals
+    }
+    let! review = buildBacklogReview reports $"V{index}" input reviewedAt
+    if id <> review.Id then
+        return! Error(InvalidInput $"{label} has id '{id}' instead of '{review.Id}'")
+    return review
+}
+
+// The strict parse is followed by an exact text comparison with the writer's serialization, so
+// reordered keys, whitespace, a BOM or a trailing newline are rejected instead of being rewritten.
+let private parseBacklog (text: string) : Result<BacklogDocument, RuntimeError> =
+    try
+        use document =
+            JsonDocument.Parse(
+                text,
+                JsonDocumentOptions(CommentHandling = JsonCommentHandling.Disallow, AllowTrailingCommas = false, AllowDuplicateProperties = false)
+            )
+
+        let parsed = result {
+            let! members =
+                backlogObject "backlog" [ "reports"; "reviews" ] [ "reports"; "reviews" ] document.RootElement
+            let! reportElements = backlogElements "backlog" "reports" members
+            let! reviewElements = backlogElements "backlog" "reviews" members
+            let! reports =
+                reportElements
+                |> List.mapi (fun position item -> parseStoredReport (position + 1) item)
+                |> collectResults
+            let! reviews =
+                reviewElements
+                |> List.mapi (fun position item -> parseStoredReview reports (position + 1) item)
+                |> collectResults
+            return { Reports = reports; Reviews = reviews }
+        }
+
+        match parsed with
+        | Error error -> Error error
+        | Ok backlog ->
+            if String.Equals(text, backlogToJson backlog, StringComparison.Ordinal) then
+                Ok backlog
+            else
+                Error(InvalidInput "records are not in canonical form")
+    with :? JsonException as error ->
+        Error(InvalidInput $"backlog is not valid JSON: {error.Message}")
+
+let private backlogLocation root : Result<string * string, RuntimeError> =
+    let fullRoot = Path.GetFullPath root
+    let tasksDirectory = Path.Combine(fullRoot, ".tasks")
+
+    PathSafety.tryResolve fullRoot (Path.Combine(tasksDirectory, BacklogFileName))
+    |> Result.map (fun path -> path, tasksDirectory)
+
+// A missing file is the empty backlog; any other unreadable or nonconforming content fails closed and is never overwritten.
+let private readBacklog (path: string) : Async<Result<BacklogDocument, RuntimeError>> = async {
+    try
+        if Directory.Exists path then
+            return Error(PersistenceFailure $"backlog path is a directory: {path}")
+        elif not (File.Exists path) then
+            return Ok emptyBacklog
+        elif PathSafety.isReparseLeaf path then
+            return Error(PersistenceFailure $"backlog must not be a reparse point: {path}")
+        else
+            let! bytes = awaitOperational (File.ReadAllBytesAsync path)
+
+            return
+                parseBacklog (Encoding.UTF8.GetString bytes)
+                |> Result.mapError (fun error -> PersistenceFailure $"backlog is malformed or nonconforming and was not modified: {errorMessage error}")
+    with
+    | :? OperationCanceledException as error -> return raise error
+    | :? IOException as error -> return Error(PersistenceFailure $"could not read backlog: {error.Message}")
+    | :? UnauthorizedAccessException as error -> return Error(PersistenceFailure $"could not read backlog: {error.Message}")
+}
+
+let private withBacklogLock root (action: string -> Async<Result<'a, RuntimeError>>) : Async<Result<'a, RuntimeError>> =
+    match backlogLocation root with
+    | Error error -> async { return Error error }
+    | Ok(path, tasksDirectory) ->
+        let locked () = withLock path (fun () -> action path)
+
+        if OperatingSystem.IsWindows() then
+            withWindowsDirectoryBoundaries root tasksDirectory true locked
+        else
+            async {
+                try
+                    Directory.CreateDirectory tasksDirectory |> ignore
+                    return! locked ()
+                with
+                | :? OperationCanceledException as error -> return raise error
+                | :? IOException as error -> return Error(PersistenceFailure $"could not create backlog directory: {error.Message}")
+                | :? UnauthorizedAccessException as error -> return Error(PersistenceFailure $"could not create backlog directory: {error.Message}")
+            }
+
+let private singleLine (limit: int) (text: string) =
+    let collapsed =
+        String.Join(" ", text.Split([| ' '; '\t'; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries))
+
+    if collapsed.Length > limit then collapsed.Substring(0, limit) else collapsed
+
+let private isArchivedTask root (id: string) =
+    let archived = Path.Combine(Path.GetFullPath root, ".tasks", ".archive", id)
+
+    match PathSafety.tryResolve root archived with
+    | Ok resolved -> Directory.Exists resolved
+    | Error _ -> false
+
+// Runs inside the backlog lock; the task lock is taken here, so the order is always backlog then task.
+let private suspendForReport root (report: BacklogReport) : Async<BacklogSuspension> = async {
+    match report.TaskId, report.Blocking with
+    | _, false -> return NotSuspended("nonBlocking", None)
+    | None, true -> return NotSuspended("noTask", None)
+    | Some id, true ->
+        match sidecarPath root id with
+        | Error error -> return NotSuspended("taskUnavailable", Some(errorMessage error))
+        | Ok(path, taskDirectory) ->
+            if not (File.Exists path) then
+                return
+                    if isArchivedTask root id then
+                        NotSuspended("taskArchived", None)
+                    else
+                        NotSuspended("taskMissing", None)
+            else
+                let! outcome =
+                    withExistingSidecar root taskDirectory path (fun () -> async {
+                        // The empty registry keeps suspension independent of profile resolution, as in the status read.
+                        let! loaded = readTaskWithSnapshot root id Map.empty path
+
+                        match loaded with
+                        | Error error -> return Ok(NotSuspended("taskUnavailable", Some(errorMessage error)))
+                        | Ok(task, _) when not (isTaskOpen task) -> return Ok(NotSuspended("taskComplete", None))
+                        | Ok(task, _) when task.Suspension.IsSome -> return Ok(AlreadySuspended task.Suspension.Value.ReportId)
+                        | Ok(task, originalBytes) ->
+                            let suspension: Suspension = {
+                                ReportId = report.Id
+                                Reason = singleLine 500 $"blocking report {report.Id} for {report.Component}: {report.Observed}"
+                                SuspendedAt = DateTimeOffset.UtcNow
+                            }
+                            let next = {
+                                task with
+                                    Suspension = Some suspension
+                                    StateRevision = task.StateRevision + 1
+                            }
+                            let! persisted = persist root id path (Some originalBytes) false next
+
+                            match persisted with
+                            | Ok() -> return Ok(Suspended next.StateRevision)
+                            | Error error -> return Ok(NotSuspended("taskUnavailable", Some(errorMessage error)))
+                    })
+
+                match outcome with
+                | Ok suspension -> return suspension
+                | Error error -> return NotSuspended("taskUnavailable", Some(errorMessage error))
+}
+
+let reportBacklog root (input: BacklogReportInput) : Async<Result<BacklogReportResult, RuntimeError>> =
+    let occurredAt =
+        match input.OccurredAt with
+        | None -> Ok DateTimeOffset.UtcNow
+        | Some text -> parseBacklogTimestamp "occurredAt" text
+
+    match occurredAt |> Result.bind (buildBacklogReport "R0" input) with
+    | Error error -> async { return Error error }
+    | Ok candidate ->
+        withBacklogLock root (fun path -> async {
+            let! loaded = readBacklog path
+
+            match loaded with
+            | Error error -> return Error error
+            | Ok backlog ->
+                let report = { candidate with Id = $"R{backlog.Reports.Length + 1}" }
+                let! written = atomicWrite path (backlogToJson { backlog with Reports = backlog.Reports @ [ report ] })
+
+                match written with
+                | Error error -> return Error error
+                | Ok() ->
+                    let! suspension = suspendForReport root report
+                    return Ok { Report = report; TaskSuspension = suspension }
+        })
+
+let reviewBacklog root (input: BacklogReviewInput) : Async<Result<BacklogReview, RuntimeError>> =
+    withBacklogLock root (fun path -> async {
+        let! loaded = readBacklog path
+
+        match loaded with
+        | Error error -> return Error error
+        | Ok backlog ->
+            match buildBacklogReview backlog.Reports $"V{backlog.Reviews.Length + 1}" input DateTimeOffset.UtcNow with
+            | Error error -> return Error error
+            | Ok review ->
+                let! written = atomicWrite path (backlogToJson { backlog with Reviews = backlog.Reviews @ [ review ] })
+
+                match written with
+                | Error error -> return Error error
+                | Ok() -> return Ok review
+    })
 
 let renderError error = errorMessage error

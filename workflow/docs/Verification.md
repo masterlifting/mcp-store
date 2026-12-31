@@ -662,7 +662,7 @@ remain unchanged.
     restores reads. Unknown top-level keys are rejected as in
      [Review evidence](#review-evidence-disposable-only). `task_review` fails the
     same way on each tampered copy.
-11. `task_review` surface. Verify `tools/list` shows twelve tools including
+11. `task_review` surface. Verify `tools/list` shows fourteen tools including
     `task_review` with exactly the required fields `projectRoot`, `taskId`,
     `expectedStateRevision`, `repository`, `scope`, `snapshot` and `items`, and
     `additionalProperties: false` at the top level and in each item. Verify
@@ -700,6 +700,83 @@ remain unchanged.
     tool-name grant authenticates no caller: a call for any valid task id,
     assigned repository and scope is accepted; this is the documented residual
     limitation, not a case to fix in the tool.
+
+Record each unrun case as unqualified.
+
+## Shared backlog (disposable only)
+
+Use a disposable project root. Never run these against a real
+`.tasks/backlog.json`.
+
+1. Surface. `tools/list` shows `report` and `backlog_review` with
+   `additionalProperties: false`; `report` requires `projectRoot`, `component`,
+   `expected`, `observed`, `evidence` and `blocking`.
+2. Initialization and append. With no `backlog.json`, a non-blocking `report`
+   without `taskId` creates it as `{"reports":[...],"reviews":[]}`; ids are
+   `R1`, `R2`; `occurredAt` defaults to UTC and an explicit value must end in
+   `Z`. A report with a `taskId` returns `taskSuspension` `notSuspended`.
+3. Fail closed. On copies, make the file invalid JSON, add an unknown root key,
+   an unknown record key, a wrong id, a duplicate property, or reorder keys
+   non-canonically (`{"reviews":[],"reports":[]}`), or add a trailing newline, a BOM or
+other whitespace; make the path a directory. Each `report` and
+   `backlog_review` fails `PERSISTENCE_FAILURE` and the bytes are unchanged.
+4. Validation. Reject with no write: missing or unknown arguments, empty
+   `evidence`, over-limit text, a bad `occurredAt`, a `reportIds` entry that does
+   not exist, overlapping `reportIds`/`duplicateOf`/`relatedReportIds`, an
+   `update` proposal without `workItemRef`, a `create` proposal with one, and a
+   bad `classification` or `priority`.
+5. Review immutability. After `backlog_review`, compare the `reports` array
+   bytes before and after: unchanged; the review is `V1` and `V2` on the next.
+6. Blocking suspension. On an open active task, a blocking `report` returns
+   `suspended` with the new `stateRevision`; `task_status` and `task_ready` show
+   the suspension and the task is not ready; a mutating `task_apply` or
+   `task_preview` is refused with `INVALID_TRANSITION` naming `resume-task` and
+   the blocking report id.
+   A second blocking report returns `alreadySuspended` and leaves the first
+   suspension unchanged. `resume-task {resolution}` on a non-suspended task is
+   refused. On a suspended task, `task_preview` returns `resumeTask` facts with
+   `blockingReport`, `suspensionReason` and `resolution`; the native
+   confirmation names the blocking report and asks the User to confirm it is
+   resolved. Decline or cancel leaves the suspension and bytes unchanged. Accept
+   clears the suspension and records a User decision for
+   `other:resume:<taskId>:<reportId>` with rationale
+   `attested blocking report <reportId> resolved: <resolution>`.
+7. Record-only. A blocking report for a complete task, an archived task, a
+   missing task and a task whose `runtime.json` is invalid records the report
+   and returns `notSuspended` with the matching reason and unchanged task bytes.
+8. Concurrency. Run several `report` calls in parallel: all succeed with
+   distinct consecutive ids and valid JSON.
+9. Suspended baseline. On a suspended open task with an assigned repository, list
+   the files under the task's `.src/` directory, leave an unassigned partial
+   directory at a new repository's clone path, then call `task_preview` and
+   `task_apply` with `establish-change-baseline` for that repository. Both are
+   refused with the suspension `INVALID_TRANSITION` naming `resume-task` and the
+   report id, the preview is not classified as an ordinary command, and the
+   `.src/` listing, including the partial directory, is unchanged with no clone
+   or remote operation.
+10. Malformed profile registry. On a readable open task, make the profile overlay
+    invalid, then send a blocking `report` for it: it returns `suspended` and the
+    task shows the suspension. For a complete, archived, missing and unreadable
+    task the report is recorded and the task bytes are unchanged.
+11. Interrupted report. On a copy, terminate the server after the report is
+    written and before the task changes (or simulate it by appending the blocking
+    report to `backlog.json` on a copy). `backlog.json` holds the report and the
+    task has no suspension. Confirm that nothing recovers the task on restart
+    and that a repeated `report` appends a further report rather than repairing
+    the first.
+12. Replacement stress. Under a fixture root inside a repository tree and again
+    under an external temp root, repeat many rounds of concurrent `backlog_review`,
+    `report` and mixed calls. Assert no `PERSISTENCE_FAILURE`, consecutive ids
+    matching the responses, preserved earlier reports (and unchanged report bytes
+    for review-only rounds), and no leftover `.*.tmp` files.
+13. Persistent replacement failure. On Windows, hold `backlog.json` open for read
+    with read/write sharing and without delete sharing (for example a
+    `FileStream` with `FileShare.ReadWrite`), then call `report`. Reading and
+    validation succeed and replacement is denied with a retryable sharing error,
+    so the five bounded attempts run and exhaust within a bounded time. The call
+    returns `PERSISTENCE_FAILURE`, `backlog.json` bytes are unchanged and no
+    `.*.tmp` file remains. Releasing the hold lets the next call succeed. An
+    exclusive handle or a read-only attribute does not exercise the retry loop.
 
 Record each unrun case as unqualified.
 
