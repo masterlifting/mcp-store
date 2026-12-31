@@ -49,10 +49,10 @@ assigned repository has no such field. Before changing producer versions, finish
 that would be incompatible with the selected producer. Workflow does not
 migrate task records or restore previous revisions during a producer rollback.
 
-Workflow 17.1.0 rejects incompatible 13.x task records, 14.0.0 task records
+Workflow 17.2.0 rejects incompatible 13.x task records, 14.0.0 task records
 that contain change tracking, and 15.0.0 task records whose reviewed
 change-tracking entries lack `snapshot`, without migration. Before activating
-17.1.0, complete or archive every such active task with the producer version
+17.2.0, complete or archive every such active task with the producer version
 that created it.
 
 The task root permits only five entries: a regular `runtime.json` file and
@@ -477,8 +477,8 @@ identity a reviewer recorded per evidence-kind scope and path. Review coverage
 gates guarded completion but proves nothing about code correctness; identities
 are caller-asserted. It exposes the `task_changes` tool, which never changes
 Task Runtime state or revision but materializes immutable snapshot objects and a
-local custom ref in the assigned clone, the `task_review` tool, and the
-`task_apply` command `establish-change-baseline`. Operator procedure:
+local custom ref in the assigned clone, the `task_inspect` and `task_review`
+tools, and the `task_apply` command `establish-change-baseline`. Operator procedure:
 [Verification.md](docs/Verification.md#change-tracking-disposable-only).
 
 - `establish-change-baseline {repository, baseBranch?}` assigns one
@@ -556,6 +556,18 @@ local custom ref in the assigned clone, the `task_review` tool, and the
   missing entry. Scopes and repositories do not share bases. Removed records carry no `reviewBase`.
   A `reviewBase` ref names an object in the assigned clone only, so the diff is
   available until archival or cleanup deletes the clone.
+- `task_inspect {projectRoot, taskId, repository, scope, snapshot, path, reviewBase, contentId}`
+  lets assigned reviewers inspect one path from a snapshot without changing task
+  state or capturing a snapshot. It validates `reviewBase` against the persisted
+  review base and `contentId` against the immutable snapshot tree entry.
+  Success returns `{ok: true, inspection: {taskId, repository, scope, snapshot,
+  path, reviewBase, contentId, patch}}`. The patch is strict UTF-8 text, capped
+  at 64 KiB without truncation. Errors use the standard structured error
+  envelope: stale identity returns `CHANGES_STALE`, unsafe paths
+  `CHANGES_INVALID`, non-regular entries or non-UTF-8 diff output
+  `CHANGES_AMBIGUOUS`, and oversized output `CHANGES_OUTPUT_TOO_LARGE`.
+  A Git-classified binary path returns Git's textual binary summary as the
+  patch without its content; binary content is a coverage limitation.
 - The inventory is the union of paths that differ from the base in the working
   tree, the index, the commits between base and `HEAD`, the working tree against
   the index and the working tree against `HEAD`, plus untracked non-ignored
@@ -794,7 +806,10 @@ Recorded identities are asserted by the caller and do not prove which bytes a
 reviewer read. A tool-name grant authenticates neither the caller nor a task,
 repository or scope assignment: `task_review` accepts any valid task id, assigned
 repository name and evidence-kind scope, and does not evaluate caller role
-strings. Because `contentId` hashes the raw working-tree bytes with filters
+strings. `task_inspect` is scoped by task identity, repository, scope, snapshot
+and path, but has no per-Assignment caller binding. Its trust model relies on
+coordinator Assignment scoping and non-adversarial agents. Because `contentId`
+hashes the raw working-tree bytes with filters
 disabled and reports regular files with the filesystem executable mode, while
 the index holds the bytes after Git's own conversion and Git's own mode, a
 converted or mode-differing path reports `indexId` different from `contentId`
@@ -893,7 +908,7 @@ never grants it.
 
 ## MCP host
 
-The fourteen tools are served over stdio by the official MCP SDK through the shared
+The fifteen tools are served over stdio by the official MCP SDK through the shared
 [`infrastructure/mcp`](../infrastructure/mcp/README.md) adapter. `protocol/Mcp.fs` owns the tool catalog and request schemas;
 [release/Config.json](release/Config.json) owns the runtime inventory.
 The protocol is pinned to `2025-11-25` because OpenCode prefers `2026-07-28`,
